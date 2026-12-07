@@ -2,13 +2,15 @@ name: build-guest-kernel
 
 on:
   workflow_dispatch:
-  push:
-    branches: [ main ]
 
 jobs:
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 360
+    env:
+      CCACHE_DIR: /home/runner/.cache/ccache
+      CCACHE_MAXSIZE: 6G
+      CCACHE_COMPRESS: "true"
     steps:
       - uses: actions/checkout@v4
 
@@ -16,12 +18,31 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            bc bison flex libelf-dev libssl-dev llvm-18 lld-18 clang-18
+            bc bison flex libelf-dev libssl-dev llvm-18 lld-18 clang-18 ccache
+
+      - name: Cache kernel source
+        uses: actions/cache@v4
+        with:
+          path: linux
+          key: linux-src-v7.4-rc5
+
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: /home/runner/.cache/ccache
+          key: ccache-${{ runner.os }}-${{ hashFiles('config/guest_defconfig') }}
+          restore-keys: |
+            ccache-${{ runner.os }}-
 
       - name: Fetch upstream kernel
         run: |
-          git clone --depth 1 --branch v7.4-rc5 \
-            https://github.com/torvalds/linux.git linux
+          if [ -d linux/.git ]; then
+            git -C linux reset --hard
+            git -C linux clean -fdx
+          else
+            git clone --depth 1 --branch v7.4-rc5 \
+              https://github.com/torvalds/linux.git linux
+          fi
 
       - name: Apply hosted-entry patch
         run: |
@@ -50,7 +71,8 @@ jobs:
       - name: Build Image
         run: |
           cd linux
-          make ARCH=arm64 LLVM=-18 Image -j"$(nproc)"
+          make ARCH=arm64 LLVM=-18 CC="ccache clang-18" Image -j"$(nproc)"
+          ccache -s
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
