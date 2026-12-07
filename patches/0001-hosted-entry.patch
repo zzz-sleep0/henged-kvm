@@ -1,6 +1,6 @@
 --- a/arch/arm64/kernel/head.S
 +++ b/arch/arm64/kernel/head.S
-@@ -130,6 +130,31 @@
+@@ -130,6 +130,38 @@
  	b	__primary_switch
  SYM_CODE_END(primary_entry)
  
@@ -18,6 +18,13 @@
 +SYM_CODE_START(__hosted_entry)
 +	mov	x21, x0
 +	mov	x20, x1
++	/* x2 = hostcall stub VA (0 = none).  id 0 = print-and-exit. */
++	mov	x19, x2
++	cbz	x19, 0f
++	mov	x0, #0
++	mov	x1, #0x45
++	blr	x19
++0:	mov	x19, xzr
 +	adrp	x1, early_init_stack
 +	mov	sp, x1
 +	mov	x29, xzr
