@@ -1,0 +1,63 @@
+--- a/arch/arm64/kernel/head.S
++++ b/arch/arm64/kernel/head.S
+@@ -130,6 +130,31 @@
+ 	b	__primary_switch
+ SYM_CODE_END(primary_entry)
+ 
++/*
++ * linux64: hosted entry.  The loader enters here with the MMU already on,
++ * executing at KIMAGE_VADDR, with its own tables in TTBR1 (kernel image and
++ * the FDT page mapped).  x0 = FDT physical address, x1 = boot status with
++ * LINUX64_HOSTED set in bit 63 (masked off again in early_map_kernel).
++ *
++ * Unlike primary_entry nothing is idmapped and the MMU is not touched: the
++ * kernel's own tables are built by early_map_kernel and installed by
++ * map_kernel(), which is what __primary_switch would do after enabling the
++ * MMU on bare metal.
++ */
++SYM_CODE_START(__hosted_entry)
++	mov	x21, x0
++	mov	x20, x1
++	adrp	x1, early_init_stack
++	mov	sp, x1
++	mov	x29, xzr
++	mov	x0, x20
++	mov	x1, x21
++	bl	__pi_early_map_kernel
++	ldr	x8, =__primary_switched
++	adrp	x0, KERNEL_START
++	br	x8
++SYM_CODE_END(__hosted_entry)
++
+ 	__INIT
+ SYM_CODE_START_LOCAL(record_mmu_state)
+ 	mrs	x19, CurrentEL
+--- a/arch/arm64/kernel/pi/map_kernel.c
++++ b/arch/arm64/kernel/pi/map_kernel.c
+@@ -239,6 +239,8 @@
+ 	return true;
+ }
+ 
++#define LINUX64_HOSTED		(1ULL << 63)
++
+ asmlinkage void __init early_map_kernel(u64 boot_status, phys_addr_t fdt)
+ {
+ 	static char const chosen_str[] __initconst = "/chosen";
+@@ -246,8 +248,16 @@
+ 	u64 kaslr_offset = pa_base % MIN_KIMG_ALIGN;
+ 	int root_level = 4 - CONFIG_PGTABLE_LEVELS;
+ 	int va_bits = VA_BITS;
++	bool linux64_hosted = boot_status & LINUX64_HOSTED;
+ 	int chosen;
+-	void *fdt_mapped = map_fdt(fdt);
++	/*
++	 * Hosted: the loader has already mapped the FDT (at its physical
++	 * address as a virtual one) and there is no idmap to build PTEs in, so
++	 * map_fdt()'s "we are idmapped here" arithmetic does not apply.
++	 */
++	void *fdt_mapped = linux64_hosted ? (void *)fdt : map_fdt(fdt);
++
++	boot_status &= ~LINUX64_HOSTED;
+ 
+ 	/* Clear BSS and the initial page tables */
+ 	memset(__bss_start, 0, (char *)init_pg_end - (char *)__bss_start);
