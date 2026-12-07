@@ -1,0 +1,50 @@
+name: build-guest-kernel
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison flex libelf-dev libssl-dev lld clang
+
+      - name: Fetch upstream kernel
+        run: |
+          git clone --depth 1 --branch v7.4-rc5 \
+            https://github.com/torvalds/linux.git linux
+
+      - name: Apply hosted-entry patch
+        run: |
+          cd linux
+          git apply ../patches/0001-hosted-entry.patch
+
+      - name: Configure
+        run: |
+          cd linux
+          cp ../config/guest_defconfig arch/arm64/configs/guest_defconfig
+          make ARCH=arm64 LLVM=1 guest_defconfig
+
+      - name: Build Image
+        run: |
+          cd linux
+          make ARCH=arm64 LLVM=1 Image -j"$(nproc)"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: guest-kernel
+          if-no-files-found: error
+          path: |
+            linux/arch/arm64/boot/Image
+            linux/System.map
+            linux/.config
