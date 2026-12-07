@@ -16,7 +16,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            bc bison flex libelf-dev libssl-dev lld clang
+            bc bison flex libelf-dev libssl-dev llvm-18 lld-18 clang-18
 
       - name: Fetch upstream kernel
         run: |
@@ -32,12 +32,12 @@ jobs:
         run: |
           cd linux
           cp ../config/guest_defconfig arch/arm64/configs/guest_defconfig
-          make ARCH=arm64 LLVM=1 guest_defconfig
+          make ARCH=arm64 LLVM=-18 guest_defconfig
 
       - name: Build Image
         run: |
           cd linux
-          make ARCH=arm64 LLVM=1 Image -j"$(nproc)"
+          make ARCH=arm64 LLVM=-18 Image -j"$(nproc)"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
