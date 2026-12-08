@@ -1,6 +1,6 @@
 --- a/arch/arm64/kernel/head.S
 +++ b/arch/arm64/kernel/head.S
-@@ -130,6 +130,42 @@
+@@ -130,6 +130,44 @@
  	b	__primary_switch
  SYM_CODE_END(primary_entry)
  
@@ -20,6 +20,7 @@
 +	mov	x20, x1
 +	mov	x22, x2
 +	mov	x23, x3
++	mov	x24, x4
 +	/* x2 = hostcall stub VA, x3 = stub PA (0 = none). */
 +	mov	x19, x2
 +	cbz	x19, 0f
@@ -34,6 +35,7 @@
 +	mov	x1, x21
 +	mov	x2, x22
 +	mov	x3, x23
++	mov	x4, x24
 +	bl	__pi_early_map_kernel
 +	ldr	x8, =__primary_switched
 +	adrp	x0, KERNEL_START
@@ -45,31 +47,89 @@
  	mrs	x19, CurrentEL
 --- a/arch/arm64/kernel/pi/map_kernel.c
 +++ b/arch/arm64/kernel/pi/map_kernel.c
-@@ -36,7 +36,8 @@
+@@ -36,8 +36,19 @@
  		    false, root_level);
  }
  
 -static void __init map_kernel(u64 kaslr_offset, u64 va_offset, int root_level)
 +static void __init map_kernel(u64 kaslr_offset, u64 va_offset, int root_level,
-+			      u64 hc_va, u64 hc_pa)
++			      u64 hc_va, u64 hc_pa, u64 pa_off)
  {
++	unsigned long t_text = (unsigned long)_text + pa_off;
++	unsigned long t_stext = (unsigned long)_stext + pa_off;
++	unsigned long t_etext = (unsigned long)_etext + pa_off;
++	unsigned long t_rodata = (unsigned long)__start_rodata + pa_off;
++	unsigned long t_inittext_begin = (unsigned long)__inittext_begin + pa_off;
++	unsigned long t_inittext_end = (unsigned long)__inittext_end + pa_off;
++	unsigned long t_initdata_begin = (unsigned long)__initdata_begin + pa_off;
++	unsigned long t_initdata_end = (unsigned long)__initdata_end + pa_off;
++	unsigned long t_data = (unsigned long)_data + pa_off;
++	unsigned long t_end = (unsigned long)_end + pa_off;
  	bool enable_scs = IS_ENABLED(CONFIG_UNWIND_PATCH_PAC_INTO_SCS);
  	bool twopass = IS_ENABLED(CONFIG_RELOCATABLE);
-@@ -132,6 +133,13 @@
- 			    __inittext_end, text_prot, false, root_level);
- 	}
+ 	phys_addr_t pgdp = (phys_addr_t)init_pg_dir + PAGE_SIZE;
+@@ -82,18 +93,18 @@
+ 	 * [_stext, _text) isn't executed after boot and contains some
+ 	 * non-executable, unpredictable data, so map it non-executable.
+ 	 */
+-	map_segment(init_pg_dir, &pgdp, va_offset, _text, _stext, data_prot,
+-		    false, root_level);
+-	map_segment(init_pg_dir, &pgdp, va_offset, _stext, _etext, prot,
+-		    !twopass, root_level);
+-	map_segment(init_pg_dir, &pgdp, va_offset, __start_rodata,
+-		    __inittext_begin, data_prot, false, root_level);
+-	map_segment(init_pg_dir, &pgdp, va_offset, __inittext_begin,
+-		    __inittext_end, prot, false, root_level);
+-	map_segment(init_pg_dir, &pgdp, va_offset, __initdata_begin,
+-		    __initdata_end, data_prot, false, root_level);
+-	map_segment(init_pg_dir, &pgdp, va_offset, _data, _end, data_prot,
+-		    true, root_level);
++	map_segment(init_pg_dir, &pgdp, va_offset, (void *)t_text, (void *)t_stext,
++		    data_prot, false, root_level);
++	map_segment(init_pg_dir, &pgdp, va_offset, (void *)t_stext, (void *)t_etext,
++		    prot, !twopass, root_level);
++	map_segment(init_pg_dir, &pgdp, va_offset, (void *)t_rodata,
++		    (void *)t_inittext_begin, data_prot, false, root_level);
++	map_segment(init_pg_dir, &pgdp, va_offset, (void *)t_inittext_begin,
++		    (void *)t_inittext_end, prot, false, root_level);
++	map_segment(init_pg_dir, &pgdp, va_offset, (void *)t_initdata_begin,
++		    (void *)t_initdata_end, data_prot, false, root_level);
++	map_segment(init_pg_dir, &pgdp, va_offset, (void *)t_data, (void *)t_end,
++		    data_prot, true, root_level);
+ 	dsb(ishst);
  
+ 	idmap_cpu_replace_ttbr1((phys_addr_t)init_pg_dir);
+@@ -115,7 +126,7 @@
+ 		 * potential TLB conflicts when creating the contiguous
+ 		 * descriptors.
+ 		 */
+-		unmap_segment(init_pg_dir, va_offset, _stext, _etext,
++		unmap_segment(init_pg_dir, va_offset, (void *)t_stext, (void *)t_etext,
+ 			      root_level);
+ 		dsb(ishst);
+ 		isb();
+@@ -126,10 +137,17 @@
+ 		 * Remap these segments with different permissions
+ 		 * No new page table allocations should be needed
+ 		 */
+-		map_segment(init_pg_dir, NULL, va_offset, _stext, _etext,
++		map_segment(init_pg_dir, NULL, va_offset, (void *)t_stext, (void *)t_etext,
+ 			    text_prot, true, root_level);
+-		map_segment(init_pg_dir, NULL, va_offset, __inittext_begin,
+-			    __inittext_end, text_prot, false, root_level);
++		map_segment(init_pg_dir, NULL, va_offset, (void *)t_inittext_begin,
++			    (void *)t_inittext_end, text_prot, false, root_level);
++	}
++
 +	if (hc_va && hc_pa) {
 +		map_range(&pgdp, hc_va, hc_va + 4 * PAGE_SIZE, hc_pa,
 +			  PAGE_KERNEL_EXEC, root_level, (pte_t *)init_pg_dir,
 +			  false, 0);
 +		dsb(ishst);
-+	}
-+
+ 	}
+ 
  	/* Copy the root page table to its final location */
- 	memcpy((void *)swapper_pg_dir + va_offset, init_pg_dir, PAGE_SIZE);
- 	dsb(ishst);
-@@ -239,15 +247,26 @@
+@@ -239,15 +257,32 @@
  	return true;
  }
  
@@ -77,11 +137,13 @@
 +#define LINUX64_HOSTED		(1ULL << 63)
 +
 +asmlinkage void __init early_map_kernel(u64 boot_status, phys_addr_t fdt,
-+					u64 hc_va, u64 hc_pa)
++					u64 hc_va, u64 hc_pa, u64 pa_base_arg)
  {
  	static char const chosen_str[] __initconst = "/chosen";
- 	u64 va_base, pa_base = (u64)&_text;
- 	u64 kaslr_offset = pa_base % MIN_KIMG_ALIGN;
+-	u64 va_base, pa_base = (u64)&_text;
+-	u64 kaslr_offset = pa_base % MIN_KIMG_ALIGN;
++	u64 va_base, pa_base;
++	u64 kaslr_offset;
  	int root_level = 4 - CONFIG_PGTABLE_LEVELS;
  	int va_bits = VA_BITS;
 +	bool linux64_hosted = boot_status & LINUX64_HOSTED;
@@ -94,16 +156,23 @@
 +	 */
 +	void *fdt_mapped = linux64_hosted ? (void *)fdt : map_fdt(fdt);
 +
++	if (linux64_hosted)
++		pa_base = pa_base_arg;
++	else
++		pa_base = (u64)&_text;
++	kaslr_offset = pa_base % MIN_KIMG_ALIGN;
++
 +	boot_status &= ~LINUX64_HOSTED;
  
  	/* Clear BSS and the initial page tables */
  	memset(__bss_start, 0, (char *)init_pg_end - (char *)__bss_start);
-@@ -286,5 +305,8 @@
+@@ -286,5 +321,9 @@
  		remap_idmap_for_lpa2();
  
  	va_base = KIMAGE_VADDR + kaslr_offset;
 -	map_kernel(kaslr_offset, va_base - pa_base, root_level);
-+	map_kernel(kaslr_offset, va_base - pa_base, root_level, hc_va, hc_pa);
++	map_kernel(kaslr_offset, va_base - pa_base, root_level, hc_va, hc_pa,
++		   pa_base - KIMAGE_VADDR);
 +
 +	if (hc_va)
 +		((void (*)(u64, u64))hc_va)(0, 0x46);
@@ -116,6 +185,6 @@
  
 -asmlinkage void early_map_kernel(u64 boot_status, phys_addr_t fdt);
 +asmlinkage void early_map_kernel(u64 boot_status, phys_addr_t fdt,
-+				    u64 hc_va, u64 hc_pa);
++				 u64 hc_va, u64 hc_pa, u64 pa_base);
  
  asmlinkage phys_addr_t create_init_idmap(pgd_t *pgd, ptval_t clrmask);
