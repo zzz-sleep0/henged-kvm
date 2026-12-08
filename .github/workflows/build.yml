@@ -74,6 +74,13 @@ jobs:
           make ARCH=arm64 LLVM=-18 CC="ccache clang-18" Image -j"$(nproc)"
           ccache -s
 
+      - name: Save ccache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: /home/runner/.cache/ccache
+          key: ccache-${{ runner.os }}-${{ github.run_id }}
+
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
