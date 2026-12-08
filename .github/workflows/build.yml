@@ -65,7 +65,7 @@ jobs:
             --disable EXT4_FS --disable XFS_FS --disable BTRFS_FS \
             --disable F2FS_FS --disable SQUASHFS --disable NFS_FS \
             --disable CIFS --disable FUSE_FS --disable OVERLAY_FS \
-            --enable DEBUG_INFO_NONE
+            --disable RELOCATABLE --enable DEBUG_INFO_NONE
           make ARCH=arm64 LLVM=-18 olddefconfig
 
       - name: Build Image
