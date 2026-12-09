@@ -39,7 +39,7 @@ index fc5d1a0..5a9120c 100644
  					   sys_compat.o
 diff --git a/arch/arm64/kernel/hosted.c b/arch/arm64/kernel/hosted.c
 new file mode 100644
-index 0000000..c83b8d8
+index 0000000..6537e3b
 --- /dev/null
 +++ b/arch/arm64/kernel/hosted.c
 @@ -0,0 +1,32 @@
@@ -58,7 +58,7 @@ index 0000000..c83b8d8
 +
 +#include <asm/hosted.h>
 +
-+u64 hosted_hc_va __ro_after_init;
++u64 hosted_hc_va;
 +
 +void hosted_yield(void)
 +{
