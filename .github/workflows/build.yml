@@ -49,6 +49,13 @@ jobs:
           cd linux
           git apply ../patches/0001-hosted-entry.patch
 
+      - name: Verify hosted patch
+        run: |
+          cd linux
+          grep -n -A2 'map_range(&pgdp, hc_va' arch/arm64/kernel/pi/map_kernel.c
+          grep -n 'INIT_DIR_SIZE' arch/arm64/include/asm/kernel-pgtable.h
+          git diff --stat
+
       - name: Configure
         run: |
           cd linux
@@ -74,6 +81,16 @@ jobs:
           make ARCH=arm64 LLVM=-18 CC="clang-18" Image -j"$(nproc)"
           ccache -s
 
+      - name: Dump hosted sources
+        if: always()
+        run: |
+          mkdir -p diag
+          cp linux/arch/arm64/kernel/pi/map_kernel.c diag/ 2>/dev/null || true
+          cp linux/arch/arm64/include/asm/kernel-pgtable.h diag/ 2>/dev/null || true
+          cp linux/arch/arm64/kernel/head.S diag/ 2>/dev/null || true
+          cp linux/arch/arm64/kernel/pi/pi.h diag/ 2>/dev/null || true
+          cp linux/arch/arm64/kernel/pi/map_kernel.o diag/ 2>/dev/null || true
+
       - name: Save ccache
         if: always()
         uses: actions/cache/save@v4
@@ -90,3 +107,4 @@ jobs:
             linux/arch/arm64/boot/Image
             linux/System.map
             linux/.config
+            diag/
