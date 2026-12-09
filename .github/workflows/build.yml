@@ -71,7 +71,7 @@ jobs:
       - name: Build Image
         run: |
           cd linux
-          make ARCH=arm64 LLVM=-18 CC="ccache clang-18" Image -j"$(nproc)"
+          make ARCH=arm64 LLVM=-18 CC="clang-18" Image -j"$(nproc)"
           ccache -s
 
       - name: Save ccache
