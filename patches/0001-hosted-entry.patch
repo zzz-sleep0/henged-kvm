@@ -67,10 +67,10 @@ index d6ba3c0..a75f9a3 100644
  SYM_CODE_START_LOCAL(record_mmu_state)
  	mrs	x19, CurrentEL
 diff --git a/arch/arm64/kernel/pi/map_kernel.c b/arch/arm64/kernel/pi/map_kernel.c
-index f933825..75c58ee 100644
+index f933825..38f8325 100644
 --- a/arch/arm64/kernel/pi/map_kernel.c
 +++ b/arch/arm64/kernel/pi/map_kernel.c
-@@ -36,11 +36,23 @@ static void __init unmap_segment(pgd_t *pg_dir, u64 va_offset, void *start,
+@@ -36,11 +36,25 @@ static void __init unmap_segment(pgd_t *pg_dir, u64 va_offset, void *start,
  		    false, root_level);
  }
  
@@ -78,6 +78,8 @@ index f933825..75c58ee 100644
 +static void __init map_kernel(u64 kaslr_offset, u64 va_offset, int root_level,
 +			      u64 hc_va, u64 hc_pa, u64 pa_off, bool hosted)
  {
++	/* clang folds this to 0 at -O2 unless it is made opaque */
++	OPTIMIZER_HIDE_VAR(va_offset);
 +	unsigned long t_text = (unsigned long)_text + pa_off;
 +	unsigned long t_stext = (unsigned long)_stext + pa_off;
 +	unsigned long t_etext = (unsigned long)_etext + pa_off;
@@ -96,7 +98,7 @@ index f933825..75c58ee 100644
  	pgprot_t text_prot = PAGE_KERNEL_ROX;
  	pgprot_t data_prot = PAGE_KERNEL;
  	pgprot_t prot;
-@@ -82,21 +94,22 @@ static void __init map_kernel(u64 kaslr_offset, u64 va_offset, int root_level)
+@@ -82,21 +96,22 @@ static void __init map_kernel(u64 kaslr_offset, u64 va_offset, int root_level)
  	 * [_stext, _text) isn't executed after boot and contains some
  	 * non-executable, unpredictable data, so map it non-executable.
  	 */
@@ -132,7 +134,7 @@ index f933825..75c58ee 100644
  
  	if (twopass) {
  		if (IS_ENABLED(CONFIG_RELOCATABLE))
-@@ -115,7 +128,7 @@ static void __init map_kernel(u64 kaslr_offset, u64 va_offset, int root_level)
+@@ -115,7 +130,7 @@ static void __init map_kernel(u64 kaslr_offset, u64 va_offset, int root_level)
  		 * potential TLB conflicts when creating the contiguous
  		 * descriptors.
  		 */
@@ -141,7 +143,7 @@ index f933825..75c58ee 100644
  			      root_level);
  		dsb(ishst);
  		isb();
-@@ -126,16 +139,26 @@ static void __init map_kernel(u64 kaslr_offset, u64 va_offset, int root_level)
+@@ -126,16 +141,26 @@ static void __init map_kernel(u64 kaslr_offset, u64 va_offset, int root_level)
  		 * Remap these segments with different permissions
  		 * No new page table allocations should be needed
  		 */
@@ -173,7 +175,7 @@ index f933825..75c58ee 100644
  }
  
  static void noinline __section(".idmap.text") set_ttbr0_for_lpa2(phys_addr_t ttbr)
-@@ -239,15 +262,36 @@ static bool __init ng_mappings_allowed(void)
+@@ -239,15 +264,36 @@ static bool __init ng_mappings_allowed(void)
  	return true;
  }
  
@@ -214,7 +216,7 @@ index f933825..75c58ee 100644
  
  	/* Clear BSS and the initial page tables */
  	memset(__bss_start, 0, (char *)init_pg_end - (char *)__bss_start);
-@@ -256,6 +300,9 @@ asmlinkage void __init early_map_kernel(u64 boot_status, phys_addr_t fdt)
+@@ -256,6 +302,9 @@ asmlinkage void __init early_map_kernel(u64 boot_status, phys_addr_t fdt)
  	chosen = fdt_path_offset(fdt_mapped, chosen_str);
  	init_feature_override(boot_status, fdt_mapped, chosen);
  
@@ -224,7 +226,7 @@ index f933825..75c58ee 100644
  	if (IS_ENABLED(CONFIG_ARM64_64K_PAGES) && !cpu_has_lva()) {
  		va_bits = VA_BITS_MIN;
  	} else if (IS_ENABLED(CONFIG_ARM64_LPA2) && !cpu_has_lpa2()) {
-@@ -286,5 +333,11 @@ asmlinkage void __init early_map_kernel(u64 boot_status, phys_addr_t fdt)
+@@ -286,5 +335,11 @@ asmlinkage void __init early_map_kernel(u64 boot_status, phys_addr_t fdt)
  		remap_idmap_for_lpa2();
  
  	va_base = KIMAGE_VADDR + kaslr_offset;
