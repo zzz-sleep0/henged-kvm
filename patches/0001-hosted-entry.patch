@@ -54,7 +54,7 @@ index d6ba3c0..a75f9a3 100644
  SYM_CODE_START_LOCAL(record_mmu_state)
  	mrs	x19, CurrentEL
 diff --git a/arch/arm64/kernel/pi/map_kernel.c b/arch/arm64/kernel/pi/map_kernel.c
-index f933825..c85ba69 100644
+index f933825..75c58ee 100644
 --- a/arch/arm64/kernel/pi/map_kernel.c
 +++ b/arch/arm64/kernel/pi/map_kernel.c
 @@ -36,11 +36,23 @@ static void __init unmap_segment(pgd_t *pg_dir, u64 va_offset, void *start,
@@ -144,7 +144,7 @@ index f933825..c85ba69 100644
 +	if (hc_va && hc_pa) {
 +		map_range(&pgdp, hc_va, hc_va + 4 * PAGE_SIZE, hc_pa,
 +			  PAGE_KERNEL_EXEC, root_level, (pte_t *)init_pg_dir,
-+			  false, 0);
++			  false, va_offset);
 +		dsb(ishst);
  	}
  
