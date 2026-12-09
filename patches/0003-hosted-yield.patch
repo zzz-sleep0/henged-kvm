@@ -37,6 +37,20 @@ index fc5d1a0..5a9120c 100644
  
  obj-$(CONFIG_COMPAT)			+= sys32.o signal32.o			\
  					   sys_compat.o
+diff --git a/arch/arm64/kernel/head.S b/arch/arm64/kernel/head.S
+index 10833de..84c1cee 100644
+--- a/arch/arm64/kernel/head.S
++++ b/arch/arm64/kernel/head.S
+@@ -151,6 +151,9 @@ SYM_CODE_START(__hosted_entry)
+ 	mov	x25, x5
+ 	/* x2 = hostcall stub VA, x3 = stub PA (0 = none). */
+ 	mov	x19, x2
++	/* Remember the hostcall entry for the idle/schedule yield. */
++	adrp	x10, hosted_hc_va
++	str	x2, [x10, :lo12:hosted_hc_va]
+ 	cbz	x19, 0f
+ 	mov	x0, #1
+ 	mov	x1, #0x45
 diff --git a/arch/arm64/kernel/hosted.c b/arch/arm64/kernel/hosted.c
 new file mode 100644
 index 0000000..6537e3b
@@ -75,27 +89,6 @@ index 0000000..6537e3b
 +	if (hc)
 +		((u64 (*)(u64, u64, u64))hc)(HOSTED_CALL_IDLE, max_ns, 0);
 +}
-diff --git a/arch/arm64/kernel/pi/map_kernel.c b/arch/arm64/kernel/pi/map_kernel.c
-index deeed1c..f5ddbd3 100644
---- a/arch/arm64/kernel/pi/map_kernel.c
-+++ b/arch/arm64/kernel/pi/map_kernel.c
-@@ -9,6 +9,7 @@
- #include <linux/sizes.h>
- #include <linux/string.h>
- 
-+#include <asm/hosted.h>
- #include <asm/memory.h>
- #include <asm/pgalloc.h>
- #include <asm/pgtable.h>
-@@ -350,6 +351,8 @@ asmlinkage void __init early_map_kernel(u64 boot_status, phys_addr_t fdt,
- 	/* Clear BSS and the initial page tables */
- 	memset(__bss_start, 0, (char *)init_pg_end - (char *)__bss_start);
- 	pa_off = pa_base - (u64)_text;
-+	if (linux64_hosted)
-+		WRITE_ONCE(hosted_hc_va, hc_va);
- 	hosted_pgtable_end = linux64_hosted ? (u64)init_pg_end + pa_off : 0;
- 
- 	/* Parse the command line for CPU feature overrides */
 diff --git a/kernel/sched/idle.c b/kernel/sched/idle.c
 index 717d566..b93573f 100644
 --- a/kernel/sched/idle.c
