@@ -30,6 +30,7 @@ index d6ba3c0..a75f9a3 100644
 + * map_kernel(), which is what __primary_switch would do after enabling the
 + * MMU on bare metal.
 + */
++	__INIT
 +SYM_CODE_START(__hosted_entry)
 +	mov	x21, x0
 +	mov	x20, x1
@@ -63,7 +64,7 @@ index d6ba3c0..a75f9a3 100644
 +	br	x8
 +SYM_CODE_END(__hosted_entry)
 +
- 	__INIT
+-	__INIT
  SYM_CODE_START_LOCAL(record_mmu_state)
  	mrs	x19, CurrentEL
 diff --git a/arch/arm64/kernel/pi/map_kernel.c b/arch/arm64/kernel/pi/map_kernel.c
