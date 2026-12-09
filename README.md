@@ -6,6 +6,8 @@ Cloud build of the guest Linux kernel for the EL1 hosted-kernel experiment.
 - `patches/0002-hosted-safe-pagetables.patch` separates target mapping offsets
   from current page-table access offsets and activates new roots through the
   shared loader trampoline.
+- `patches/0003-hosted-yield.patch` remembers the hostcall entry and hands the
+  CPU back from the idle loop (`HOSTED_CALL_IDLE`) so the host can schedule.
 - `config/guest_defconfig` is finalized by the workflow and checked by
   `scripts/check-hosted-config.py`: 39-bit VA, 4K pages, no relocation,
   PAC, BTI, SCS or LTO.

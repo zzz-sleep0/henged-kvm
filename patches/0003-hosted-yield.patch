@@ -1,0 +1,123 @@
+diff --git a/arch/arm64/include/asm/hosted.h b/arch/arm64/include/asm/hosted.h
+new file mode 100644
+index 0000000..4461bb6
+--- /dev/null
++++ b/arch/arm64/include/asm/hosted.h
+@@ -0,0 +1,20 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef __ASM_HOSTED_H
++#define __ASM_HOSTED_H
++
++#include <linux/types.h>
++
++/*
++ * Loader hostcall ids.  The loader enters a hosted kernel with the hostcall
++ * entry in x2; every call is "blr hc_va" with x0 = id, x1..x2 = arguments.
++ */
++#define HOSTED_CALL_SET_TTBR	3
++#define HOSTED_CALL_IDLE	4
++#define HOSTED_CALL_YIELD	5
++
++extern u64 hosted_hc_va;
++
++void hosted_idle(u64 max_ns);
++void hosted_yield(void);
++
++#endif /* __ASM_HOSTED_H */
+diff --git a/arch/arm64/kernel/Makefile b/arch/arm64/kernel/Makefile
+index fc5d1a0..5a9120c 100644
+--- a/arch/arm64/kernel/Makefile
++++ b/arch/arm64/kernel/Makefile
+@@ -37,7 +37,7 @@ obj-y			:= debug-monitors.o entry.o irq.o fpsimd.o		\
+ 			   cpufeature.o alternative.o cacheinfo.o		\
+ 			   smp.o smp_spin_table.o topology.o smccc-call.o	\
+ 			   syscall.o proton-pack.o idle.o patching.o pi/	\
+-			   jump_label.o
++			   jump_label.o hosted.o
+ 
+ obj-$(CONFIG_COMPAT)			+= sys32.o signal32.o			\
+ 					   sys_compat.o
+diff --git a/arch/arm64/kernel/hosted.c b/arch/arm64/kernel/hosted.c
+new file mode 100644
+index 0000000..c83b8d8
+--- /dev/null
++++ b/arch/arm64/kernel/hosted.c
+@@ -0,0 +1,32 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Hand the host CPU back from a hosted kernel.
++ *
++ * A hosted kernel shares its CPU with the loader's host kernel: while the
++ * hosted kernel runs with IRQs masked, the host cannot schedule or service
++ * its own watchdogs.  Idle and scheduling points call back into the loader
++ * through hc_va so the host gets bounded time to run.
++ */
++#include <linux/init.h>
++#include <linux/kernel.h>
++#include <linux/types.h>
++
++#include <asm/hosted.h>
++
++u64 hosted_hc_va __ro_after_init;
++
++void hosted_yield(void)
++{
++	u64 hc = READ_ONCE(hosted_hc_va);
++
++	if (hc)
++		((u64 (*)(u64, u64, u64))hc)(HOSTED_CALL_YIELD, 0, 0);
++}
++
++void hosted_idle(u64 max_ns)
++{
++	u64 hc = READ_ONCE(hosted_hc_va);
++
++	if (hc)
++		((u64 (*)(u64, u64, u64))hc)(HOSTED_CALL_IDLE, max_ns, 0);
++}
+diff --git a/arch/arm64/kernel/pi/map_kernel.c b/arch/arm64/kernel/pi/map_kernel.c
+index deeed1c..f5ddbd3 100644
+--- a/arch/arm64/kernel/pi/map_kernel.c
++++ b/arch/arm64/kernel/pi/map_kernel.c
+@@ -9,6 +9,7 @@
+ #include <linux/sizes.h>
+ #include <linux/string.h>
+ 
++#include <asm/hosted.h>
+ #include <asm/memory.h>
+ #include <asm/pgalloc.h>
+ #include <asm/pgtable.h>
+@@ -350,6 +351,8 @@ asmlinkage void __init early_map_kernel(u64 boot_status, phys_addr_t fdt,
+ 	/* Clear BSS and the initial page tables */
+ 	memset(__bss_start, 0, (char *)init_pg_end - (char *)__bss_start);
+ 	pa_off = pa_base - (u64)_text;
++	if (linux64_hosted)
++		WRITE_ONCE(hosted_hc_va, hc_va);
+ 	hosted_pgtable_end = linux64_hosted ? (u64)init_pg_end + pa_off : 0;
+ 
+ 	/* Parse the command line for CPU feature overrides */
+diff --git a/kernel/sched/idle.c b/kernel/sched/idle.c
+index 717d566..b93573f 100644
+--- a/kernel/sched/idle.c
++++ b/kernel/sched/idle.c
+@@ -12,6 +12,8 @@
+ #include "sched.h"
+ #include "smp.h"
+ 
++#include <asm/hosted.h>
++
+ /* Linker adds these: start and end of __cpuidle functions */
+ extern char __cpuidle_text_start[], __cpuidle_text_end[];
+ 
+@@ -306,6 +308,11 @@ static void do_idle(void)
+ 	tick_nohz_idle_enter();
+ 
+ 	while (!need_resched()) {
++		/*
++		 * Hosted: hand the CPU back to the loader's host for a
++		 * bounded window before going to sleep.
++		 */
++		hosted_idle(20 * NSEC_PER_MSEC);
+ 
+ 		/*
+ 		 * Interrupts shouldn't be re-enabled from that point on until

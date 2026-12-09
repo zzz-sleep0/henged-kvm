@@ -49,6 +49,7 @@ jobs:
           cd linux
           git apply ../patches/0001-hosted-entry.patch
           git apply ../patches/0002-hosted-safe-pagetables.patch
+          git apply ../patches/0003-hosted-yield.patch
 
       - name: Verify hosted patch
         run: |
