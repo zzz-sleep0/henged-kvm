@@ -1,8 +1,8 @@
 diff --git a/arch/arm64/kernel/head.S b/arch/arm64/kernel/head.S
-index d6ba3c0..ab8f88f 100644
+index d6ba3c0..a75f9a3 100644
 --- a/arch/arm64/kernel/head.S
 +++ b/arch/arm64/kernel/head.S
-@@ -130,6 +130,46 @@ SYM_CODE_START(primary_entry)
+@@ -130,6 +130,50 @@ SYM_CODE_START(primary_entry)
  	b	__primary_switch
  SYM_CODE_END(primary_entry)
  
@@ -31,6 +31,10 @@ index d6ba3c0..ab8f88f 100644
 +	mov	x1, #0x45
 +	blr	x19
 +0:	mov	x19, xzr
++	/* kimage_voffset = _text (virtual) - _text (physical) */
++	adrp	x10, _text
++	sub	x10, x10, x24
++	str_l	x10, kimage_voffset, x5
 +	adrp	x1, early_init_stack
 +	mov	sp, x1
 +	mov	x29, xzr
@@ -50,7 +54,7 @@ index d6ba3c0..ab8f88f 100644
  SYM_CODE_START_LOCAL(record_mmu_state)
  	mrs	x19, CurrentEL
 diff --git a/arch/arm64/kernel/pi/map_kernel.c b/arch/arm64/kernel/pi/map_kernel.c
-index f933825..8370f4d 100644
+index f933825..c85ba69 100644
 --- a/arch/arm64/kernel/pi/map_kernel.c
 +++ b/arch/arm64/kernel/pi/map_kernel.c
 @@ -36,11 +36,23 @@ static void __init unmap_segment(pgd_t *pg_dir, u64 va_offset, void *start,
@@ -156,7 +160,7 @@ index f933825..8370f4d 100644
  }
  
  static void noinline __section(".idmap.text") set_ttbr0_for_lpa2(phys_addr_t ttbr)
-@@ -239,15 +262,39 @@ static bool __init ng_mappings_allowed(void)
+@@ -239,15 +262,36 @@ static bool __init ng_mappings_allowed(void)
  	return true;
  }
  
@@ -184,13 +188,10 @@ index f933825..8370f4d 100644
 +	 */
 +	void *fdt_mapped = linux64_hosted ? (void *)fdt : map_fdt(fdt);
 +
-+	if (linux64_hosted) {
++	if (linux64_hosted)
 +		pa_base = pa_base_arg;
-+		/* the image is not at its link address: __pa_symbol() needs this */
-+		kimage_voffset = pa_base - KIMAGE_VADDR;
-+	} else {
++	else
 +		pa_base = (u64)&_text;
-+	}
 +	kaslr_offset = pa_base % MIN_KIMG_ALIGN;
 +
 +	boot_status &= ~LINUX64_HOSTED;
@@ -200,7 +201,7 @@ index f933825..8370f4d 100644
  
  	/* Clear BSS and the initial page tables */
  	memset(__bss_start, 0, (char *)init_pg_end - (char *)__bss_start);
-@@ -256,6 +303,9 @@ asmlinkage void __init early_map_kernel(u64 boot_status, phys_addr_t fdt)
+@@ -256,6 +300,9 @@ asmlinkage void __init early_map_kernel(u64 boot_status, phys_addr_t fdt)
  	chosen = fdt_path_offset(fdt_mapped, chosen_str);
  	init_feature_override(boot_status, fdt_mapped, chosen);
  
@@ -210,7 +211,7 @@ index f933825..8370f4d 100644
  	if (IS_ENABLED(CONFIG_ARM64_64K_PAGES) && !cpu_has_lva()) {
  		va_bits = VA_BITS_MIN;
  	} else if (IS_ENABLED(CONFIG_ARM64_LPA2) && !cpu_has_lpa2()) {
-@@ -286,5 +336,11 @@ asmlinkage void __init early_map_kernel(u64 boot_status, phys_addr_t fdt)
+@@ -286,5 +333,11 @@ asmlinkage void __init early_map_kernel(u64 boot_status, phys_addr_t fdt)
  		remap_idmap_for_lpa2();
  
  	va_base = KIMAGE_VADDR + kaslr_offset;
