@@ -1,0 +1,40 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""Reject kernel configurations unsupported by the EL1 hosted loader."""
+import pathlib
+import sys
+
+config = {}
+for line in pathlib.Path(sys.argv[1]).read_text().splitlines():
+    if line.startswith("CONFIG_") and "=" in line:
+        key, value = line.split("=", 1)
+        config[key] = value
+    elif line.startswith("# CONFIG_") and line.endswith(" is not set"):
+        config[line[2:-11]] = "n"
+
+required = {
+    "CONFIG_EXPERT": "y",
+    "CONFIG_ARM64_4K_PAGES": "y",
+    "CONFIG_ARM64_VA_BITS": "39",
+    "CONFIG_PGTABLE_LEVELS": "3",
+    "CONFIG_ARM64_PA_BITS": "48",
+    "CONFIG_RELOCATABLE": "n",
+    "CONFIG_RANDOMIZE_BASE": "n",
+    "CONFIG_ARM64_PTR_AUTH": "n",
+    "CONFIG_ARM64_PTR_AUTH_KERNEL": "n",
+    "CONFIG_ARM64_BTI": "n",
+    "CONFIG_ARM64_BTI_KERNEL": "n",
+    "CONFIG_SHADOW_CALL_STACK": "n",
+    "CONFIG_UNWIND_PATCH_PAC_INTO_SCS": "n",
+    "CONFIG_KASAN": "n",
+    "CONFIG_LTO_NONE": "y",
+}
+errors = []
+for key, expected in required.items():
+    # Kconfig removes invisible dependent booleans from .config altogether.
+    actual = config.get(key, "n")
+    print(f"{key}={actual} (required {expected})")
+    if actual != expected:
+        errors.append(key)
+if errors:
+    sys.exit("Unsupported hosted configuration: " + ", ".join(errors))

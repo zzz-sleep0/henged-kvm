@@ -48,6 +48,7 @@ jobs:
         run: |
           cd linux
           git apply ../patches/0001-hosted-entry.patch
+          git apply ../patches/0002-hosted-safe-pagetables.patch
 
       - name: Verify hosted patch
         run: |
@@ -72,8 +73,13 @@ jobs:
             --disable EXT4_FS --disable XFS_FS --disable BTRFS_FS \
             --disable F2FS_FS --disable SQUASHFS --disable NFS_FS \
             --disable CIFS --disable FUSE_FS --disable OVERLAY_FS \
-            --disable RELOCATABLE --enable DEBUG_INFO_NONE
+            --enable EXPERT --disable RANDOMIZE_BASE --disable RELOCATABLE \
+            --disable ARM64_PTR_AUTH --disable ARM64_PTR_AUTH_KERNEL \
+            --disable ARM64_BTI --disable ARM64_BTI_KERNEL \
+            --disable SHADOW_CALL_STACK --disable UNWIND_PATCH_PAC_INTO_SCS \
+            --enable DEBUG_INFO_NONE
           make ARCH=arm64 LLVM=-18 olddefconfig
+          python3 ../scripts/check-hosted-config.py .config
 
       - name: Build Image
         run: |
@@ -90,6 +96,16 @@ jobs:
           cp linux/arch/arm64/kernel/head.S diag/ 2>/dev/null || true
           cp linux/arch/arm64/kernel/pi/pi.h diag/ 2>/dev/null || true
           cp linux/arch/arm64/kernel/pi/map_kernel.o diag/ 2>/dev/null || true
+          cp linux/arch/arm64/kernel/pi/map_range.c diag/ 2>/dev/null || true
+          cp linux/arch/arm64/kernel/pi/map_range.o diag/ 2>/dev/null || true
+          cp linux/.config diag/kernel.config 2>/dev/null || true
+          if [ -f linux/arch/arm64/boot/Image ]; then
+            git rev-parse HEAD > diag/build-manifest.txt
+            git -C linux rev-parse HEAD >> diag/build-manifest.txt
+            clang-18 --version >> diag/build-manifest.txt
+            sha256sum linux/arch/arm64/boot/Image linux/System.map \
+              diag/kernel.config >> diag/build-manifest.txt
+          fi
 
       - name: Save ccache
         if: always()

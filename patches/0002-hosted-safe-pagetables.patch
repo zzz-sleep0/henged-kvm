@@ -1,0 +1,299 @@
+diff --git a/arch/arm64/include/asm/kernel-pgtable.h b/arch/arm64/include/asm/kernel-pgtable.h
+index beb6f48..d51ef05 100644
+--- a/arch/arm64/include/asm/kernel-pgtable.h
++++ b/arch/arm64/include/asm/kernel-pgtable.h
+@@ -55,8 +55,10 @@
+ 	+ EARLY_LEVEL(3, (lvls), (vstart), (vend), add) /* each entry needs a next level page table */	\
+ 	+ EARLY_LEVEL(2, (lvls), (vstart), (vend), add)	/* each entry needs a next level page table */	\
+ 	+ EARLY_LEVEL(1, (lvls), (vstart), (vend), add))/* each entry needs a next level page table */
++/* Extra levels for the hosted switch pages and the separately mapped FDT. */
++#define HOSTED_EXTRA_PAGES	8
+ #define INIT_DIR_SIZE (PAGE_SIZE * (EARLY_PAGES(SWAPPER_PGTABLE_LEVELS, KIMAGE_VADDR, _end, EXTRA_PAGE) \
+-				    + EARLY_SEGMENT_EXTRA_PAGES + 512))
++				    + EARLY_SEGMENT_EXTRA_PAGES + HOSTED_EXTRA_PAGES))
+ 
+ #define INIT_IDMAP_DIR_PAGES	(EARLY_PAGES(INIT_IDMAP_PGTABLE_LEVELS, KIMAGE_VADDR, kimage_limit, 1))
+ #define INIT_IDMAP_DIR_SIZE	((INIT_IDMAP_DIR_PAGES + EARLY_IDMAP_EXTRA_PAGES) * PAGE_SIZE)
+diff --git a/arch/arm64/kernel/head.S b/arch/arm64/kernel/head.S
+index a75f9a3..9ff68a5 100644
+--- a/arch/arm64/kernel/head.S
++++ b/arch/arm64/kernel/head.S
+@@ -170,7 +170,12 @@ SYM_CODE_START(__hosted_entry)
+ 	mov	x5, x25
+ 	bl	__pi_early_map_kernel
+ 	ldr	x8, =__primary_switched
++	/* __primary_switched expects the physical KERNEL_START and FDT. */
+ 	adrp	x0, KERNEL_START
++	adrp	x9, _text
++	sub	x0, x0, x9
++	add	x0, x0, x24
++	and	x20, x20, #0x7fffffffffffffff
+ 	br	x8
+ SYM_CODE_END(__hosted_entry)
+ 
+diff --git a/arch/arm64/kernel/pi/map_kernel.c b/arch/arm64/kernel/pi/map_kernel.c
+index 38f8325..deeed1c 100644
+--- a/arch/arm64/kernel/pi/map_kernel.c
++++ b/arch/arm64/kernel/pi/map_kernel.c
+@@ -20,27 +20,46 @@ extern const u8 __eh_frame_start[], __eh_frame_end[];
+ 
+ extern void idmap_cpu_replace_ttbr1(phys_addr_t pgdir);
+ 
++#define LINUX64_HOSTED		(1ULL << 63)
++#define LINUX64_FDT_VA		0xffffffc100000000ULL
++#define LINUX64_HC_SET_TTBR	3
++#define LINUX64_TTBR_ACK		0x47545442
++
++static void __init hosted_replace_ttbr1(u64 hc_va, phys_addr_t pgdir)
++{
++	u64 ack = ((u64 (*)(u64, u64))hc_va)(LINUX64_HC_SET_TTBR, pgdir);
++
++	/* An older loader must not silently return without switching tables. */
++	if (ack != LINUX64_TTBR_ACK) {
++		asm volatile("brk #0x103");
++		__builtin_unreachable();
++	}
++}
++
+ static void __init map_segment(pgd_t *pg_dir, phys_addr_t *pgd, u64 va_offset,
+ 			       void *start, void *end, pgprot_t prot,
+-			       bool may_use_cont, int root_level)
++			       bool may_use_cont, int root_level,
++			       u64 table_va_offset)
+ {
+ 	map_range(pgd, ((u64)start + va_offset) & ~PAGE_OFFSET,
+ 		  ((u64)end + va_offset) & ~PAGE_OFFSET, (u64)start,
+-		  prot, root_level, (pte_t *)pg_dir, may_use_cont, 0);
++		  prot, root_level, (pte_t *)pg_dir, may_use_cont,
++		  table_va_offset);
+ }
+ 
+ static void __init unmap_segment(pgd_t *pg_dir, u64 va_offset, void *start,
+-				 void *end, int root_level)
++				 void *end, int root_level, u64 table_va_offset)
+ {
+ 	map_segment(pg_dir, NULL, va_offset, start, end, __pgprot(0),
+-		    false, root_level);
++		    false, root_level, table_va_offset);
+ }
+ 
+ static void __init map_kernel(u64 kaslr_offset, u64 va_offset, int root_level,
+-			      u64 hc_va, u64 hc_pa, u64 pa_off, bool hosted)
++			      u64 hc_va, u64 hc_pa, u64 pa_off, bool hosted,
++			      phys_addr_t fdt, u64 fdt_size)
+ {
+-	/* clang folds this to 0 at -O2 unless it is made opaque */
+-	OPTIMIZER_HIDE_VAR(va_offset);
++	/* PI symbols are addresses in the CPU's current execution mapping. */
++	u64 table_va_offset = -pa_off;
+ 	unsigned long t_text = (unsigned long)_text + pa_off;
+ 	unsigned long t_stext = (unsigned long)_stext + pa_off;
+ 	unsigned long t_etext = (unsigned long)_etext + pa_off;
+@@ -53,8 +72,7 @@ static void __init map_kernel(u64 kaslr_offset, u64 va_offset, int root_level,
+ 	unsigned long t_end = (unsigned long)_end + pa_off;
+ 	bool enable_scs = IS_ENABLED(CONFIG_UNWIND_PATCH_PAC_INTO_SCS);
+ 	bool twopass = IS_ENABLED(CONFIG_RELOCATABLE);
+-	phys_addr_t pgdp = (phys_addr_t)init_pg_dir +
+-			   (hosted ? pa_off : 0) + PAGE_SIZE;
++	phys_addr_t pgdp = (phys_addr_t)init_pg_dir + pa_off + PAGE_SIZE;
+ 	pgprot_t text_prot = PAGE_KERNEL_ROX;
+ 	pgprot_t data_prot = PAGE_KERNEL;
+ 	pgprot_t prot;
+@@ -97,21 +115,37 @@ static void __init map_kernel(u64 kaslr_offset, u64 va_offset, int root_level,
+ 	 * non-executable, unpredictable data, so map it non-executable.
+ 	 */
+ 	map_segment(init_pg_dir, &pgdp, va_offset, (void *)t_text, (void *)t_stext,
+-		    data_prot, false, root_level);
++		    data_prot, false, root_level,
++		    table_va_offset);
+ 	map_segment(init_pg_dir, &pgdp, va_offset, (void *)t_stext, (void *)t_etext,
+-		    prot, !twopass, root_level);
++		    prot, !twopass, root_level, table_va_offset);
+ 	map_segment(init_pg_dir, &pgdp, va_offset, (void *)t_rodata,
+-		    (void *)t_inittext_begin, data_prot, false, root_level);
++		    (void *)t_inittext_begin, data_prot, false, root_level,
++		    table_va_offset);
+ 	map_segment(init_pg_dir, &pgdp, va_offset, (void *)t_inittext_begin,
+-		    (void *)t_inittext_end, prot, false, root_level);
++		    (void *)t_inittext_end, prot, false, root_level,
++		    table_va_offset);
+ 	map_segment(init_pg_dir, &pgdp, va_offset, (void *)t_initdata_begin,
+-		    (void *)t_initdata_end, data_prot, false, root_level);
++		    (void *)t_initdata_end, data_prot, false, root_level,
++		    table_va_offset);
+ 	map_segment(init_pg_dir, &pgdp, va_offset, (void *)t_data, (void *)t_end,
+-		    data_prot, true, root_level);
++		    data_prot, true, root_level, table_va_offset);
++	if (hosted) {
++		/* Keep the switch code, diagnostic VBAR, and FDT across both roots. */
++		map_range(&pgdp, hc_va, hc_va + 4 * PAGE_SIZE, hc_pa,
++			  PAGE_KERNEL_EXEC, root_level, (pte_t *)init_pg_dir,
++			  false, table_va_offset);
++		map_range(&pgdp, LINUX64_FDT_VA,
++			  LINUX64_FDT_VA + PAGE_ALIGN(fdt_size), fdt,
++			  PAGE_KERNEL, root_level, (pte_t *)init_pg_dir,
++			  false, table_va_offset);
++	}
+ 	dsb(ishst);
+ 
+-	idmap_cpu_replace_ttbr1((phys_addr_t)init_pg_dir +
+-				(hosted ? pa_off : 0));
++	if (hosted)
++		hosted_replace_ttbr1(hc_va, (phys_addr_t)init_pg_dir + pa_off);
++	else
++		idmap_cpu_replace_ttbr1((phys_addr_t)init_pg_dir);
+ 
+ 	if (twopass) {
+ 		if (IS_ENABLED(CONFIG_RELOCATABLE))
+@@ -131,7 +165,7 @@ static void __init map_kernel(u64 kaslr_offset, u64 va_offset, int root_level,
+ 		 * descriptors.
+ 		 */
+ 		unmap_segment(init_pg_dir, va_offset, (void *)t_stext, (void *)t_etext,
+-			      root_level);
++			      root_level, table_va_offset);
+ 		dsb(ishst);
+ 		isb();
+ 		__tlbi(vmalle1);
+@@ -141,17 +175,12 @@ static void __init map_kernel(u64 kaslr_offset, u64 va_offset, int root_level,
+ 		 * Remap these segments with different permissions
+ 		 * No new page table allocations should be needed
+ 		 */
+-		map_segment(init_pg_dir, NULL, va_offset, (void *)t_stext, (void *)t_etext,
+-			    text_prot, true, root_level);
++		map_segment(init_pg_dir, NULL, va_offset, (void *)t_stext,
++			    (void *)t_etext, text_prot, true, root_level,
++			    table_va_offset);
+ 		map_segment(init_pg_dir, NULL, va_offset, (void *)t_inittext_begin,
+-			    (void *)t_inittext_end, text_prot, false, root_level);
+-	}
+-
+-	if (hc_va && hc_pa) {
+-		map_range(&pgdp, hc_va, hc_va + 4 * PAGE_SIZE, hc_pa,
+-			  PAGE_KERNEL_EXEC, root_level, (pte_t *)init_pg_dir,
+-			  false, va_offset);
+-		dsb(ishst);
++			    (void *)t_inittext_end, text_prot, false, root_level,
++			    table_va_offset);
+ 	}
+ 
+ 	/* Copy the root page table to its final location */
+@@ -159,8 +188,11 @@ static void __init map_kernel(u64 kaslr_offset, u64 va_offset, int root_level,
+ 		      : (void *)swapper_pg_dir + va_offset,
+ 	       init_pg_dir, PAGE_SIZE);
+ 	dsb(ishst);
+-	idmap_cpu_replace_ttbr1((phys_addr_t)swapper_pg_dir +
+-				(hosted ? pa_off : 0));
++	if (hosted)
++		hosted_replace_ttbr1(hc_va, (phys_addr_t)swapper_pg_dir + pa_off);
++	else
++		idmap_cpu_replace_ttbr1((phys_addr_t)swapper_pg_dir);
++	hosted_pgtable_end = 0;
+ }
+ 
+ static void noinline __section(".idmap.text") set_ttbr0_for_lpa2(phys_addr_t ttbr)
+@@ -264,8 +296,6 @@ static bool __init ng_mappings_allowed(void)
+ 	return true;
+ }
+ 
+-#define LINUX64_HOSTED		(1ULL << 63)
+-
+ asmlinkage void __init early_map_kernel(u64 boot_status, phys_addr_t fdt,
+ 					u64 hc_va, u64 hc_pa, u64 pa_base_arg,
+ 					u64 stage)
+@@ -276,13 +306,35 @@ asmlinkage void __init early_map_kernel(u64 boot_status, phys_addr_t fdt,
+ 	int root_level = 4 - CONFIG_PGTABLE_LEVELS;
+ 	int va_bits = VA_BITS;
+ 	bool linux64_hosted = boot_status & LINUX64_HOSTED;
++	u64 pa_off, fdt_size = 0;
+ 	int chosen;
+-	/*
+-	 * Hosted: the loader has already mapped the FDT (at its physical
+-	 * address as a virtual one) and there is no idmap to build PTEs in, so
+-	 * map_fdt()'s "we are idmapped here" arithmetic does not apply.
+-	 */
+-	void *fdt_mapped = linux64_hosted ? (void *)fdt : map_fdt(fdt);
++	void *fdt_mapped;
++
++	if (linux64_hosted) {
++		/* The current loader supports only this fixed, non-relocatable ABI. */
++		if (IS_ENABLED(CONFIG_RELOCATABLE) ||
++		    IS_ENABLED(CONFIG_ARM64_PTR_AUTH_KERNEL) ||
++		    IS_ENABLED(CONFIG_ARM64_BTI_KERNEL) ||
++		    IS_ENABLED(CONFIG_SHADOW_CALL_STACK) ||
++		    IS_ENABLED(CONFIG_UNWIND_PATCH_PAC_INTO_SCS) ||
++		    VA_BITS != 39 || PAGE_SHIFT != 12 ||
++		    (u64)_text != KIMAGE_VADDR ||
++		    (pa_base_arg & (MIN_KIMG_ALIGN - 1)) ||
++		    !hc_va || (hc_va & ~PAGE_MASK) ||
++		    !hc_pa || (hc_pa & ~PAGE_MASK) || (fdt & ~PAGE_MASK)) {
++			asm volatile("brk #0x104");
++			__builtin_unreachable();
++		}
++		fdt_mapped = (void *)LINUX64_FDT_VA;
++		if (fdt_check_header(fdt_mapped) ||
++		    fdt_totalsize(fdt_mapped) > MAX_FDT_SIZE) {
++			asm volatile("brk #0x105");
++			__builtin_unreachable();
++		}
++		fdt_size = fdt_totalsize(fdt_mapped);
++	} else {
++		fdt_mapped = map_fdt(fdt);
++	}
+ 
+ 	if (linux64_hosted)
+ 		pa_base = pa_base_arg;
+@@ -297,6 +349,8 @@ asmlinkage void __init early_map_kernel(u64 boot_status, phys_addr_t fdt,
+ 
+ 	/* Clear BSS and the initial page tables */
+ 	memset(__bss_start, 0, (char *)init_pg_end - (char *)__bss_start);
++	pa_off = pa_base - (u64)_text;
++	hosted_pgtable_end = linux64_hosted ? (u64)init_pg_end + pa_off : 0;
+ 
+ 	/* Parse the command line for CPU feature overrides */
+ 	chosen = fdt_path_offset(fdt_mapped, chosen_str);
+@@ -336,7 +390,7 @@ asmlinkage void __init early_map_kernel(u64 boot_status, phys_addr_t fdt,
+ 
+ 	va_base = KIMAGE_VADDR + kaslr_offset;
+ 	map_kernel(kaslr_offset, va_base - pa_base, root_level, hc_va, hc_pa,
+-		   pa_base - KIMAGE_VADDR, linux64_hosted);
++		   pa_off, linux64_hosted, fdt, fdt_size);
+ 
+ 	if (hc_va && stage == 3)
+ 		((void (*)(u64, u64))hc_va)(0, 3);
+diff --git a/arch/arm64/kernel/pi/map_range.c b/arch/arm64/kernel/pi/map_range.c
+index 761b148..9c2ccde 100644
+--- a/arch/arm64/kernel/pi/map_range.c
++++ b/arch/arm64/kernel/pi/map_range.c
+@@ -11,6 +11,8 @@
+ 
+ #include "pi.h"
+ 
++phys_addr_t hosted_pgtable_end __initdata;
++
+ /**
+  * map_range - Map a contiguous range of physical pages into virtual memory
+  *
+@@ -57,6 +59,11 @@ void __init map_range(phys_addr_t *pte, u64 start, u64 end, phys_addr_t pa,
+ 			 * table mapping if necessary and recurse.
+ 			 */
+ 			if (pte_none(*tbl)) {
++				if (hosted_pgtable_end &&
++				    (!pte || *pte >= hosted_pgtable_end)) {
++					asm volatile("brk #0x106");
++					__builtin_unreachable();
++				}
+ 				*tbl = __pte(__phys_to_pte_val(*pte) |
+ 					     PMD_TYPE_TABLE | PMD_TABLE_UXN);
+ 				*pte += PTRS_PER_PTE * sizeof(pte_t);
+diff --git a/arch/arm64/kernel/pi/pi.h b/arch/arm64/kernel/pi/pi.h
+index 0249089..667b940 100644
+--- a/arch/arm64/kernel/pi/pi.h
++++ b/arch/arm64/kernel/pi/pi.h
+@@ -23,6 +23,7 @@ extern bool dynamic_scs_is_enabled;
+ 
+ extern pgd_t init_idmap_pg_dir[], init_idmap_pg_end[];
+ extern pgd_t init_pg_dir[], init_pg_end[];
++extern phys_addr_t hosted_pgtable_end;
+ 
+ void init_feature_override(u64 boot_status, const void *fdt, int chosen);
+ u64 kaslr_early_init(void *fdt, int chosen);
