@@ -55,10 +55,10 @@ index 10833de..84c1cee 100644
  	mov	x1, #0x45
 diff --git a/arch/arm64/kernel/hosted.c b/arch/arm64/kernel/hosted.c
 new file mode 100644
-index 0000000..78ca2b4
+index 0000000..8257caf
 --- /dev/null
 +++ b/arch/arm64/kernel/hosted.c
-@@ -0,0 +1,37 @@
+@@ -0,0 +1,39 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Hand the host CPU back from a hosted kernel and leave a stage trace the
@@ -71,7 +71,9 @@ index 0000000..78ca2b4
 +
 +#include <asm/hosted.h>
 +
-+u64 hosted_hc_va;
++/* Not in .bss: early_map_kernel() clears [__bss_start, init_pg_end) after the
++ * entry point stored this, which would silently disable every hostcall. */
++u64 hosted_hc_va __section(".data");
 +
 +void hosted_yield(void)
 +{
