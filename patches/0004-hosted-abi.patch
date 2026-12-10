@@ -1,0 +1,140 @@
+diff --git a/arch/arm64/include/asm/hosted.h b/arch/arm64/include/asm/hosted.h
+new file mode 100644
+index 000000000..e69de29bb
+diff --git a/arch/arm64/kernel/hosted.c b/arch/arm64/kernel/hosted.c
+new file mode 100644
+index 000000000..e69de29bb
+diff --git a/include/linux/hosted-abi.h b/include/linux/hosted-abi.h
+new file mode 100644
+index 000000000..f99414a97
+--- /dev/null
++++ b/include/linux/hosted-abi.h
+@@ -0,0 +1,127 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * hosted ABI: the single contract between the hosted guest kernel (patched
++ * mainline) and the KPM that hosts it.
++ *
++ * Model
++ * -----
++ * The guest may only ever touch state it owns privately.  Every operation that
++ * would otherwise have a *global* effect on the host kernel becomes one `blr`
++ * into the loader's hostcall entry.  The loader appends a ledger record and
++ * then either applies the request privately to the guest's own block or
++ * refuses it.  It never performs the global action.
++ *
++ * "Global" means: install page tables (TTBR1), install an exception vector
++ * base (VBAR_EL1), enable or acknowledge interrupts, allocate host memory,
++ * programme host timers, start host CPUs, or emit to the host console.  The
++ * guest still does everything it can inside its own private memory: building
++ * page tables, mapping its image, probing the FDT, running its scheduler,
++ * taking its own locks.
++ *
++ * Call encoding
++ * -------------
++ *   x0 = call id (allow-listed)
++ *   x1 = argument 0, x2 = argument 1, x3 = argument 2
++ *   return in x0
++ *
++ * The entry is page aligned, sits at offset 0 of the loader's 4-page shared
++ * blob (mapped at the same VA->PA in both page tables), and is passed to the
++ * guest in x2 at __hosted_entry.  Calls are synchronous, never nested, and
++ * must not block; the loader is responsible for saving anything it clobbers.
++ *
++ * Ledger
++ * ------
++ * Each call appends one record, monotonic and never silently overwritten:
++ * when the ring is full the oldest is dropped and a lost counter is bumped.
++ * A refusal (negative status) is recorded exactly like a success, so the
++ * ledger is the proof of what the host did *not* do.
++ *
++ * ID STABILITY
++ * ------------
++ * Ids 0-6 and 0xffff predate this header and are compiled into already-built
++ * guest images; they must never be renumbered or reused.  New facilities are
++ * appended.  A loader that sees an unknown id records it and returns ENOSYS.
++ */
++#ifndef _HOSTED_ABI_H
++#define _HOSTED_ABI_H
++
++/* ---- ids already baked into existing guests: never renumber ---------- */
++#define HOSTED_CALL_STAGE_OLD		0	/* arg0 = stage id, arg1 = 1/2  */
++#define HOSTED_CALL_HELLO		1	/* boot probe, arg0 = 0x4243/0x45 */
++#define HOSTED_CALL_FAULT		2	/* esr/far/elr in a0/a1/a2      */
++#define HOSTED_CALL_SET_TTBR		3	/* arg0 = root PA, ack required */
++#define HOSTED_CALL_IDLE		4	/* arg0 = max ns                */
++#define HOSTED_CALL_YIELD		5	/* give the CPU back            */
++#define HOSTED_CALL_TRACE		6	/* arg0 = guest trace id        */
++#define HOSTED_CALL_EXIT_OLD		0xffff	/* legacy exit request          */
++
++/* ---- appended after the ABI was formalised -------------------------- */
++#define HOSTED_CALL_STAGE		16	/* arg0 = stage id             */
++#define HOSTED_CALL_EXIT		17	/* arg0 = reason               */
++#define HOSTED_CALL_TIME		18	/* arg0 = HOSTED_TIME_*        */
++#define HOSTED_CALL_IRQ_SET		19	/* arg0 = 1 enable, 0 disable  */
++#define HOSTED_CALL_CONSOLE		20	/* arg0 = va, arg1 = len       */
++#define HOSTED_CALL_SMP_CPU		21	/* arg0 = cpu, arg1 = entry    */
++#define HOSTED_CALL_TIMER		22	/* arg0 = ns from now          */
++#define HOSTED_CALL_MEMORY		23	/* arg0 = bytes, arg1 = flags  */
++#define HOSTED_CALL_RESET		24	/* arg0 = reason               */
++#define HOSTED_CALL_LAST		25
++
++/* Status codes returned in x0.  Negative values mean the loader recorded the
++ * request and refused it; the guest must treat the facility as unavailable
++ * rather than retry. */
++#define HOSTED_OK			0
++#define HOSTED_EPERM			(-1)	/* global action refused       */
++#define HOSTED_ENOSYS			(-2)	/* unknown id / unimplemented  */
++#define HOSTED_EINVAL			(-3)	/* malformed argument          */
++#define HOSTED_EBUSY			(-4)	/* re-entered or not ready     */
++#define HOSTED_ERANGE			(-5)	/* outside the guest block     */
++
++/* Clocks for HOSTED_CALL_TIME. */
++#define HOSTED_TIME_COUNTER	0
++#define HOSTED_TIME_REALTIME	1
++#define HOSTED_TIME_FREQ	2
++
++#ifndef __ASSEMBLY__
++
++/*
++ * Self-contained types on purpose: this header is included both by the guest
++ * kernel (which has <linux/types.h>) and by the KPM (which has the
++ * KernelPatch ktypes.h).  Pulling either one in here makes the two define
++ * __be64/__u64 with conflicting underlying types and the KPM build fails.
++ * Both targets are LP64 aarch64, so the plain C types below are exact.
++ */
++typedef unsigned long long	hosted_u64;
++typedef long long		hosted_s64;
++
++/* Acknowledgement of a page-table install: exactly this value means the
++ * loader switched TTBR1 to the requested root.  Anything else means the
++ * guest must stop instead of running on the wrong tables. */
++#define HOSTED_TTBR_ACK			0x47545442UL
++
++/* Ledger record.  Fixed size, naturally aligned, dumpable from a panic
++ * notifier without allocating. */
++struct hosted_ledger_rec {
++	hosted_u64 seq;		/* stable record number, starts at 1      */
++	hosted_u64 call;		/* HOSTED_CALL_*                          */
++	hosted_u64 arg0;
++	hosted_u64 arg1;
++	hosted_u64 arg2;
++	hosted_s64 status;		/* HOSTED_OK or HOSTED_E*                 */
++	hosted_u64 stamp;		/* loader stamp at the time of the call   */
++};
++
++struct hosted_ledger_hdr {
++	__u32 magic;		/* HOSTED_LEDGER_MAGIC                    */
++	__u32 lost;		/* records dropped before seq resumed     */
++	hosted_u64 head;		/* total calls seen                       */
++	hosted_u64 count;		/* valid records currently held           */
++	hosted_u64 refused;		/* records whose status != OK             */
++};
++
++#define HOSTED_LEDGER_MAGIC		0x48444c47U	/* "HDLG" */
++#define HOSTED_LEDGER_MAX		128
++
++#endif /* __ASSEMBLY__ */
++
++#endif /* _HOSTED_ABI_H */
+\ No newline at end of file

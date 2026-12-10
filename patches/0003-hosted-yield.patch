@@ -1,31 +1,3 @@
-diff --git a/arch/arm64/include/asm/hosted.h b/arch/arm64/include/asm/hosted.h
-new file mode 100644
-index 0000000..ba030e6
---- /dev/null
-+++ b/arch/arm64/include/asm/hosted.h
-@@ -0,0 +1,22 @@
-+/* SPDX-License-Identifier: GPL-2.0-only */
-+#ifndef __ASM_HOSTED_H
-+#define __ASM_HOSTED_H
-+
-+#include <linux/types.h>
-+
-+/*
-+ * Loader hostcall ids.  The loader enters a hosted kernel with the hostcall
-+ * entry in x2; every call is "blr hc_va" with x0 = id, x1..x2 = arguments.
-+ */
-+#define HOSTED_CALL_SET_TTBR	3
-+#define HOSTED_CALL_IDLE	4
-+#define HOSTED_CALL_YIELD	5
-+#define HOSTED_CALL_TRACE	6
-+
-+extern u64 hosted_hc_va;
-+
-+void hosted_idle(u64 max_ns);
-+void hosted_yield(void);
-+void hosted_trace(u64 id);
-+
-+#endif /* __ASM_HOSTED_H */
 diff --git a/arch/arm64/kernel/Makefile b/arch/arm64/kernel/Makefile
 index fc5d1a0..5a9120c 100644
 --- a/arch/arm64/kernel/Makefile
@@ -53,51 +25,6 @@ index 10833de..84c1cee 100644
  	cbz	x19, 0f
  	mov	x0, #1
  	mov	x1, #0x45
-diff --git a/arch/arm64/kernel/hosted.c b/arch/arm64/kernel/hosted.c
-new file mode 100644
-index 0000000..8257caf
---- /dev/null
-+++ b/arch/arm64/kernel/hosted.c
-@@ -0,0 +1,39 @@
-+// SPDX-License-Identifier: GPL-2.0-only
-+/*
-+ * Hand the host CPU back from a hosted kernel and leave a stage trace the
-+ * host can read: the loader prints it with pr_emerg, so it survives in the
-+ * panic dump even when the guest never reaches its own console.
-+ */
-+#include <linux/init.h>
-+#include <linux/kernel.h>
-+#include <linux/types.h>
-+
-+#include <asm/hosted.h>
-+
-+/* Not in .bss: early_map_kernel() clears [__bss_start, init_pg_end) after the
-+ * entry point stored this, which would silently disable every hostcall. */
-+u64 hosted_hc_va __section(".data");
-+
-+void hosted_yield(void)
-+{
-+	u64 hc = READ_ONCE(hosted_hc_va);
-+
-+	if (hc)
-+		((u64 (*)(u64, u64, u64))hc)(HOSTED_CALL_YIELD, 0, 0);
-+}
-+
-+void hosted_idle(u64 max_ns)
-+{
-+	u64 hc = READ_ONCE(hosted_hc_va);
-+
-+	if (hc)
-+		((u64 (*)(u64, u64, u64))hc)(HOSTED_CALL_IDLE, max_ns, 0);
-+}
-+
-+void hosted_trace(u64 id)
-+{
-+	u64 hc = READ_ONCE(hosted_hc_va);
-+
-+	if (hc)
-+		((u64 (*)(u64, u64, u64))hc)(HOSTED_CALL_TRACE, id, 0);
-+}
 diff --git a/init/main.c b/init/main.c
 index f147803..6349795 100644
 --- a/init/main.c

@@ -50,12 +50,16 @@ jobs:
           git apply ../patches/0001-hosted-entry.patch
           git apply ../patches/0002-hosted-safe-pagetables.patch
           git apply ../patches/0003-hosted-yield.patch
+          git apply ../patches/0004-hosted-abi.patch
 
       - name: Verify hosted patch
         run: |
           cd linux
           grep -n -A2 'map_range(&pgdp, hc_va' arch/arm64/kernel/pi/map_kernel.c
           grep -n 'INIT_DIR_SIZE' arch/arm64/include/asm/kernel-pgtable.h
+          test -f include/linux/hosted-abi.h
+          test -f arch/arm64/kernel/hosted.c
+          grep -n 'HOSTED_CALL_SET_TTBR' include/linux/hosted-abi.h
           git diff --stat
 
       - name: Configure
