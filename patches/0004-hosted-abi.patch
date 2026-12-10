@@ -1,9 +1,255 @@
 diff --git a/arch/arm64/include/asm/hosted.h b/arch/arm64/include/asm/hosted.h
 new file mode 100644
-index 000000000..e69de29bb
+index 000000000..e6e0d4b3b
+--- /dev/null
++++ b/arch/arm64/include/asm/hosted.h
+@@ -0,0 +1,46 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef __ASM_HOSTED_H
++#define __ASM_HOSTED_H
++
++#include <linux/types.h>
++
++/*
++ * Hosted guest glue.
++ *
++ * The loader passes the hostcall entry VA in x2 at __hosted_entry; every
++ * operation with host-global reach becomes one `blr` to that entry (see
++ * include/linux/hosted-abi.h for the contract).  These wrappers exist so no
++ * caller ever open-codes the call: there is exactly one declared place per
++ * facility, which keeps the audit surface small.
++ */
++extern u64 hosted_hc_va;
++
++/* Boot/flow control. */
++void hosted_stage(u64 stage);
++void hosted_trace(u64 id);
++void hosted_idle(u64 max_ns);
++void hosted_yield(void);
++void hosted_exit(u64 reason);
++
++/* Page tables: the guest builds them privately, the loader installs them.
++ * Returns -EIO if the loader did not acknowledge the switch. */
++long hosted_install_ttbr(phys_addr_t root_pa);
++
++/* Clocks: read-only queries answered by the loader. */
++u64 hosted_time_counter(void);
++u64 hosted_time_realtime(void);
++u64 hosted_time_freq(void);
++
++/*
++ * Global facilities.  Each returns 0 on success and -EPERM etc. when the
++ * loader recorded the request and refused it.  Callers must treat a refusal
++ * as "not available", never as "retry later".
++ */
++long hosted_irq_set(bool enable);
++long hosted_timer_set(u64 ns_from_now);
++long hosted_console(const char *buf, unsigned int len);
++long hosted_smp_start(u64 cpu, u64 entry);
++long hosted_memory_request(u64 bytes, phys_addr_t *out_pa);
++void hosted_reset(u64 reason);
++
++#endif /* __ASM_HOSTED_H */
+\ No newline at end of file
 diff --git a/arch/arm64/kernel/hosted.c b/arch/arm64/kernel/hosted.c
 new file mode 100644
-index 000000000..e69de29bb
+index 000000000..d7c991ef0
+--- /dev/null
++++ b/arch/arm64/kernel/hosted.c
+@@ -0,0 +1,192 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Hosted guest: the only place the guest kernel talks to its loader.
++ *
++ * Design rule enforced here
++ * -------------------------
++ * A hosted kernel owns its own memory and nothing else.  Every operation whose
++ * effect would reach the host - installing page tables, vectors, interrupts,
++ * timers, CPUs, console - is a request, never an action.  Each request is one
++ * `blr` to the loader's hostcall entry and comes back with a definite status:
++ * 0 means the loader handled it privately, anything negative means it was
++ * recorded in the ledger and refused.
++ *
++ * No function below substitutes a local implementation for a refused global
++ * action.  Refusal is a normal, expected outcome and the caller must treat the
++ * facility as absent.  That asymmetry is the whole point: the guest still runs
++ * a full kernel, it just cannot make the host do anything.
++ *
++ * The entry VA is published in x2 at __hosted_entry.  It lives in .data, not
++ * .bss, because early_map_kernel() clears [__bss_start, init_pg_end) after the
++ * store and would otherwise silently disable every call.
++ */
++#include <linux/compiler.h>
++#include <linux/errno.h>
++#include <linux/init.h>
++#include <linux/kernel.h>
++#include <linux/types.h>
++
++#include <asm/barrier.h>
++#include <asm/hosted.h>
++#include <asm/page.h>
++
++#include <linux/hosted-abi.h>
++
++u64 hosted_hc_va __section(".data");
++
++typedef u64 (*hosted_hc_fn)(u64 id, u64 a0, u64 a1, u64 a2);
++
++/*
++ * The single call gate.  Everything in the kernel reaches the loader through
++ * this function, so there is exactly one place to audit.
++ *
++ * A DSB before the call makes prior guest stores visible in the shared blob,
++ * which is the only memory both worlds can see.  The loader saves and restores
++ * the host's platform state around the call (switch.S), so from the guest's
++ * point of view this is an ordinary AAPCS64 call.
++ */
++static noinline u64 hosted_call(u64 id, u64 a0, u64 a1, u64 a2)
++{
++	hosted_hc_fn fn = (hosted_hc_fn)READ_ONCE(hosted_hc_va);
++
++	if (!fn)
++		return (u64)HOSTED_ENOSYS;
++
++	dsb(sy);
++	return fn(id, a0, a1, a2);
++}
++
++/* A refusal is reported as a negative errno so callers can branch on it. */
++static long hosted_status(u64 rc)
++{
++	return (s64)rc < 0 ? -(long)rc : 0;
++}
++
++/* ------------------------------------------------------------------ */
++/* Flow control: stages, traces, giving the CPU back.                  */
++/* ------------------------------------------------------------------ */
++
++void hosted_stage(u64 stage)
++{
++	hosted_call(HOSTED_CALL_STAGE, stage, 0, 0);
++}
++
++void hosted_trace(u64 id)
++{
++	hosted_call(HOSTED_CALL_TRACE, id, 0, 0);
++}
++
++/*
++ * The guest has no business programming the host's monotonic timer, so an
++ * idle window is a request with a ceiling.  The loader decides how long the
++ * CPU actually leaves and returns either way.
++ */
++void hosted_idle(u64 max_ns)
++{
++	hosted_call(HOSTED_CALL_IDLE, max_ns, 0, 0);
++}
++
++void hosted_yield(void)
++{
++	hosted_call(HOSTED_CALL_YIELD, 0, 0, 0);
++}
++
++void hosted_exit(u64 reason)
++{
++	hosted_call(HOSTED_CALL_EXIT, reason, 0, 0);
++}
++
++/* ------------------------------------------------------------------ */
++/* Page tables.                                                        */
++/* ------------------------------------------------------------------ */
++
++/*
++ * The guest builds its own tables privately; only the install is global.  The
++ * loader must acknowledge with HOSTED_TTBR_ACK, otherwise the guest would keep
++ * executing on tables it no longer owns - so a mismatch is fatal rather than a
++ * warning.
++ */
++long hosted_install_ttbr(phys_addr_t root_pa)
++{
++	u64 rc;
++
++	if (!root_pa || (root_pa & ~PAGE_MASK))
++		return -EINVAL;
++
++	rc = hosted_call(HOSTED_CALL_SET_TTBR, root_pa, 0, 0);
++	if (rc != HOSTED_TTBR_ACK)
++		return -EIO;
++	return 0;
++}
++
++/* ------------------------------------------------------------------ */
++/* Clocks: read-only, answered by the loader.                          */
++/* ------------------------------------------------------------------ */
++
++u64 hosted_time_counter(void)
++{
++	return hosted_call(HOSTED_CALL_TIME, HOSTED_TIME_COUNTER, 0, 0);
++}
++
++u64 hosted_time_realtime(void)
++{
++	return hosted_call(HOSTED_CALL_TIME, HOSTED_TIME_REALTIME, 0, 0);
++}
++
++u64 hosted_time_freq(void)
++{
++	return hosted_call(HOSTED_CALL_TIME, HOSTED_TIME_FREQ, 0, 0);
++}
++
++/* ------------------------------------------------------------------ */
++/* Global facilities: request, then live with the answer.              */
++/* ------------------------------------------------------------------ */
++
++long hosted_irq_set(bool enable)
++{
++	return hosted_status(hosted_call(HOSTED_CALL_IRQ_SET, enable ? 1 : 0, 0, 0));
++}
++
++long hosted_timer_set(u64 ns_from_now)
++{
++	return hosted_status(hosted_call(HOSTED_CALL_TIMER, ns_from_now, 0, 0));
++}
++
++long hosted_console(const char *buf, unsigned int len)
++{
++	if (!buf || !len)
++		return -EINVAL;
++	return hosted_status(hosted_call(HOSTED_CALL_CONSOLE, (u64)buf, len, 0));
++}
++
++long hosted_smp_start(u64 cpu, u64 entry)
++{
++	if (!entry)
++		return -EINVAL;
++	return hosted_status(hosted_call(HOSTED_CALL_SMP_CPU, cpu, entry, 0));
++}
++
++/*
++ * Memory grants are private, so this one can succeed: the loader carves the
++ * range out of the guest's own block and returns its physical base.  A
++ * negative return is a refusal, not an address.
++ */
++long hosted_memory_request(u64 bytes, phys_addr_t *out_pa)
++{
++	u64 rc;
++
++	if (!bytes || (bytes & ~PAGE_MASK))
++		return -EINVAL;
++
++	rc = hosted_call(HOSTED_CALL_MEMORY, bytes, 0, 0);
++	if ((s64)rc < 0)
++		return -(long)rc;
++	if (out_pa)
++		*out_pa = (phys_addr_t)rc;
++	return 0;
++}
++
++void hosted_reset(u64 reason)
++{
++	hosted_call(HOSTED_CALL_RESET, reason, 0, 0);
++}
+\ No newline at end of file
 diff --git a/include/linux/hosted-abi.h b/include/linux/hosted-abi.h
 new file mode 100644
 index 000000000..f99414a97
