@@ -1,9 +1,9 @@
 diff --git a/arch/arm64/include/asm/hosted.h b/arch/arm64/include/asm/hosted.h
 new file mode 100644
-index 0000000..4461bb6
+index 0000000..ba030e6
 --- /dev/null
 +++ b/arch/arm64/include/asm/hosted.h
-@@ -0,0 +1,20 @@
+@@ -0,0 +1,22 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +#ifndef __ASM_HOSTED_H
 +#define __ASM_HOSTED_H
@@ -17,11 +17,13 @@ index 0000000..4461bb6
 +#define HOSTED_CALL_SET_TTBR	3
 +#define HOSTED_CALL_IDLE	4
 +#define HOSTED_CALL_YIELD	5
++#define HOSTED_CALL_TRACE	6
 +
 +extern u64 hosted_hc_va;
 +
 +void hosted_idle(u64 max_ns);
 +void hosted_yield(void);
++void hosted_trace(u64 id);
 +
 +#endif /* __ASM_HOSTED_H */
 diff --git a/arch/arm64/kernel/Makefile b/arch/arm64/kernel/Makefile
@@ -53,18 +55,15 @@ index 10833de..84c1cee 100644
  	mov	x1, #0x45
 diff --git a/arch/arm64/kernel/hosted.c b/arch/arm64/kernel/hosted.c
 new file mode 100644
-index 0000000..6537e3b
+index 0000000..78ca2b4
 --- /dev/null
 +++ b/arch/arm64/kernel/hosted.c
-@@ -0,0 +1,32 @@
+@@ -0,0 +1,37 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
-+ * Hand the host CPU back from a hosted kernel.
-+ *
-+ * A hosted kernel shares its CPU with the loader's host kernel: while the
-+ * hosted kernel runs with IRQs masked, the host cannot schedule or service
-+ * its own watchdogs.  Idle and scheduling points call back into the loader
-+ * through hc_va so the host gets bounded time to run.
++ * Hand the host CPU back from a hosted kernel and leave a stage trace the
++ * host can read: the loader prints it with pr_emerg, so it survives in the
++ * panic dump even when the guest never reaches its own console.
 + */
 +#include <linux/init.h>
 +#include <linux/kernel.h>
@@ -89,6 +88,118 @@ index 0000000..6537e3b
 +	if (hc)
 +		((u64 (*)(u64, u64, u64))hc)(HOSTED_CALL_IDLE, max_ns, 0);
 +}
++
++void hosted_trace(u64 id)
++{
++	u64 hc = READ_ONCE(hosted_hc_va);
++
++	if (hc)
++		((u64 (*)(u64, u64, u64))hc)(HOSTED_CALL_TRACE, id, 0);
++}
+diff --git a/init/main.c b/init/main.c
+index f147803..6349795 100644
+--- a/init/main.c
++++ b/init/main.c
+@@ -26,6 +26,7 @@
+ #include <linux/delay.h>
+ #include <linux/ioport.h>
+ #include <linux/init.h>
++#include <asm/hosted.h>
+ #include <linux/initrd.h>
+ #include <linux/memblock.h>
+ #include <linux/acpi.h>
+@@ -1059,6 +1060,8 @@ void start_kernel(void)
+ 	char *command_line;
+ 	char *after_dashes;
+ 
++	hosted_trace(1);
++
+ 	set_task_stack_end_magic(&init_task);
+ 	smp_setup_processor_id();
+ 	debug_objects_early_init();
+@@ -1077,6 +1080,7 @@ void start_kernel(void)
+ 	page_address_init();
+ 	pr_notice("%s", linux_banner);
+ 	setup_arch(&command_line);
++	hosted_trace(2);
+ 	mm_core_init_early();
+ 	/* Static keys and static calls are needed by LSMs */
+ 	jump_label_init();
+@@ -1116,7 +1120,9 @@ void start_kernel(void)
+ 	vfs_caches_init_early();
+ 	sort_main_extable();
+ 	trap_init();
++	hosted_trace(5);
+ 	mm_core_init();
++	hosted_trace(3);
+ 	maple_tree_init();
+ 	poking_init();
+ 	ftrace_init();
+@@ -1130,6 +1136,7 @@ void start_kernel(void)
+ 	 * time - but meanwhile we still have a functioning scheduler.
+ 	 */
+ 	sched_init();
++	hosted_trace(4);
+ 
+ 	if (WARN(!irqs_disabled(),
+ 		 "Interrupts were enabled *very* early, fixing it\n"))
+@@ -1161,16 +1168,20 @@ void start_kernel(void)
+ 	context_tracking_init();
+ 	/* init some links before init_ISA_irqs() */
+ 	early_irq_init();
++	hosted_trace(6);
+ 	init_IRQ();
++	hosted_trace(7);
+ 	tick_init();
+ 	rcu_init_nohz();
+ 	timers_init();
+ 	srcu_init();
+ 	hrtimers_init();
+ 	softirq_init();
++	hosted_trace(8);
+ 	vdso_setup_data_pages();
+ 	timekeeping_init();
+ 	time_init();
++	hosted_trace(9);
+ 
+ 	/* This must be after timekeeping is initialized */
+ 	random_init();
+@@ -1186,6 +1197,7 @@ void start_kernel(void)
+ 
+ 	early_boot_irqs_disabled = false;
+ 	local_irq_enable();
++	hosted_trace(10);
+ 
+ 	kmem_cache_init_late();
+ 
+@@ -1194,7 +1206,9 @@ void start_kernel(void)
+ 	 * we've done PCI setups etc, and console_init() must be aware of
+ 	 * this. But we do want output early, in case something goes wrong.
+ 	 */
++	hosted_trace(11);
+ 	console_init();
++	hosted_trace(12);
+ 	if (panic_later)
+ 		panic("Too many boot %s vars at `%s'", panic_later,
+ 		      panic_param);
+@@ -1223,7 +1237,9 @@ void start_kernel(void)
+ 	if (late_time_init)
+ 		late_time_init();
+ 	sched_clock_init();
++	hosted_trace(13);
+ 	calibrate_delay();
++	hosted_trace(14);
+ 
+ 	arch_cpu_finalize_init();
+ 
+@@ -1257,6 +1273,7 @@ void start_kernel(void)
+ 	kcsan_init();
+ 
+ 	/* Do the rest non-__init'ed, we're now alive */
++	hosted_trace(15);
+ 	rest_init();
+ 
+ 	/*
 diff --git a/kernel/sched/idle.c b/kernel/sched/idle.c
 index 717d566..b93573f 100644
 --- a/kernel/sched/idle.c
