@@ -1,15 +1,30 @@
+diff --git a/arch/arm64/include/asm/hosted.h b/arch/arm64/include/asm/hosted.h
+index c8f639527..5b26e3aff 100644
+--- a/arch/arm64/include/asm/hosted.h
++++ b/arch/arm64/include/asm/hosted.h
+@@ -51,6 +51,7 @@ void hosted_reset(u64 reason);
+  */
+ #ifdef CONFIG_HOSTED
+ void __init hosted_init_IRQ(void);
++void __init hosted_time_init(void);
+ #endif
+ 
+ #endif /* __ASM_HOSTED_H */
+\ No newline at end of file
 diff --git a/arch/arm64/kernel/time.c b/arch/arm64/kernel/time.c
-index b5855eb74..8fc221196 100644
+index b5855eb74..ac0f2ea53 100644
 --- a/arch/arm64/kernel/time.c
 +++ b/arch/arm64/kernel/time.c
-@@ -52,8 +52,21 @@ unsigned long profile_pc(struct pt_regs *regs)
- }
- EXPORT_SYMBOL(profile_pc);
+@@ -31,6 +31,7 @@
  
-+#ifdef CONFIG_HOSTED
-+void __init hosted_time_init(void);
-+#endif
-+
+ #include <asm/thread_info.h>
+ #include <asm/paravirt.h>
++#include <asm/hosted.h>
+ 
+ static bool profile_pc_cb(void *arg, unsigned long pc)
+ {
+@@ -54,6 +55,15 @@ EXPORT_SYMBOL(profile_pc);
+ 
  void __init time_init(void)
  {
 +#ifdef CONFIG_HOSTED
@@ -24,18 +39,28 @@ index b5855eb74..8fc221196 100644
  	u32 arch_timer_rate;
  
  	of_clk_init(NULL);
-@@ -69,4 +82,5 @@ void __init time_init(void)
+@@ -69,4 +79,5 @@ void __init time_init(void)
  	lpj_fine = arch_timer_rate / HZ;
  
  	pv_time_init();
 +#endif
  }
+diff --git a/arch/arm64/machine/Makefile b/arch/arm64/machine/Makefile
+index a9fa38f2a..24242888f 100644
+--- a/arch/arm64/machine/Makefile
++++ b/arch/arm64/machine/Makefile
+@@ -9,4 +9,4 @@
+ # rule there says "../machine/" and not "machine/": kbuild resolves obj-y
+ # entries relative to the Makefile that names them.
+ 
+-obj-$(CONFIG_HOSTED)	+= irq.o
++obj-$(CONFIG_HOSTED)	+= irq.o time.o
 diff --git a/arch/arm64/machine/time.c b/arch/arm64/machine/time.c
 new file mode 100644
-index 000000000..a533462f4
+index 000000000..37c9b7207
 --- /dev/null
 +++ b/arch/arm64/machine/time.c
-@@ -0,0 +1,72 @@
+@@ -0,0 +1,67 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Hosted time bring-up.
@@ -51,11 +76,11 @@ index 000000000..a533462f4
 + *   timer_probe()
 + *       Initialises the architected timer by reading CNTFRQ_EL0 and
 + *       programming CNTP_*_EL0.  Those are real system registers shared with
-+ *       the host: reading returns the host frequency, writing retargets host
++ *       the host: a read returns the host frequency, a write retargets host
 + *       timer events.  Neither is permitted, so both become hostcalls.
 + *
 + *   arch_timer_get_rate()
-+ *       Same register read, same reason.
++ *       The same register read, same reason.
 + *
 + * What the guest keeps privately: tick_setup_hrtimer_broadcast(),
 + * pv_time_init(), and the clock event / clocksource framework with its own
@@ -79,16 +104,11 @@ index 000000000..a533462f4
 +
 +static u32 hosted_timer_rate;
 +
-+u32 hosted_get_timer_rate(void)
++static u32 hosted_get_timer_rate(void)
 +{
 +	if (!hosted_timer_rate)
 +		hosted_timer_rate = (u32)hosted_time_freq();
 +	return hosted_timer_rate;
-+}
-+
-+u64 hosted_read_counter(void)
-+{
-+	return hosted_time_counter();
 +}
 +
 +void __init hosted_time_init(void)
@@ -108,13 +128,3 @@ index 000000000..a533462f4
 +	tick_setup_hrtimer_broadcast();
 +	pv_time_init();
 +}
-diff --git a/arch/arm64/machine/Makefile b/arch/arm64/machine/Makefile
-index cfd662ee5..f3aed727f 100644
---- a/arch/arm64/machine/Makefile
-+++ b/arch/arm64/machine/Makefile
-@@ -5,4 +5,4 @@
- # Each file replaces one hardware-facing initialisation path with the private
- # implementation a guest needs.  None of it is used for a bare-metal build.
- 
--obj-$(CONFIG_HOSTED)	+= irq.o
-+obj-$(CONFIG_HOSTED)	+= irq.o time.o

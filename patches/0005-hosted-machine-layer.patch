@@ -64,30 +64,61 @@ index 000000000..bc0de6708
 +	  Emit a hostcall trace at each major init step.  The trace records
 +	  through the loader's ledger, which survives a panic, so it is the
 +	  main way to see how far a hosted boot got.
-diff --git a/arch/arm64/kernel/Makefile b/arch/arm64/kernel/Makefile
-index 5a9120c93..b49411cdb 100644
---- a/arch/arm64/kernel/Makefile
-+++ b/arch/arm64/kernel/Makefile
-@@ -42,6 +42,7 @@ obj-y			:= debug-monitors.o entry.o irq.o fpsimd.o		\
- obj-$(CONFIG_COMPAT)			+= sys32.o signal32.o			\
- 					   sys_compat.o
- obj-$(CONFIG_COMPAT)			+= sigreturn32.o
-+obj-$(CONFIG_HOSTED)			+= machine/
- obj-$(CONFIG_COMPAT_ALIGNMENT_FIXUPS)	+= compat_alignment.o
- obj-$(CONFIG_KUSER_HELPERS)		+= kuser32.o
- obj-$(CONFIG_FUNCTION_TRACER)		+= ftrace.o entry-ftrace.o
-diff --git a/arch/arm64/kernel/irq.c b/arch/arm64/kernel/irq.c
-index 9fafd8260..73c263b2c 100644
---- a/arch/arm64/kernel/irq.c
-+++ b/arch/arm64/kernel/irq.c
-@@ -117,12 +117,25 @@ int __init set_handle_fiq(void (*handle_fiq)(struct pt_regs *))
- 	return 0;
- }
+diff --git a/arch/arm64/include/asm/hosted.h b/arch/arm64/include/asm/hosted.h
+index e6e0d4b3b..c8f639527 100644
+--- a/arch/arm64/include/asm/hosted.h
++++ b/arch/arm64/include/asm/hosted.h
+@@ -2,6 +2,7 @@
+ #ifndef __ASM_HOSTED_H
+ #define __ASM_HOSTED_H
  
++#include <linux/init.h>
+ #include <linux/types.h>
+ 
+ /*
+@@ -43,4 +44,13 @@ long hosted_smp_start(u64 cpu, u64 entry);
+ long hosted_memory_request(u64 bytes, phys_addr_t *out_pa);
+ void hosted_reset(u64 reason);
+ 
++/*
++ * Machine layer entry points (arch/arm64/machine/).  Each replaces one
++ * hardware-facing initialisation path with a private implementation; the
++ * CONFIG_HOSTED branches in the generic files call into these.
++ */
 +#ifdef CONFIG_HOSTED
 +void __init hosted_init_IRQ(void);
 +#endif
 +
+ #endif /* __ASM_HOSTED_H */
+\ No newline at end of file
+diff --git a/arch/arm64/kernel/Makefile b/arch/arm64/kernel/Makefile
+index 5a9120c93..652d08fb1 100644
+--- a/arch/arm64/kernel/Makefile
++++ b/arch/arm64/kernel/Makefile
+@@ -42,6 +42,9 @@ obj-y			:= debug-monitors.o entry.o irq.o fpsimd.o		\
+ obj-$(CONFIG_COMPAT)			+= sys32.o signal32.o			\
+ 					   sys_compat.o
+ obj-$(CONFIG_COMPAT)			+= sigreturn32.o
++
++# ../machine/: kbuild resolves obj-y relative to this Makefile.
++obj-$(CONFIG_HOSTED)			+= ../machine/
+ obj-$(CONFIG_COMPAT_ALIGNMENT_FIXUPS)	+= compat_alignment.o
+ obj-$(CONFIG_KUSER_HELPERS)		+= kuser32.o
+ obj-$(CONFIG_FUNCTION_TRACER)		+= ftrace.o entry-ftrace.o
+diff --git a/arch/arm64/kernel/irq.c b/arch/arm64/kernel/irq.c
+index 9fafd8260..5a6299603 100644
+--- a/arch/arm64/kernel/irq.c
++++ b/arch/arm64/kernel/irq.c
+@@ -27,6 +27,7 @@
+ #include <asm/softirq_stack.h>
+ #include <asm/stacktrace.h>
+ #include <asm/vmap_stack.h>
++#include <asm/hosted.h>
+ 
+ /* Only access this in an NMI enter/exit */
+ DEFINE_PER_CPU(struct nmi_ctx, nmi_contexts);
+@@ -119,10 +120,19 @@ int __init set_handle_fiq(void (*handle_fiq)(struct pt_regs *))
+ 
  void __init init_IRQ(void)
  {
 +#ifdef CONFIG_HOSTED
@@ -108,40 +139,43 @@ index 9fafd8260..73c263b2c 100644
  		/*
 diff --git a/arch/arm64/machine/Makefile b/arch/arm64/machine/Makefile
 new file mode 100644
-index 000000000..cfd662ee5
+index 000000000..a9fa38f2a
 --- /dev/null
 +++ b/arch/arm64/machine/Makefile
-@@ -0,0 +1,8 @@
+@@ -0,0 +1,12 @@
 +# SPDX-License-Identifier: GPL-2.0-only
 +#
 +# Hosted-guest machine layer.
 +#
 +# Each file replaces one hardware-facing initialisation path with the private
 +# implementation a guest needs.  None of it is used for a bare-metal build.
++#
++# This directory is built from arch/arm64/kernel/Makefile, which is why the
++# rule there says "../machine/" and not "machine/": kbuild resolves obj-y
++# entries relative to the Makefile that names them.
 +
 +obj-$(CONFIG_HOSTED)	+= irq.o
 diff --git a/arch/arm64/machine/irq.c b/arch/arm64/machine/irq.c
 new file mode 100644
-index 000000000..48dd71754
+index 000000000..ce593c606
 --- /dev/null
 +++ b/arch/arm64/machine/irq.c
-@@ -0,0 +1,75 @@
+@@ -0,0 +1,72 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Hosted interrupt bring-up.
 + *
-+ * This file replaces the hardware-facing half of init_IRQ() for a kernel that
-+ * is a guest of another Linux kernel.  The pattern follows UML: a guest has
-+ * no interrupt controller to drive, so it does not pretend to have one.
++ * Replaces the hardware-facing half of init_IRQ() for a kernel that is a
++ * guest of another Linux kernel.  The pattern follows UML: a guest has no
++ * interrupt controller to drive, so it does not pretend to have one.
 + *
-+ * What a bare-metal arm64 kernel does in init_IRQ(), and why a hosted guest
-+ * must not do it:
++ * What bare-metal arm64 does in init_IRQ(), and why a hosted guest must not:
 + *
 + *   init_irq_stacks()
-+ *       Allocates IRQ stacks through arch_alloc_vmap_stack() -> __vmalloc_node.
-+ *       On bare metal this is fine; in a guest it allocates large vmalloc
-+ *       areas the host never budgeted for, for an interrupt path that will
-+ *       never run: the guest receives events as hostcalls, not as
++ *       Allocates IRQ stacks through arch_alloc_vmap_stack() ->
++ *       __vmalloc_node.  On bare metal this is fine; in a guest it allocates
++ *       large vmalloc areas the host never budgeted for, for an interrupt
++ *       path that never runs: the guest receives events as hostcalls, not as
 + *       architectural exceptions.
 + *
 + *   init_irq_scs()
@@ -149,13 +183,12 @@ index 000000000..48dd71754
 + *       CONFIG_SHADOW_CALL_STACK=n, so there is nothing to allocate.
 + *
 + *   irqchip_init()
-+ *       Walks the device tree for interrupt controllers and probes their
-+ *       drivers.  A guest's DT describes no irqchip, and probing one would
-+ *       claim host address space.
++ *       Walks the device tree probing interrupt controllers.  A guest DT has
++ *       no irqchip nodes, and probing one would claim host address space.
 + *
 + * The guest still needs the *generic* interrupt machinery - irq descriptors,
 + * the mapping layer, its own handlers - which is architecture independent and
-+ * is set up by early_irq_init() and the driver core.  This file does not touch
++ * set up by early_irq_init() and the driver core.  This file does not touch
 + * that.  The split is:
 + *
 + *   generic side  - unchanged, the guest manages its own descriptors
@@ -164,7 +197,6 @@ index 000000000..48dd71754
 +
 +#include <linux/init.h>
 +#include <linux/irq.h>
-+#include <linux/kernel.h>
 +
 +#include <asm/hosted.h>
 +
@@ -184,8 +216,8 @@ index 000000000..48dd71754
 +}
 +
 +/*
-+ * No interrupt-controller probing.  A guest's device tree has no irqchip
-+ * nodes, and touching a host controller would be a host-global action.
++ * No interrupt-controller probing.  A guest device tree has no irqchip nodes,
++ * and touching a host controller would be a host-global action.
 + */
 +static void __init hosted_irqchip(void)
 +{
