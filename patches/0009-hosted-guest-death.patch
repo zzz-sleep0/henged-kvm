@@ -1,0 +1,205 @@
+diff --git a/arch/arm64/include/asm/hosted.h b/arch/arm64/include/asm/hosted.h
+--- a/arch/arm64/include/asm/hosted.h
++++ b/arch/arm64/include/asm/hosted.h
+@@ -23,6 +23,15 @@
+ void hosted_yield(void);
+ void hosted_exit(u64 reason);
+ 
++/*
++ * Hand a fatal condition to the loader and never come back.  Unlike
++ * hosted_exit(), the loader must unwind this guest thread instead of resuming
++ * it: the guest state is no longer consistent, and returning would re-run the
++ * fault.  __noreturn so the panic path does not have to fake a return that
++ * can never happen.
++ */
++void hosted_fail(u64 reason) __noreturn;
++
+ /* Page tables: the guest builds them privately, the loader installs them.
+  * Returns -EIO if the loader did not acknowledge the switch. */
+ long hosted_install_ttbr(phys_addr_t root_pa);
+diff --git a/include/linux/hosted-abi.h b/include/linux/hosted-abi.h
+--- a/include/linux/hosted-abi.h
++++ b/include/linux/hosted-abi.h
+@@ -18,6 +18,13 @@
+  * page tables, mapping its image, probing the FDT, running its scheduler,
+  * taking its own locks.
+  *
++ * Two calls end the guest rather than returning to it:
++ *   HOSTED_CALL_RESET  an orderly stop the loader may resume from
++ *   HOSTED_CALL_FAIL   unwinding a fatal fault; the loader must reap this
++ *                      thread instead of letting the host die with it
++ * A guest that panics before console_init() has no way to say so otherwise,
++ * and the host watchdog then reports a hang that belongs to the guest.
++ *
+  * Call encoding
+  * -------------
+  *   x0 = call id (allow-listed)
+@@ -65,7 +72,8 @@
+ #define HOSTED_CALL_TIMER		22	/* arg0 = ns from now          */
+ #define HOSTED_CALL_MEMORY		23	/* arg0 = bytes, arg1 = flags  */
+ #define HOSTED_CALL_RESET		24	/* arg0 = reason               */
+-#define HOSTED_CALL_LAST		25
++#define HOSTED_CALL_FAIL		25	/* arg0 = reason, never returns */
++#define HOSTED_CALL_LAST		26
+ 
+ /* Status codes returned in x0.  Negative values mean the loader recorded the
+  * request and refused it; the guest must treat the facility as unavailable
+@@ -82,6 +90,15 @@
+ #define HOSTED_TIME_REALTIME	1
+ #define HOSTED_TIME_FREQ	2
+ 
++/* Reasons reported with HOSTED_CALL_RESET / HOSTED_CALL_FAIL.  They are
++ * distinct from errno on purpose: the loader's ledger is the only record a
++ * pre-console failure leaves behind, so the number has to say what happened. */
++#define HOSTED_STOP_REBOOT	1	/* orderly reboot()                 */
++#define HOSTED_STOP_POWEROFF	2	/* orderly poweroff                 */
++#define HOSTED_STOP_PANIC	3	/* panic() with console up          */
++#define HOSTED_STOP_FAULT	4	/* BUG/Oops unwinding               */
++#define HOSTED_STOP_HANG	5	/* panic() with console unavailable */
++
+ #ifndef __ASSEMBLY__
+ 
+ /*
+diff --git a/arch/arm64/kernel/hosted.c b/arch/arm64/kernel/hosted.c
+--- a/arch/arm64/kernel/hosted.c
++++ b/arch/arm64/kernel/hosted.c
+@@ -24,6 +24,7 @@
+ #include <linux/errno.h>
+ #include <linux/init.h>
+ #include <linux/kernel.h>
++#include <linux/processor.h>
+ #include <linux/types.h>
+ 
+ #include <asm/barrier.h>
+@@ -96,6 +97,28 @@
+ 	hosted_call(HOSTED_CALL_EXIT, reason, 0, 0);
+ }
+ 
++/*
++ * Last call the guest ever makes.
++ *
++ * vpanic() and machine_restart() both reach here when there is nothing left
++ * to salvage.  There is no return value to check and no way to recover: the
++ * point is that control leaves the guest deliberately, with a reason the
++ * ledger keeps, so the loader can unwind this thread instead of discovering
++ * the corpse later as a host watchdog bite.
++ *
++ * If the call does somehow return (a loader that does not implement
++ * HOSTED_CALL_FAIL), fall into a halted loop rather than continue with
++ * inconsistent state.  Architected halt, not a branch: nothing can be
++ * scheduled, and a spurious wakeup must not resume execution mid-fault.
++ */
++void hosted_fail(u64 reason)
++{
++	hosted_call(HOSTED_CALL_FAIL, reason, 0, 0);
++
++	while (1)
++		cpu_relax();
++}
++
+ /* ------------------------------------------------------------------ */
+ /* Page tables.                                                        */
+ /* ------------------------------------------------------------------ */
+diff --git a/arch/arm64/kernel/process.c b/arch/arm64/kernel/process.c
+--- a/arch/arm64/kernel/process.c
++++ b/arch/arm64/kernel/process.c
+@@ -51,6 +51,7 @@
+ #include <asm/exec.h>
+ #include <asm/fpsimd.h>
+ #include <asm/gcs.h>
++#include <asm/hosted.h>
+ #include <asm/mmu_context.h>
+ #include <asm/mpam.h>
+ #include <asm/mte.h>
+@@ -60,6 +61,10 @@
+ #include <asm/switch_to.h>
+ #include <asm/system_misc.h>
+ 
++#ifdef CONFIG_HOSTED
++#include <linux/hosted-abi.h>
++#endif
++
+ #if defined(CONFIG_STACKPROTECTOR) && !defined(CONFIG_STACKPROTECTOR_PER_TASK)
+ #include <linux/stackprotector.h>
+ unsigned long __stack_chk_guard __ro_after_init;
+@@ -102,6 +107,9 @@
+ {
+ 	local_irq_disable();
+ 	smp_send_stop();
++#ifdef CONFIG_HOSTED
++	hosted_reset(HOSTED_STOP_POWEROFF);
++#endif
+ 	while (1);
+ }
+ 
+@@ -115,6 +123,9 @@
+ {
+ 	local_irq_disable();
+ 	smp_send_stop();
++#ifdef CONFIG_HOSTED
++	hosted_reset(HOSTED_STOP_POWEROFF);
++#endif
+ 	do_kernel_power_off();
+ }
+ 
+@@ -133,6 +144,15 @@
+ 	local_irq_disable();
+ 	smp_send_stop();
+ 
++#ifdef CONFIG_HOSTED
++	/*
++	 * "Reboot" is a request about the guest, not about the phone.  Only the
++	 * loader can tear this guest down and start another one; PSCI here would
++	 * reset the host.  Control does not return.
++	 */
++	hosted_reset(HOSTED_STOP_REBOOT);
++#endif
++
+ 	/*
+ 	 * UpdateCapsule() depends on the system being reset via
+ 	 * ResetSystem().
+diff --git a/kernel/panic.c b/kernel/panic.c
+--- a/kernel/panic.c
++++ b/kernel/panic.c
+@@ -41,6 +41,11 @@
+ #include <asm/sections.h>
+ #include <kunit/test-bug.h>
+ 
++#ifdef CONFIG_HOSTED
++#include <asm/hosted.h>
++#include <linux/hosted-abi.h>
++#endif
++
+ #define PANIC_TIMER_STEP 100
+ #define PANIC_BLINK_SPD 18
+ #define PANIC_MSG_BUFSZ 1024
+@@ -766,6 +771,29 @@
+ 	console_flush_on_panic(CONSOLE_FLUSH_PENDING);
+ 	nbcon_atomic_flush_unsafe();
+ 
++#ifdef CONFIG_HOSTED
++	/*
++	 * A guest panic must not become a host hang.
++	 *
++	 * Everything above has already tried to report through the console, but
++	 * a guest that panics before console_init() has no console at all: not
++	 * one byte reaches the host, which then sees only silence and eventually
++	 * fires its own watchdog for a hang it did not cause.  That is exactly
++	 * how the last run died.
++	 *
++	 * So hand the reason to the loader instead.  The ledger is outside the
++	 * guest and survives the guest dying; the loader can unwind this guest
++	 * thread and keep the phone alive.  This is the "trust is not
++	 * co-mortality" rule: the guest owns the fault, the host owns the
++	 * machine.
++	 *
++	 * Only the panicking CPU gets here; panic_smp_self_stop() has already
++	 * parked the others.
++	 */
++	hosted_fail(HOSTED_STOP_PANIC);
++	unreachable();
++#endif
++
+ 	local_irq_enable();
+ 	for (i = 0; ; i += PANIC_TIMER_STEP) {
+ 		touch_softlockup_watchdog();
