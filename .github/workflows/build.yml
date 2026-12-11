@@ -52,6 +52,7 @@ jobs:
           git apply ../patches/0003-hosted-yield.patch
           git apply ../patches/0004-hosted-abi.patch
           git apply ../patches/0005-hosted-mm-trace.patch
+          git apply ../patches/0006-hosted-irq-trace.patch
 
       - name: Verify hosted patch
         run: |
