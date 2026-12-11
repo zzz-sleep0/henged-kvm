@@ -52,6 +52,7 @@ jobs:
           git apply ../patches/0003-hosted-yield.patch
           git apply ../patches/0004-hosted-abi.patch
           git apply ../patches/0005-hosted-machine-layer.patch
+          git apply ../patches/0006-hosted-time.patch
 
       - name: Verify hosted patch
         run: |
@@ -61,7 +62,7 @@ jobs:
           test -f include/linux/hosted-abi.h
           test -f arch/arm64/kernel/hosted.c
           test -f arch/arm64/machine/irq.c
-          grep -n 'CONFIG_HOSTED' arch/arm64/Kconfig.hosted
+          grep -n 'config HOSTED' arch/arm64/Kconfig.hosted
           grep -n 'HOSTED_CALL_SET_TTBR' include/linux/hosted-abi.h
           git diff --stat
 
