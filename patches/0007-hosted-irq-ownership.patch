@@ -1,0 +1,163 @@
+diff --git a/arch/arm64/include/asm/irqflags.h b/arch/arm64/include/asm/irqflags.h
+--- a/arch/arm64/include/asm/irqflags.h
++++ b/arch/arm64/include/asm/irqflags.h
+@@ -6,6 +6,7 @@
+ #define __ASM_IRQFLAGS_H
+ 
+ #include <asm/barrier.h>
++#include <asm/hosted.h>
+ #include <asm/ptrace.h>
+ #include <asm/sysreg.h>
+ 
+@@ -20,6 +21,35 @@
+  * exceptions should be unmasked.
+  */
+ 
++#ifdef CONFIG_HOSTED
++/*
++ * Hosted guest: DAIF is not ours to clear.
++ *
++ * A bare-metal kernel clears DAIF.I itself and expects the CPU to take
++ * physical interrupts as EL1 exceptions.  A hosted guest owns no interrupt
++ * controller (machine/irq.c replaces irqchip_init() with nothing), so
++ * handle_arch_irq would still be default_handle_irq(), which calls panic().
++ * Worse, that panic precedes console_init(), so the guest dies silently and
++ * strands the host -- which is exactly how the last real run failed.
++ *
++ * So the guest never touches DAIF.I.  "Enabling interrupts" becomes a request
++ * to the loader (HOSTED_CALL_IRQ_SET): events reach the guest as hostcalls at
++ * its own yield points, never as architectural exceptions.  DAIF stays masked
++ * for the whole run, which is also what switch.S assumes.
++ *
++ * Declared here, before the first caller below, because these helpers are
++ * inline-only and C requires the definition to precede the use.
++ */
++static __always_inline void __hosted_local_irq_switch(bool enable)
++{
++	barrier();
++	if (hosted_irq_set(enable))
++		pr_warn_once("hosted: loader refused IRQ_SET(%d); DAIF kept masked\n",
++			     enable);
++	barrier();
++}
++#endif /* CONFIG_HOSTED */
++
+ static __always_inline void __daif_local_irq_enable(void)
+ {
+ 	barrier();
+@@ -42,11 +72,15 @@
+ 
+ static __always_inline void arch_local_irq_enable(void)
+ {
++#ifdef CONFIG_HOSTED
++	__hosted_local_irq_switch(true);
++#else
+ 	if (system_uses_irq_prio_masking()) {
+ 		__pmr_local_irq_enable();
+ 	} else {
+ 		__daif_local_irq_enable();
+ 	}
++#endif
+ }
+ 
+ static __always_inline void __daif_local_irq_disable(void)
+@@ -70,11 +104,15 @@
+ 
+ static __always_inline void arch_local_irq_disable(void)
+ {
++#ifdef CONFIG_HOSTED
++	__hosted_local_irq_switch(false);
++#else
+ 	if (system_uses_irq_prio_masking()) {
+ 		__pmr_local_irq_disable();
+ 	} else {
+ 		__daif_local_irq_disable();
+ 	}
++#endif
+ }
+ 
+ static __always_inline unsigned long __daif_local_save_flags(void)
+@@ -168,7 +206,6 @@
+ 		return __daif_local_irq_save();
+ 	}
+ }
+-
+ static __always_inline void __daif_local_irq_restore(unsigned long flags)
+ {
+ 	barrier();
+@@ -189,11 +226,22 @@
+  */
+ static __always_inline void arch_local_irq_restore(unsigned long flags)
+ {
++#ifdef CONFIG_HOSTED
++	/*
++	 * The saved "flags" are a DAIF image that the guest manufactured at
++	 * some earlier point, not a description of the host's state.  Writing
++	 * it back would unmask DAIF.I whenever the recorded image said
++	 * "enabled", which is exactly the fatal transition this patch removes.
++	 * So the request is derived from the image instead.
++	 */
++	__hosted_local_irq_switch(!(flags & PSR_I_BIT));
++#else
+ 	if (system_uses_irq_prio_masking()) {
+ 		__pmr_local_irq_restore(flags);
+ 	} else {
+ 		__daif_local_irq_restore(flags);
+ 	}
++#endif
+ }
+ 
+ #endif /* __ASM_IRQFLAGS_H */
+diff --git a/arch/arm64/machine/irq.c b/arch/arm64/machine/irq.c
+--- a/arch/arm64/machine/irq.c
++++ b/arch/arm64/machine/irq.c
+@@ -34,8 +34,32 @@
+ 
+ #include <linux/init.h>
+ #include <linux/irq.h>
++#include <linux/ratelimit.h>
+ 
+ #include <asm/hosted.h>
++#include <asm/ptrace.h>
++
++/*
++ * Safety net, not a handler.
++ *
++ * irqflags.h routes every interrupt enable/disable through
++ * HOSTED_CALL_IRQ_SET, so DAIF.I stays masked and this function should never
++ * execute.  It is installed anyway because the alternative default is
++ * default_handle_irq(), which calls panic() -- and a guest panic before
++ * console_init() is silent and strands the host.
++ *
++ * If this ever runs, an interrupt was routed to the guest as an architectural
++ * exception by accident.  The guest cannot service it: it owns no interrupt
++ * controller and has no way to acknowledge the source.  So report it once,
++ * refuse to pretend, and return -- the interrupt stays pending at the host,
++ * where it belongs.  A repeated storm is a bug to be fixed, not a reason to
++ * take the host down.
++ */
++static void hosted_handle_irq(struct pt_regs *regs)
++{
++	pr_err_ratelimited("hosted: IRQ taken as an exception at elr=%#lx; not acknowledged, the host owns it\n",
++			   (unsigned long)regs->pc);
++}
+ 
+ /*
+  * A hosted guest receives interrupts as hostcalls, never as architectural
+@@ -63,10 +87,16 @@
+ /*
+  * Replaces the hardware-facing part of init_IRQ().  The caller keeps the
+  * generic steps that follow it.
++ *
++ * The last line is the one that matters: without it handle_arch_irq keeps its
++ * static initialiser, default_handle_irq(), which panics.  Skipping
++ * irqchip_init() is only correct if something else takes responsibility for
++ * the exception path, and that something is this machine layer.
+  */
+ void __init hosted_init_IRQ(void)
+ {
+ 	hosted_init_irq_stacks();
+ 	hosted_init_irq_scs();
+ 	hosted_irqchip();
++	set_handle_irq(hosted_handle_irq);
+ }
