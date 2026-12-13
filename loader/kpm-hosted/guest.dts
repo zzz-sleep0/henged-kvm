@@ -1,0 +1,46 @@
+/dts-v1/;
+
+/ {
+	#address-cells = <2>;
+	#size-cells = <2>;
+	compatible = "linux,hosted";
+	model = "hosted-guest";
+
+	chosen {
+		bootargs = "nokaslr maxcpus=1 console=ttynull";
+	};
+
+	/*
+	 * 加载器在把 DTB 放进内存块后，会用实际的块地址/大小回填
+	 * 这 4 个 cell（2x address + 2x size，FDT 大端）。
+	 */
+	memory@0 {
+		device_type = "memory";
+		reg = <0x0 0x0 0x0 0x0>;
+	};
+
+	/*
+	 * 前 128MB 是 loader 元数据（镜像/DTB/System.map/页表/桩）。
+	 * 不写 no-map：保留，但仍在线性映射里，kernel 的 __va() 可用。
+	 */
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		loader@0 {
+			reg = <0x0 0x0 0x0 0x0>;
+		};
+	};
+
+	cpus {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		cpu@0 {
+			device_type = "cpu";
+			compatible = "arm,armv8";
+			reg = <0>;
+		};
+	};
+};
