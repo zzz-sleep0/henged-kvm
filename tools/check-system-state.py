@@ -8,6 +8,9 @@ root = Path(sys.argv[1])
 switch = (root / "loader/kpm-hosted/switch.S").read_text()
 gtest = (root / "loader/kpm-hosted/gtest.c").read_text()
 contract = root / "docs/SYSTEM-STATE-CONTRACT.md"
+state_matrix = root / "docs/HOSTED-STATE-MATRIX.md"
+abi_matrix = root / "docs/HOSTED-ABI-MATRIX.md"
+abi = root / "abi/hosted-abi.h"
 
 required_equ = {
     "HOST_TTBR": 0,
@@ -43,5 +46,16 @@ for needle in (
 
 if not contract.is_file():
     sys.exit("missing docs/SYSTEM-STATE-CONTRACT.md")
+if not state_matrix.is_file():
+    sys.exit("missing docs/HOSTED-STATE-MATRIX.md")
+if not abi_matrix.is_file():
+    sys.exit("missing docs/HOSTED-ABI-MATRIX.md")
+if not abi.is_file():
+    sys.exit("missing abi/hosted-abi.h")
+abi_text = abi.read_text()
+if not re.search(r"HOSTED_CALL_FAIL\s+25", abi_text):
+    sys.exit("ABI does not define FAIL=25")
+if not re.search(r"HOSTED_CALL_LAST\s+26", abi_text):
+    sys.exit("ABI does not define LAST=26")
 
 print("P0 state contract: assembly offsets, register handling, probe guard, pinning markers: OK")
