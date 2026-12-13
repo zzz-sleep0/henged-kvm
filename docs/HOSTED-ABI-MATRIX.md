@@ -1,32 +1,49 @@
-# Hosted ABI Call Matrix
+# Hosted call contract
 
-| ID | Name | Owner boundary | Context | Sleep | Reentrant | Phase-1 status |
-|---:|---|---|---|---:|---:|---|
-| 0 | STAGE_OLD | diagnostic | ATOMIC_SAFE | no | no | keep, diagnostic only |
-| 1 | HELLO | diagnostic | ATOMIC_SAFE | no | no | keep |
-| 2 | FAULT | guest failure | PANIC_SAFE | no | no | keep |
-| 3 | SET_TTBR | shared architecture | ATOMIC_SAFE | no | no | keep, validate PA and same-VA mappings |
-| 4 | IDLE | scheduler handoff | PROCESS_ONLY | yes | no | prototype; must be pinned and lifecycle-aware |
-| 5 | YIELD | scheduler handoff | PROCESS_ONLY | yes | no | prototype; must be pinned and lifecycle-aware |
-| 6 | TRACE | diagnostic | ATOMIC_SAFE | no | no | temporary boot trace |
-| 16 | STAGE | diagnostic | ATOMIC_SAFE | no | no | keep, diagnostic only |
-| 17 | EXIT | guest lifecycle request | PROCESS_ONLY | no | no | KPM must serialize with stop/reap |
-| 18 | TIME | host timer service | ATOMIC_SAFE | no | no | incomplete until counter/deadline semantics exist |
-| 19 | IRQ_SET | host IRQ ownership | ATOMIC_SAFE | no | no | policy fence, not full IRQ virtualization |
-| 20 | CONSOLE | host output | PANIC_SAFE | no | restricted | declared but loader/guest console path incomplete |
-| 21 | SMP_CPU | host CPU lifecycle | PROCESS_ONLY | yes | no | disabled in phase 1 |
-| 22 | TIMER | host timer arm/cancel | PROCESS_ONLY | yes | no | not complete |
-| 23 | MEMORY | host memory allocation | PROCESS_ONLY | yes | no | not complete |
-| 24 | RESET | host lifecycle | PROCESS_ONLY | implementation-defined | no | must not reset Android host |
-| 25 | FAIL | guest fatal exit | PANIC_SAFE | no | no | guest ABI exists; KPM reap incomplete |
-| 0xffff | EXIT_OLD | legacy guest exit | ATOMIC_SAFE | no | no | preserve for existing images |
+Each synchronous call reaches the pinned worker on the host stack with the
+host translation and vector state installed. No call is reentrant. Only
+IDLE and YIELD may sleep. The guest never calls those from its IRQ handler.
+The control interface submits work separately under RCU.
 
-## ABI rules
+| ID | Request | Arguments | Result or effect |
+|---:|---|---|---|
+| 0 | STAGE_OLD | Stage | 0x46 verifies the final root and closes the boot switch service |
+| 1 | HELLO | Probe | 0x600d |
+| 2 | FAULT | Legacy ESR, FAR, ELR in x2 through x4 | Terminal fault, normalized into the three ledger argument slots |
+| 3 | SET_TTBR | Root PA | Boot only, validate image, FDT and four shared pages, acknowledge with 0x47545442 or exit rejected |
+| 4 | IDLE | Requested maximum ns, 0 selects 20 ms | Sleep capped by one deadline and a 20 ms request limit, return event bits |
+| 5 | YIELD | None | Request a 1 ms sleep, pending timer preserved |
+| 6 | TRACE | Boot checkpoint | Update progress |
+| 16 | STAGE | Boot stage | Update progress |
+| 17 | EXIT | Reason | Finish the guest |
+| 18 | TIME | 0 counter, 1 realtime, 2 frequency | Virtual counter ticks, optional Unix ns, or ticks per second |
+| 19 | IRQ_SET | 0 or 1 | Legacy notification, no physical mask change |
+| 20 | CONSOLE | Guest VA and length | ENOSYS, pointer never dereferenced |
+| 21 | SMP_CPU | CPU and entry | EPERM |
+| 22 | TIMER | Relative ns, zero cancels | Replace the single software deadline, no physical timer programming |
+| 23 | MEMORY | Bytes and flags | EPERM |
+| 24 | RESET | Reboot or poweroff | End the guest, leave the phone running |
+| 25 | FAIL | Fatal reason | Unwind to the worker without resuming the guest |
+| 0xffff | EXIT_OLD | Legacy reason | Terminal probe exit |
 
-- IDs 0–6 and `0xffff` are stable and cannot be reused.
-- Call 25 is `FAIL`; `LAST` is 26 in the cleaned ABI.
-- Any pointer argument must identify whether it is guest VA, host VA or PA.
-- A negative return is refusal/unavailability, not permission to retry blindly.
-- A panic-safe call cannot allocate, sleep, take an uncertain lock or depend on a normal console.
-- A process-only call cannot be invoked from IRQ, softirq, panic or ctl0 RCU context.
-- An asynchronous call requires an explicit reference/lifetime token and completion protocol.
+## Return values and timing
+
+IDs 0 through 6 and 0xffff are stable. LAST is 26. Unknown calls return
+HOSTED_ENOSYS. The negative codes in the ABI are distinct from Linux errno.
+Each call records its signed return value once. Positive payloads count as
+success. A failure report accepted by the worker can have a zero ABI result
+and a failed operation status.
+
+TIMER accepts up to 2,147,483,647 ns. It rounds up to a counter tick and
+leaves an existing deadline intact on a range error. IDLE consumes a due
+deadline once and returns HOSTED_EVENT_TIMER. The host scheduler can wake
+late. The guest handles the event with its logical IRQ mask set and supplies
+a kernel-mode register frame for tick accounting. TIME reads cannot invoke
+callbacks. The guest's direct delay loops can still read the architectural
+counter. No code here provides hardware-enforced preemption.
+
+STOP is cooperative. At a hostcall a terminal guest reason takes precedence
+over a simultaneous host stop. Terminal paths clear the software deadline.
+The diagnostic ring has one writer, keeps the latest 128 records and skips
+entries that change while a reader copies them. The separately retained
+progress field is a diagnostic snapshot and may advance between status reads.

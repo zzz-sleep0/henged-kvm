@@ -15,34 +15,34 @@ This matrix is the decision boundary for future guest patches and KPM loader cha
 |---|---|---|---|---|
 | Guest page-table tree construction | GUEST_PRIVATE | direct guest code | atomic/process as guest requires | keep in guest |
 | Guest image/FDT/RAM mappings | GUEST_PRIVATE | direct guest code | early boot | keep, with fixed 39-bit/4K contract |
-| Install guest TTBR1 root | SHARED_ARCH | hostcall id 3, KPM validates range/identity | atomic-safe | keep; never direct guest write to live host state |
+| Install guest TTBR1 root | SHARED_ARCH | hostcall id 3, KPM validates range/identity | atomic-safe | boot roots only |
 | Host TTBR1 | SHARED_ARCH | switch save/restore | switch only | mandatory |
 | Guest VBAR | SHARED_ARCH | switch install/restore | switch only | mandatory |
 | Host VBAR | SHARED_ARCH | switch save/restore | switch only | mandatory |
 | TPIDR_EL0/RO | SHARED_ARCH | switch save/restore | switch only | mandatory |
 | TPIDR_EL1 | SHARED_ARCH | switch save/restore | switch only | mandatory |
 | SP / SP_EL0 | SHARED_ARCH | explicit guest/host stack ownership | switch only | mandatory; probes cannot overwrite guest SP |
-| DAIF physical IRQ mask | HOST_GLOBAL/SHARED_ARCH | guest IRQ intent hostcall; switch policy | atomic-safe | guest must not raw-unmask host IRQs |
-| TCR_EL1 | SHARED_ARCH | prove compatible or save/install/restore | switch only | no implicit inheritance |
-| SCTLR_EL1 | SHARED_ARCH | prove compatible or save/install/restore | switch only | no direct guest host write |
-| MAIR_EL1 | SHARED_ARCH | prove compatible or save/install/restore | switch only | validate before guest entry |
+| DAIF physical IRQ mask | HOST_GLOBAL/SHARED_ARCH | guest-private logical mask and switch policy | atomic-safe | guest must not raw-unmask host IRQs |
+| TCR_EL1 | SHARED_ARCH | entry checks and switch save/restore | switch only | switch explicitly |
+| SCTLR_EL1 | SHARED_ARCH | entry checks and switch save/restore | switch only | no direct guest host write |
+| MAIR_EL1 | SHARED_ARCH | entry checks and switch save/restore | switch only | check AttrIndx 0 and save/restore |
 | CPACR_EL1 | SHARED_ARCH | explicit FP/SIMD policy | switch only | guest FP/SIMD disabled until owned |
-| TTBR0_EL1 | SHARED_ARCH | explicit contract | switch only | no implicit inheritance |
-| FP/SIMD registers | SHARED_ARCH | Linux FPSIMD protocol or save/restore | process-only | disable guest use phase 1 |
-| Guest logical timer/deadline | GUEST_PRIVATE | direct guest code | process/atomic as guest requires | guest computes deadline |
-| Real host timer arm/cancel | HOST_GLOBAL | timer hostcall | process-only | KPM owns actual timer |
-| Counter/frequency read | HOST_GLOBAL | read-only hostcall | atomic-safe if implemented | return signed/range-checked result |
-| Guest IRQ pending bitmap | GUEST_PRIVATE | direct guest code | atomic-safe | keep private |
+| TTBR0_EL1 | SHARED_ARCH | explicit contract | switch only | switch explicitly |
+| FP/SIMD registers | SHARED_ARCH | Linux FPSIMD protocol or save/restore | process-only | no userspace or guest SIMD workload supported |
+| Guest logical timer/deadline | GUEST_PRIVATE | guest clockevent and worker deadline | atomic-safe | one pending event per image |
+| Real host timer arm/cancel | HOST_GLOBAL | worker sleep | process-only | no direct timer register access |
+| Counter/frequency read | HOST_GLOBAL | read-only hostcall | atomic-safe | return signed/range-checked result |
+| Guest IRQ pending bitmap | GUEST_PRIVATE | consumed at IDLE | atomic-safe | timer bit only |
 | Physical GIC/IRQ routing | HOST_GLOBAL | KPM/host service | IRQ-safe | no direct guest GIC access |
 | IRQ injection/EOI | HOST_GLOBAL + guest shadow | explicit future ABI | IRQ-safe | not complete in current series |
-| Console output | HOST_GLOBAL | atomic hostcall | panic-safe | must not sleep or allocate |
+| Console output | HOST_GLOBAL | declared only | unavailable | returns HOSTED_ENOSYS |
 | Guest panic reason | HOST_GLOBAL | emergency hostcall/ledger | panic-safe | no normal console dependency |
 | Physical contiguous block | HOST_GLOBAL/HOST_LIFETIME | KPM allocation and release | process-only | versioned descriptor and refcount needed |
 | Guest slab/mm/scheduler/locks | GUEST_PRIVATE | direct guest code | guest context | keep native |
 | CPU pinning | HOST_LIFETIME | KPM `kthread_bind` | init before wake | phase 1 CPU0 only |
 | CPU_ON/OFF/SMP | HOST_GLOBAL | future hostcall | process-only | disabled phase 1 |
 | Guest thread stop/reap | HOST_LIFETIME | KPM lifecycle | process-only | mandatory before reload/run |
-| Panic notifier/work/timer cleanup | HOST_LIFETIME | KPM lifecycle | process-only | unregister/drain before free |
+| Panic notifier/work/timer cleanup | HOST_LIFETIME | KPM lifecycle | process-only | no notifier or async timer registered |
 
 ## Delivery rule
 

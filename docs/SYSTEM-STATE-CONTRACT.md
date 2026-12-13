@@ -1,10 +1,10 @@
 # Hosted Guest System-State Contract
 
-Status: design baseline for P0 switch.S work.
+This contract covers the single-worker implementation. Device validation is pending.
 
 ## Execution model
 
-The guest is a trusted EL1 peer running on one pinned host kthread. The KPM switch stub is the only code allowed to change the active guest TTBR1/VBAR and to return to the host execution context. The first implementation supports one CPU only; CPU migration is forbidden while the guest is running.
+The guest is a trusted EL1 peer running on one pinned host kthread. The KPM switch stub installs early guest roots and restores the host context. Linux takes over its VBAR in __primary_switched. The single worker stays on CPU0 across host calls.
 
 The guest owns private page tables, guest memory, guest scheduler state, guest TLS and guest exception state. The host owns its current task, host page tables, host exception vectors, host per-CPU state, real IRQ/timer state and KPM lifecycle.
 
@@ -18,13 +18,22 @@ The guest owns private page tables, guest memory, guest scheduler state, guest T
 | `TPIDR_EL0` / `TPIDRRO_EL0` | guest | save and restore around every hostcall |
 | `SP_EL0` | guest | save host, clear or install guest value deliberately, restore host |
 | `SP` | current execution context | host stack for host C; guest stack only for guest; probe callbacks must not overwrite guest SP |
-| `DAIF` | host/guest policy | guest IRQ enable is an ABI request; physical IRQ masking must not be changed by guest raw instructions |
-| `TCR_EL1` | shared only after proof | first release must validate host/guest compatibility; otherwise save/install/restore |
-| `MAIR_EL1` | shared only after proof | first release must validate compatibility; otherwise save/install/restore |
-| `SCTLR_EL1` | shared only after proof | first release must validate MMU/cache/control compatibility; otherwise save/install/restore |
-| `CPACR_EL1` | shared only after proof | guest FP/SIMD policy must be explicit; no guest use until context ownership is implemented |
-| `TTBR0_EL1` | host/guest policy | must be explicitly documented; no implicit inheritance |
-| FP/SIMD registers | host-owned unless transferred | guest must not use them until a save/restore or Linux FPSIMD ownership protocol exists |
+| `DAIF` | host/guest policy | logical IRQ mask in guest memory, host DAIF restored only for worker sleep and final return |
+| TCR_EL1 | shared architecture | check 39-bit VA and 4 KiB granules on entry, preserve on switches |
+| MAIR_EL1 | shared architecture | require normal write-back memory at index 0, preserve on switches |
+| SCTLR_EL1 | shared architecture | require MMU and caches, little endian, WXN clear, preserve on switches |
+| CPACR_EL1 and MDSCR_EL1 | shared architecture | clear at initial guest entry, save and restore per context |
+| TTBR0_EL1 | shared architecture | private empty root at guest entry, refresh worker roots after host calls |
+| ESR_EL1, FAR_EL1, ELR_EL1, SPSR_EL1 | shared architecture | preserve exception state across host calls |
+| CNTFRQ_EL0, CNTVCT_EL0 | host | read-only timing inputs |
+| CurrentEL | host | check for EL1 before mapping or running |
+| FP/SIMD, PAC, SVE and SME data | host | no data register transfer, guest userspace and SIMD workloads unsupported |
+
+The switch saves 58 words in 464 bytes. A shared page contains code and
+state below offset 0x800 and diagnostic vectors above it. The host and guest
+must keep the active mapping compatible throughout a call. Register saves
+cannot recover from a guest that destroys this mapping. Local translation
+invalidation is part of each switch. This design provides no EL2 isolation.
 
 ## Entry invariants
 
@@ -32,9 +41,9 @@ Before `switch_host_enter` branches to guest:
 
 1. Host x19–x30, SP, DAIF, VBAR, TTBR1, TPIDR state and SP_EL0 are saved.
 2. `guest_ttbr` has passed the loader range and page-table validation.
-3. Shared stub and the active guest entry are mapped at the same VA to the same PA in host and guest tables.
+3. The shared stub has identical VA and PA mappings in both tables. The guest entry is in the guest image or the short probe page.
 4. `guest_sp` points into the reserved guest block and is 16-byte aligned.
-5. Probe calls have an explicit `IN_PROBE` state and cannot overwrite `guest_sp` or guest SP_EL0.
+5. Probes preserve the selected guest SP. Guest SP_EL0, TLS and per-CPU base are cleared before probe A2.
 6. Guest vector and fault state are initialized before guest execution.
 7. The guest is pinned to the selected host CPU.
 
@@ -49,27 +58,20 @@ A hostcall is synchronous and non-reentrant in the first release. The stub must:
 5. either restore the guest state or set an exit reason and return to the host caller;
 6. never sleep from ctl0, panic notifier context, hard IRQ, softirq or a held spinlock.
 
-Hostcall classes must eventually be declared in the ABI as `PROCESS_ONLY`, `ATOMIC_SAFE` or `IRQ_SAFE`, with explicit `MAY_SLEEP` and `REENTRANT` properties.
+See the [call matrix](HOSTED-ABI-MATRIX.md) for sleep and event semantics.
 
-## Exit invariants
+## Exit and lifetime
 
-Guest exit, guest failure and KPM unload share one quiesce protocol:
+A terminal call returns through the original host stack frame. The worker
+publishes the final result after unwinding, then parks. A Linux image that
+was entered stays consumed until unload. A queued request can be canceled
+before entry. A running guest can stop only at the next hostcall.
 
-```text
-STOP_REQUESTED
-  -> reject new ctl0 requests
-  -> prevent new guest entry
-  -> wake the parked guest thread
-  -> wait for the guest thread to stop
-  -> cancel/flush timer, IRQ and work callbacks
-  -> unregister panic/notifier callbacks
-  -> drain RCU readers/callbacks
-  -> invalidate guest translations
-  -> release guest page tables and shared mapping
-  -> release the memory block
-```
-
-No resource may be freed while a guest page table, hostcall, notifier, timer or worker can still reference it.
+On unload KernelPatch first unlinks the module. The loader closes admission,
+waits for preexisting control readers via synchronize_rcu, joins the worker
+with kthread_stop, then unmaps the stub. A hung guest can block unload. No
+panic notifier or asynchronous timer holds a callback into the module. The
+external memory provider retains ownership and must outlive the loader.
 
 ## P0 acceptance checks
 
@@ -80,5 +82,5 @@ The P0 implementation is not ready for device execution until all of these have 
 - probe paths cannot alter the selected guest stack;
 - guest thread pinning is visible before the first wake;
 - no hostcall can sleep in ctl0 or panic context;
-- KPM exit unregisters callbacks and stops/reaps the guest thread;
+- KPM exit leaves no callbacks and stops/reaps the guest thread;
 - guest and loader use one ABI version and one release manifest.
