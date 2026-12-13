@@ -1,6 +1,8 @@
 name: build-guest-kernel
 on:
   workflow_dispatch:
+permissions:
+  contents: read
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -14,12 +16,27 @@ jobs:
       CCACHE_NOHASHDIR: "true"
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: bmax121/KernelPatch
+          ref: e2aeddc4ec3908e5d0d574ab1bd03486ee4235bc
+          path: KernelPatch
+          persist-credentials: false
 
       - name: Install build deps
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            bc bison flex libelf-dev libssl-dev llvm-18 lld-18 clang-18 ccache
+            bc bison flex libelf-dev libssl-dev llvm-18 lld-18 clang-18 ccache \
+            gcc-aarch64-linux-gnu device-tree-compiler
+
+      - name: Build matching KPM and device tree
+        run: |
+          make -C loader/kpm-hosted KP_DIR="$PWD/KernelPatch" -j2
+          mkdir -p runtime
+          cp loader/kpm-hosted/{kpm-gtest.kpm,guest.dtb} runtime/
 
       # ccache occupancy is reported before the build so the log shows whether
       # the restore actually landed a warm cache or an empty directory.
@@ -56,6 +73,7 @@ jobs:
 
       - name: Apply hosted patches
         run: |
+          test "$(git -C linux rev-parse HEAD)" = fe6ff8d5d675c01793b9f051d16055dd4aa75244
           cd linux
           for p in ../patches/0*.patch; do
             echo "applying $p"
@@ -73,7 +91,11 @@ jobs:
           grep -n 'config HOSTED' arch/arm64/Kconfig.hosted
           grep -n 'HOSTED_CALL_SET_TTBR' include/linux/hosted-abi.h
           # 0007: the guest must never clear DAIF.I, and must own its IRQ vector
-          grep -q 'HOSTED_CALL_IRQ_SET' arch/arm64/include/asm/irqflags.h
+          grep -q 'hosted_irq_mask' arch/arm64/include/asm/irqflags.h
+          grep -q 'clockevents_config_and_register' arch/arm64/machine/time.c
+          grep -q 'hosted_timer_interrupt' arch/arm64/kernel/hosted.c
+          cmp ../abi/hosted-abi.h include/linux/hosted-abi.h
+          python3 ../tools/check-system-state.py .. .
           grep -q 'set_handle_irq(hosted_handle_irq)' arch/arm64/machine/irq.c
           # 0008: the timer rate must be sign-checked before the u32 cast
           grep -q 'freq <= 0' arch/arm64/machine/time.c
@@ -103,7 +125,10 @@ jobs:
             --disable ARM64_PTR_AUTH --disable ARM64_PTR_AUTH_KERNEL \
             --disable ARM64_BTI --disable ARM64_BTI_KERNEL \
             --disable SHADOW_CALL_STACK --disable UNWIND_PATCH_PAC_INTO_SCS \
-            --enable DEBUG_INFO_NONE
+            --disable KVM --disable VIRTUALIZATION --disable CPU_IDLE \
+            --disable ARM64_CNP --disable UNMAP_KERNEL_AT_EL0 \
+            --disable ARM64_SVE --disable ARM64_SME --disable ARM64_MTE \
+            --disable KEXEC --disable KEXEC_FILE --enable DEBUG_INFO_NONE
           make ARCH=arm64 LLVM=-18 olddefconfig
           python3 ../scripts/check-hosted-config.py .config
 
@@ -129,9 +154,10 @@ jobs:
           if [ -f linux/arch/arm64/boot/Image ]; then
             git rev-parse HEAD > diag/build-manifest.txt
             git -C linux rev-parse HEAD >> diag/build-manifest.txt
+            git -C KernelPatch rev-parse HEAD >> diag/build-manifest.txt
             clang-18 --version >> diag/build-manifest.txt
             sha256sum linux/arch/arm64/boot/Image linux/System.map \
-              diag/kernel.config >> diag/build-manifest.txt
+              diag/kernel.config runtime/{kpm-gtest.kpm,guest.dtb} >> diag/build-manifest.txt
           fi
 
       # Save with the SAME key the restore step looked for.  A previous run
@@ -154,5 +180,5 @@ jobs:
           path: |
             linux/arch/arm64/boot/Image
             linux/System.map
-            linux/.config
+            runtime/
             diag/
