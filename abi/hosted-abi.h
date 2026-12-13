@@ -18,6 +18,14 @@
  * page tables, mapping its image, probing the FDT, running its scheduler,
  * taking its own locks.
  *
+ * Terminal calls never resume this guest image:
+ *   HOSTED_CALL_EXIT   normal completion
+ *   HOSTED_CALL_RESET  an orderly guest reboot or poweroff request
+ *   HOSTED_CALL_FAIL   unwinding a fatal fault; the loader must reap this
+ *                      thread instead of letting the host die with it
+ * A guest that panics before console_init() has no way to say so otherwise,
+ * and the host watchdog then reports a hang that belongs to the guest.
+ *
  * Call encoding
  * -------------
  *   x0 = call id (allow-listed)
@@ -27,7 +35,7 @@
  * The entry is page aligned, sits at offset 0 of the loader's 4-page shared
  * blob (mapped at the same VA->PA in both page tables), and is passed to the
  * guest in x2 at __hosted_entry.  Calls are synchronous, never nested, and
- * must not block; the loader is responsible for saving anything it clobbers.
+ * only IDLE and YIELD may sleep, on the pinned host worker stack.
  *
  * Ledger
  * ------
@@ -48,7 +56,7 @@
 /* ---- ids already baked into existing guests: never renumber ---------- */
 #define HOSTED_CALL_STAGE_OLD		0	/* arg0 = stage id, arg1 = 1/2  */
 #define HOSTED_CALL_HELLO		1	/* boot probe, arg0 = 0x4243/0x45 */
-#define HOSTED_CALL_FAULT		2	/* esr/far/elr in a0/a1/a2      */
+#define HOSTED_CALL_FAULT		2	/* legacy vector uses x2/x3/x4  */
 #define HOSTED_CALL_SET_TTBR		3	/* arg0 = root PA, ack required */
 #define HOSTED_CALL_IDLE		4	/* arg0 = max ns                */
 #define HOSTED_CALL_YIELD		5	/* give the CPU back            */
@@ -62,7 +70,7 @@
 #define HOSTED_CALL_IRQ_SET		19	/* arg0 = 1 enable, 0 disable  */
 #define HOSTED_CALL_CONSOLE		20	/* arg0 = va, arg1 = len       */
 #define HOSTED_CALL_SMP_CPU		21	/* arg0 = cpu, arg1 = entry    */
-#define HOSTED_CALL_TIMER		22	/* arg0 = ns from now          */
+#define HOSTED_CALL_TIMER		22	/* arg0 = delta ns, 0 cancels  */
 #define HOSTED_CALL_MEMORY		23	/* arg0 = bytes, arg1 = flags  */
 #define HOSTED_CALL_RESET		24	/* arg0 = reason               */
 #define HOSTED_CALL_FAIL		25	/* arg0 = reason, never returns */
@@ -78,10 +86,23 @@
 #define HOSTED_EBUSY			(-4)	/* re-entered or not ready     */
 #define HOSTED_ERANGE			(-5)	/* outside the guest block     */
 
-/* Clocks for HOSTED_CALL_TIME. */
+/* TIME returns ticks, Unix time in ns (optional), or ticks per second. */
 #define HOSTED_TIME_COUNTER	0
 #define HOSTED_TIME_REALTIME	1
 #define HOSTED_TIME_FREQ	2
+
+/* TIMER replaces the single deadline. IDLE consumes a due event once. */
+#define HOSTED_TIMER_MAX_NS	0x7fffffffUL
+#define HOSTED_EVENT_TIMER	1
+
+/* Reasons reported with HOSTED_CALL_RESET / HOSTED_CALL_FAIL.  They are
+ * distinct from errno on purpose: the loader's ledger is the only record a
+ * pre-console failure leaves behind, so the number has to say what happened. */
+#define HOSTED_STOP_REBOOT	1	/* orderly reboot()                 */
+#define HOSTED_STOP_POWEROFF	2	/* orderly poweroff                 */
+#define HOSTED_STOP_PANIC	3	/* panic() with console up          */
+#define HOSTED_STOP_FAULT	4	/* BUG/Oops unwinding               */
+#define HOSTED_STOP_HANG	5	/* panic() with console unavailable */
 
 #ifndef __ASSEMBLY__
 
@@ -108,7 +129,7 @@ struct hosted_ledger_rec {
 	hosted_u64 arg0;
 	hosted_u64 arg1;
 	hosted_u64 arg2;
-	hosted_s64 status;		/* HOSTED_OK or HOSTED_E*                 */
+	hosted_s64 status;		/* signed x0 result, including payloads   */
 	hosted_u64 stamp;		/* loader stamp at the time of the call   */
 };
 
@@ -117,7 +138,7 @@ struct hosted_ledger_hdr {
 	__u32 lost;		/* records dropped before seq resumed     */
 	hosted_u64 head;		/* total calls seen                       */
 	hosted_u64 count;		/* valid records currently held           */
-	hosted_u64 refused;		/* records whose status != OK             */
+	hosted_u64 refused;		/* records with a negative return value   */
 };
 
 #define HOSTED_LEDGER_MAGIC		0x48444c47U	/* "HDLG" */

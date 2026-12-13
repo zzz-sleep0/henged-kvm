@@ -1,0 +1,194 @@
+diff --git a/arch/arm64/Kconfig b/arch/arm64/Kconfig
+index f76bb40..e456919 100644
+--- a/arch/arm64/Kconfig
++++ b/arch/arm64/Kconfig
+@@ -256,7 +256,7 @@ config ARM64
+ 	select HAVE_ARCH_USERFAULTFD_WP if USERFAULTFD
+ 	select TRACE_IRQFLAGS_SUPPORT
+ 	select TRACE_IRQFLAGS_NMI_SUPPORT
+-	select HAVE_SOFTIRQ_ON_OWN_STACK
++	select HAVE_SOFTIRQ_ON_OWN_STACK if !HOSTED
+ 	select USER_STACKTRACE_SUPPORT
+ 	select VDSO_GETRANDOM
+ 	select VMAP_STACK
+@@ -2460,6 +2460,7 @@ config ARM64_SME
+ 
+ config ARM64_PSEUDO_NMI
+ 	bool "Support for NMI-like interrupts"
++	depends on !HOSTED
+ 	select ARM_GIC_V3
+ 	help
+ 	  Adds support for mimicking Non-Maskable Interrupts through the use of
+diff --git a/arch/arm64/include/asm/daifflags.h b/arch/arm64/include/asm/daifflags.h
+index 795b351..63d4a3a 100644
+--- a/arch/arm64/include/asm/daifflags.h
++++ b/arch/arm64/include/asm/daifflags.h
+@@ -17,6 +17,44 @@
+ #define DAIF_ERRCTX		(PSR_A_BIT | PSR_I_BIT | PSR_F_BIT)
+ #define DAIF_MASK		(PSR_D_BIT | PSR_A_BIT | PSR_I_BIT | PSR_F_BIT)
+ 
++#ifdef CONFIG_HOSTED
++/*
++ * The loader owns the physical exception masks. Only the logical IRQ
++ * state changes here, including during early setup and exception entry.
++ * Some callers pass DAIF constants without a matching local_daif_save().
++ */
++static __always_inline void local_daif_mask(void)
++{
++	local_irq_disable();
++}
++
++static __always_inline unsigned long local_daif_save_flags(void)
++{
++	return arch_local_save_flags();
++}
++
++static __always_inline unsigned long local_daif_save(void)
++{
++	unsigned long flags;
++
++	local_irq_save(flags);
++	return flags;
++}
++
++static __always_inline void local_daif_restore(unsigned long flags)
++{
++	if (arch_irqs_disabled_flags(flags))
++		local_irq_disable();
++	else
++		local_irq_enable();
++}
++
++static __always_inline void local_daif_inherit(struct pt_regs *regs)
++{
++	/* kernel_entry records the interrupted guest's mask in pt_regs. */
++	local_daif_restore(regs->pstate);
++}
++#else /* !CONFIG_HOSTED */
+ 
+ /* mask/save/unmask/restore all exceptions, including interrupts. */
+ static __always_inline void local_daif_mask(void)
+@@ -141,4 +179,5 @@ static __always_inline void local_daif_inherit(struct pt_regs *regs)
+ 	 */
+ 	write_sysreg(flags, daif);
+ }
+-#endif
++#endif /* CONFIG_HOSTED */
++#endif /* __ASM_DAIFFLAGS_H */
+diff --git a/arch/arm64/kernel/entry-common.c b/arch/arm64/kernel/entry-common.c
+index beb5689..4d30dbb 100644
+--- a/arch/arm64/kernel/entry-common.c
++++ b/arch/arm64/kernel/entry-common.c
+@@ -213,7 +213,8 @@ static void do_interrupt_handler(struct pt_regs *regs,
+ {
+ 	struct pt_regs *old_regs = set_irq_regs(regs);
+ 
+-	if (on_thread_stack())
++	/* A hosted guest has no dedicated IRQ stack. */
++	if (!IS_ENABLED(CONFIG_HOSTED) && on_thread_stack())
+ 		call_on_irq_stack(regs, handler);
+ 	else
+ 		handler(regs);
+@@ -574,7 +575,8 @@ static __always_inline void __el1_irq(struct pt_regs *regs,
+ static void noinstr el1_interrupt(struct pt_regs *regs,
+ 				  void (*handler)(struct pt_regs *))
+ {
+-	write_sysreg(DAIF_PROCCTX_NOIRQ, daif);
++	if (!IS_ENABLED(CONFIG_HOSTED))
++		write_sysreg(DAIF_PROCCTX_NOIRQ, daif);
+ 
+ 	if (IS_ENABLED(CONFIG_ARM64_PSEUDO_NMI) && regs_irqs_disabled(regs))
+ 		__el1_pnmi(regs, handler);
+@@ -880,7 +882,8 @@ static void noinstr el0_interrupt(struct pt_regs *regs,
+ {
+ 	arm64_enter_from_user_mode(regs);
+ 
+-	write_sysreg(DAIF_PROCCTX_NOIRQ, daif);
++	if (!IS_ENABLED(CONFIG_HOSTED))
++		write_sysreg(DAIF_PROCCTX_NOIRQ, daif);
+ 
+ 	if (regs->pc & BIT(55))
+ 		arm64_apply_bp_hardening();
+diff --git a/arch/arm64/kernel/entry.S b/arch/arm64/kernel/entry.S
+index 8d17f61..58d470f 100644
+--- a/arch/arm64/kernel/entry.S
++++ b/arch/arm64/kernel/entry.S
+@@ -292,6 +292,16 @@ alternative_else_nop_endif
+ 	.endif /* \el == 0 */
+ 	mrs	x22, elr_el1
+ 	mrs	x23, spsr_el1
++#ifdef CONFIG_HOSTED
++	/* Expose the interrupted logical mask to regs_irqs_disabled(). */
++	bic	x23, x23, #(PSR_I_BIT | PSR_F_BIT)
++	ldr_l	x0, hosted_irq_mask
++	cbz	x0, .Lhosted_irq_enabled\@
++	orr	x23, x23, #(PSR_I_BIT | PSR_F_BIT)
++.Lhosted_irq_enabled\@:
++	mov	x0, #PSR_I_BIT
++	str_l	x0, hosted_irq_mask, x1
++#endif
+ 	stp	lr, x21, [sp, #S_LR]
+ 
+ 	/*
+@@ -419,6 +429,12 @@ alternative_else_nop_endif
+ 	apply_ssbd 0, x0, x1
+ 	.endif
+ 
++#ifdef CONFIG_HOSTED
++	/* Restore guest state in memory. ERET must keep IRQ/FIQ masked. */
++	and	x0, x22, #PSR_I_BIT
++	str_l	x0, hosted_irq_mask, x1
++	orr	x22, x22, #(PSR_I_BIT | PSR_F_BIT)
++#endif
+ 	msr	elr_el1, x21			// set up the return data
+ 	msr	spsr_el1, x22
+ 	ldp	x0, x1, [sp, #16 * 0]
+diff --git a/arch/arm64/kernel/idle.c b/arch/arm64/kernel/idle.c
+index 42c5543..87744b9 100644
+--- a/arch/arm64/kernel/idle.c
++++ b/arch/arm64/kernel/idle.c
+@@ -47,6 +47,10 @@ void __cpuidle cpu_do_idle(void)
+ {
+ 	struct arm_cpuidle_irq_context context;
+ 
++	/* The hosted idle loop already yielded. No physical IRQ can wake us. */
++	if (IS_ENABLED(CONFIG_HOSTED))
++		return;
++
+ 	arm_cpuidle_save_irq_context(&context);
+ 
+ 	if (likely(idle == ARM64_IDLE_WFI)) {
+diff --git a/arch/arm64/kernel/irq.c b/arch/arm64/kernel/irq.c
+index 5a62996..2e109cb 100644
+--- a/arch/arm64/kernel/irq.c
++++ b/arch/arm64/kernel/irq.c
+@@ -132,7 +132,6 @@ void __init init_IRQ(void)
+ 		panic("Failed to allocate IRQ stack resources\n");
+ 
+ 	irqchip_init();
+-#endif
+ 
+ 	if (system_uses_irq_prio_masking()) {
+ 		/*
+@@ -142,4 +141,5 @@ void __init init_IRQ(void)
+ 		WARN_ON(read_sysreg(daif) & PSR_A_BIT);
+ 		local_daif_restore(DAIF_PROCCTX_NOIRQ);
+ 	}
++#endif /* CONFIG_HOSTED */
+ }
+diff --git a/arch/arm64/kernel/process.c b/arch/arm64/kernel/process.c
+index c5961ad..315ad28 100644
+--- a/arch/arm64/kernel/process.c
++++ b/arch/arm64/kernel/process.c
+@@ -740,6 +740,11 @@ void update_sctlr_el1(u64 sctlr)
+ 
+ static inline void debug_switch_state(void)
+ {
++	if (IS_ENABLED(CONFIG_HOSTED)) {
++		WARN_ON_ONCE(!irqs_disabled());
++		return;
++	}
++
+ 	if (system_uses_irq_prio_masking()) {
+ 		unsigned long daif_expected = 0;
+ 		unsigned long daif_actual = read_sysreg(daif);

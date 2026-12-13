@@ -1,0 +1,383 @@
+diff --git a/arch/arm64/include/asm/hosted.h b/arch/arm64/include/asm/hosted.h
+index b0cee4b..ffe9ce8 100644
+--- a/arch/arm64/include/asm/hosted.h
++++ b/arch/arm64/include/asm/hosted.h
+@@ -21,7 +21,7 @@ void hosted_stage(u64 stage);
+ void hosted_trace(u64 id);
+ void hosted_idle(u64 max_ns);
+ void hosted_yield(void);
+-void hosted_exit(u64 reason);
++void hosted_exit(u64 reason) __noreturn;
+ 
+ /*
+  * Hand a fatal condition to the loader and never come back.  Unlike
+@@ -51,7 +51,7 @@ long hosted_timer_set(u64 ns_from_now);
+ long hosted_console(const char *buf, unsigned int len);
+ long hosted_smp_start(u64 cpu, u64 entry);
+ long hosted_memory_request(u64 bytes, phys_addr_t *out_pa);
+-void hosted_reset(u64 reason);
++void hosted_reset(u64 reason) __noreturn;
+ 
+ /*
+  * Machine layer entry points (arch/arm64/machine/).  Each replaces one
+@@ -61,6 +61,7 @@ void hosted_reset(u64 reason);
+ #ifdef CONFIG_HOSTED
+ void __init hosted_init_IRQ(void);
+ void __init hosted_time_init(void);
++void hosted_timer_interrupt(void);
+ #endif
+ 
+-#endif /* __ASM_HOSTED_H */
+\ No newline at end of file
++#endif /* __ASM_HOSTED_H */
+diff --git a/arch/arm64/kernel/hosted.c b/arch/arm64/kernel/hosted.c
+index 35ce43a..1a02968 100644
+--- a/arch/arm64/kernel/hosted.c
++++ b/arch/arm64/kernel/hosted.c
+@@ -57,10 +57,10 @@ static noinline u64 hosted_call(u64 id, u64 a0, u64 a1, u64 a2)
+ 	return fn(id, a0, a1, a2);
+ }
+ 
+-/* A refusal is reported as a negative errno so callers can branch on it. */
++/* Keep the ABI refusal negative. The wire codes are private to this ABI. */
+ static long hosted_status(u64 rc)
+ {
+-	return (s64)rc < 0 ? -(long)rc : 0;
++	return (s64)rc < 0 ? (long)rc : 0;
+ }
+ 
+ /* ------------------------------------------------------------------ */
+@@ -84,7 +84,14 @@ void hosted_trace(u64 id)
+  */
+ void hosted_idle(u64 max_ns)
+ {
+-	hosted_call(HOSTED_CALL_IDLE, max_ns, 0, 0);
++#ifdef CONFIG_HOSTED
++	s64 events = hosted_call(HOSTED_CALL_IDLE, max_ns, 0, 0);
++
++	if (events < 0)
++		hosted_fail(HOSTED_STOP_FAULT);
++	if (events & HOSTED_EVENT_TIMER)
++		hosted_timer_interrupt();
++#endif
+ }
+ 
+ void hosted_yield(void)
+@@ -95,6 +102,7 @@ void hosted_yield(void)
+ void hosted_exit(u64 reason)
+ {
+ 	hosted_call(HOSTED_CALL_EXIT, reason, 0, 0);
++	hosted_fail(reason);
+ }
+ 
+ /*
+@@ -108,12 +116,12 @@ void hosted_exit(u64 reason)
+  *
+  * If the call does somehow return (a loader that does not implement
+  * HOSTED_CALL_FAIL), fall into a halted loop rather than continue with
+- * inconsistent state.  Architected halt, not a branch: nothing can be
+- * scheduled, and a spurious wakeup must not resume execution mid-fault.
++ * inconsistent state. An old loader can still understand EXIT_OLD.
+  */
+ void hosted_fail(u64 reason)
+ {
+ 	hosted_call(HOSTED_CALL_FAIL, reason, 0, 0);
++	hosted_call(HOSTED_CALL_EXIT_OLD, reason, 0, 0);
+ 
+ 	while (1)
+ 		cpu_relax();
+@@ -203,7 +211,7 @@ long hosted_memory_request(u64 bytes, phys_addr_t *out_pa)
+ 
+ 	rc = hosted_call(HOSTED_CALL_MEMORY, bytes, 0, 0);
+ 	if ((s64)rc < 0)
+-		return -(long)rc;
++		return (long)rc;
+ 	if (out_pa)
+ 		*out_pa = (phys_addr_t)rc;
+ 	return 0;
+@@ -212,4 +220,5 @@ long hosted_memory_request(u64 bytes, phys_addr_t *out_pa)
+ void hosted_reset(u64 reason)
+ {
+ 	hosted_call(HOSTED_CALL_RESET, reason, 0, 0);
+-}
+\ No newline at end of file
++	hosted_fail(reason);
++}
+diff --git a/arch/arm64/machine/time.c b/arch/arm64/machine/time.c
+index d002a55..0dd7133 100644
+--- a/arch/arm64/machine/time.c
++++ b/arch/arm64/machine/time.c
+@@ -1,83 +1,104 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+-/*
+- * Hosted time bring-up.
+- *
+- * Replaces the hardware-facing half of time_init() for a guest kernel.
+- *
+- * What bare-metal arm64 does, and why a hosted guest must not:
+- *
+- *   of_clk_init(NULL)
+- *       Walks the device tree probing clock providers.  A guest DT has no
+- *       clock controller nodes, and probing one would touch host hardware.
+- *
+- *   timer_probe()
+- *       Initialises the architected timer by reading CNTFRQ_EL0 and
+- *       programming CNTP_*_EL0.  Those are real system registers shared with
+- *       the host: a read returns the host frequency, a write retargets host
+- *       timer events.  Neither is permitted, so both become hostcalls.
+- *
+- *   arch_timer_get_rate()
+- *       The same register read, same reason.
+- *
+- * What the guest keeps privately: tick_setup_hrtimer_broadcast(),
+- * pv_time_init(), and the clock event / clocksource framework with its own
+- * timekeeping.
+- *
+- * The host publishes the counter frequency and a monotonic counter value
+- * through the TIME hostcall (include/linux/hosted-abi.h), so the guest runs a
+- * correct clocksource without ever reading a host system register.
++/* Single-vCPU clock and one-shot events. The loader owns the physical timer.
++ * TIME reads never dispatch callbacks, even under the timekeeper lock.
++ * Only a return from IDLE may deliver an expired event.
+  */
+-
+-#include <linux/init.h>
+-#include <linux/kernel.h>
+-#include <linux/clocksource.h>
+ #include <linux/clockchips.h>
++#include <linux/clocksource.h>
+ #include <linux/delay.h>
++#include <linux/hardirq.h>
++#include <linux/hosted-abi.h>
++#include <linux/init.h>
++#include <linux/irqflags.h>
++#include <linux/kernel.h>
++#include <linux/sched_clock.h>
+ 
+ #include <asm/hosted.h>
+-#include <asm/paravirt.h>
++#include <asm/irq_regs.h>
++#include <asm/ptrace.h>
+ 
+-#include <linux/hosted-abi.h>
++static u64 notrace hosted_cycles(void)
++{
++	s64 ticks = hosted_time_counter();
+ 
+-static u32 hosted_timer_rate;
++	if (unlikely(ticks < 0))
++		hosted_fail(HOSTED_STOP_FAULT);
++	return ticks;
++}
+ 
+-/*
+- * Negative means the loader refused the request (HOSTED_ENOSYS for a loader
+- * that predates HOSTED_CALL_TIME).  The cast to u32 happens only after the
+- * sign is checked: truncating -2 first yields 0xfffffffe, which is non-zero
+- * and passes a `!rate` test, so the guest would run with a fabricated
+- * frequency of ~4.29 GHz and a wrong lpj_fine.
+- */
+-static long hosted_get_timer_rate(void)
++static u64 hosted_read(struct clocksource *cs)
+ {
+-	s64 freq;
++	return hosted_cycles();
++}
+ 
+-	if (hosted_timer_rate)
+-		return hosted_timer_rate;
++static struct clocksource hosted_cs = {
++	.name = "hosted",
++	.rating = 400,
++	.read = hosted_read,
++	.mask = CLOCKSOURCE_MASK(56),
++	.flags = CLOCK_SOURCE_IS_CONTINUOUS,
++};
+ 
+-	freq = (s64)hosted_time_freq();
+-	if (freq <= 0)
+-		return (long)freq;
++static int hosted_next(unsigned long ns, struct clock_event_device *dev)
++{
++	if (unlikely(!ns || hosted_timer_set(ns)))
++		hosted_fail(HOSTED_STOP_FAULT);
++	return 0;
++}
+ 
+-	hosted_timer_rate = (u32)freq;
+-	return hosted_timer_rate;
++static int hosted_cancel(struct clock_event_device *dev)
++{
++	if (unlikely(hosted_timer_set(0)))
++		hosted_fail(HOSTED_STOP_FAULT);
++	return 0;
+ }
+ 
+-void __init hosted_time_init(void)
++static struct clock_event_device hosted_event = {
++	.name = "hosted-oneshot",
++	.rating = 400,
++	.features = CLOCK_EVT_FEAT_ONESHOT,
++	.set_next_event = hosted_next,
++	.set_state_shutdown = hosted_cancel,
++	.set_state_oneshot = hosted_cancel,
++	.set_state_oneshot_stopped = hosted_cancel,
++	.irq = -1,
++};
++
++/* The idle loop has preemption disabled and logical IRQs enabled. Provide
++ * the kernel-mode frame used by tick accounting and run pending softirqs
++ * through the standard IRQ exit path. No GIC access or physical IRQ here.
++ */
++void hosted_timer_interrupt(void)
+ {
+-	long rate;
++	struct pt_regs regs = { .pstate = PSR_MODE_EL1h };
++	struct pt_regs *old;
++
++	if (unlikely(irqs_disabled() || !hosted_event.event_handler))
++		hosted_fail(HOSTED_STOP_FAULT);
++	local_irq_disable();
++	old = set_irq_regs(&regs);
++	irq_enter();
++	hosted_event.event_handler(&hosted_event);
++	irq_exit();
++	set_irq_regs(old);
++	local_irq_enable();
++}
+ 
+-	/*
+-	 * The architected timer is clocked by the host, so its rate is a fact
+-	 * about the host, obtained through the ABI rather than from CNTFRQ_EL0.
+-	 */
+-	rate = hosted_get_timer_rate();
+-	if (rate <= 0)
+-		panic("hosted: loader did not report a timer frequency (%ld)\n",
+-		      rate);
++void __init hosted_time_init(void)
++{
++	s64 freq = hosted_time_freq();
+ 
+-	lpj_fine = (u32)rate / HZ;
++	if (freq <= 0 || freq > U32_MAX || freq < HZ)
++		panic("hosted: invalid counter frequency (%lld)\n", freq);
++	if ((s64)hosted_time_counter() < 0 || hosted_timer_set(0))
++		panic("hosted: missing counter or deadline service\n");
++	lpj_fine = (u32)freq / HZ;
++	if (clocksource_register_hz(&hosted_cs, (u32)freq))
++		panic("hosted: could not register clocksource\n");
++	sched_clock_register(hosted_cycles, 56, (u32)freq);
+ 
+-	tick_setup_hrtimer_broadcast();
+-	pv_time_init();
++	/* With one tick per ns, set_next_event gets the wire delta directly. */
++	hosted_event.cpumask = cpumask_of(0);
++	clockevents_config_and_register(&hosted_event, NSEC_PER_SEC,
++				       50000, HOSTED_TIMER_MAX_NS);
+ }
+diff --git a/include/linux/hosted-abi.h b/include/linux/hosted-abi.h
+index b6769a9..dbaff77 100644
+--- a/include/linux/hosted-abi.h
++++ b/include/linux/hosted-abi.h
+@@ -18,8 +18,9 @@
+  * page tables, mapping its image, probing the FDT, running its scheduler,
+  * taking its own locks.
+  *
+- * Two calls end the guest rather than returning to it:
+- *   HOSTED_CALL_RESET  an orderly stop the loader may resume from
++ * Terminal calls never resume this guest image:
++ *   HOSTED_CALL_EXIT   normal completion
++ *   HOSTED_CALL_RESET  an orderly guest reboot or poweroff request
+  *   HOSTED_CALL_FAIL   unwinding a fatal fault; the loader must reap this
+  *                      thread instead of letting the host die with it
+  * A guest that panics before console_init() has no way to say so otherwise,
+@@ -34,7 +35,7 @@
+  * The entry is page aligned, sits at offset 0 of the loader's 4-page shared
+  * blob (mapped at the same VA->PA in both page tables), and is passed to the
+  * guest in x2 at __hosted_entry.  Calls are synchronous, never nested, and
+- * must not block; the loader is responsible for saving anything it clobbers.
++ * only IDLE and YIELD may sleep, on the pinned host worker stack.
+  *
+  * Ledger
+  * ------
+@@ -55,7 +56,7 @@
+ /* ---- ids already baked into existing guests: never renumber ---------- */
+ #define HOSTED_CALL_STAGE_OLD		0	/* arg0 = stage id, arg1 = 1/2  */
+ #define HOSTED_CALL_HELLO		1	/* boot probe, arg0 = 0x4243/0x45 */
+-#define HOSTED_CALL_FAULT		2	/* esr/far/elr in a0/a1/a2      */
++#define HOSTED_CALL_FAULT		2	/* legacy vector uses x2/x3/x4  */
+ #define HOSTED_CALL_SET_TTBR		3	/* arg0 = root PA, ack required */
+ #define HOSTED_CALL_IDLE		4	/* arg0 = max ns                */
+ #define HOSTED_CALL_YIELD		5	/* give the CPU back            */
+@@ -69,7 +70,7 @@
+ #define HOSTED_CALL_IRQ_SET		19	/* arg0 = 1 enable, 0 disable  */
+ #define HOSTED_CALL_CONSOLE		20	/* arg0 = va, arg1 = len       */
+ #define HOSTED_CALL_SMP_CPU		21	/* arg0 = cpu, arg1 = entry    */
+-#define HOSTED_CALL_TIMER		22	/* arg0 = ns from now          */
++#define HOSTED_CALL_TIMER		22	/* arg0 = delta ns, 0 cancels  */
+ #define HOSTED_CALL_MEMORY		23	/* arg0 = bytes, arg1 = flags  */
+ #define HOSTED_CALL_RESET		24	/* arg0 = reason               */
+ #define HOSTED_CALL_FAIL		25	/* arg0 = reason, never returns */
+@@ -85,11 +86,15 @@
+ #define HOSTED_EBUSY			(-4)	/* re-entered or not ready     */
+ #define HOSTED_ERANGE			(-5)	/* outside the guest block     */
+ 
+-/* Clocks for HOSTED_CALL_TIME. */
++/* TIME returns ticks, Unix time in ns (optional), or ticks per second. */
+ #define HOSTED_TIME_COUNTER	0
+ #define HOSTED_TIME_REALTIME	1
+ #define HOSTED_TIME_FREQ	2
+ 
++/* TIMER replaces the single deadline. IDLE consumes a due event once. */
++#define HOSTED_TIMER_MAX_NS	0x7fffffffUL
++#define HOSTED_EVENT_TIMER	1
++
+ /* Reasons reported with HOSTED_CALL_RESET / HOSTED_CALL_FAIL.  They are
+  * distinct from errno on purpose: the loader's ledger is the only record a
+  * pre-console failure leaves behind, so the number has to say what happened. */
+@@ -124,7 +129,7 @@ struct hosted_ledger_rec {
+ 	hosted_u64 arg0;
+ 	hosted_u64 arg1;
+ 	hosted_u64 arg2;
+-	hosted_s64 status;		/* HOSTED_OK or HOSTED_E*                 */
++	hosted_s64 status;		/* signed x0 result, including payloads   */
+ 	hosted_u64 stamp;		/* loader stamp at the time of the call   */
+ };
+ 
+@@ -133,7 +138,7 @@ struct hosted_ledger_hdr {
+ 	__u32 lost;		/* records dropped before seq resumed     */
+ 	hosted_u64 head;		/* total calls seen                       */
+ 	hosted_u64 count;		/* valid records currently held           */
+-	hosted_u64 refused;		/* records whose status != OK             */
++	hosted_u64 refused;		/* records with a negative return value   */
+ };
+ 
+ #define HOSTED_LEDGER_MAGIC		0x48444c47U	/* "HDLG" */
+@@ -141,4 +146,4 @@ struct hosted_ledger_hdr {
+ 
+ #endif /* __ASSEMBLY__ */
+ 
+-#endif /* _HOSTED_ABI_H */
+\ No newline at end of file
++#endif /* _HOSTED_ABI_H */
+diff --git a/kernel/sched/idle.c b/kernel/sched/idle.c
+index b93573f..f94da1d 100644
+--- a/kernel/sched/idle.c
++++ b/kernel/sched/idle.c
+@@ -308,11 +308,12 @@ static void do_idle(void)
+ 	tick_nohz_idle_enter();
+ 
+ 	while (!need_resched()) {
+-		/*
+-		 * Hosted: hand the CPU back to the loader's host for a
+-		 * bounded window before going to sleep.
+-		 */
++#ifdef CONFIG_HOSTED
++		/* The loader sleeps until a guest event or a bounded timeout.
++		 * Recheck need_resched() after running any expired tick. */
+ 		hosted_idle(20 * NSEC_PER_MSEC);
++		continue;
++#endif
+ 
+ 		/*
+ 		 * Interrupts shouldn't be re-enabled from that point on until

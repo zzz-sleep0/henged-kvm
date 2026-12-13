@@ -1,0 +1,3 @@
+/loader/kpm-hosted/*.o
+/loader/kpm-hosted/*.kpm
+/loader/kpm-hosted/*.dtb

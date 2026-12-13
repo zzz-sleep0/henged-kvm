@@ -12,13 +12,16 @@ INCLUDE_FLAGS := $(foreach dir,$(INCLUDE_DIRS),-I$(KP_DIR)/kernel/$(dir))
 
 CFLAGS := -O2 -Wall -fno-pie -fno-pic -fno-stack-protector -ffreestanding \
           -fno-builtin -fno-asynchronous-unwind-tables -fno-unwind-tables \
-          -mgeneral-regs-only -mno-outline-atomics
+          -mgeneral-regs-only -mno-outline-atomics -ffixed-x18
 
 ABI_HDR := $(abspath $(CURDIR)/../../abi/hosted-abi.h)
 
 OBJS := gtest.o ledger.o switch.o vectors.o
 
-all: kpm-gtest.kpm
+all: kpm-gtest.kpm guest.dtb
+
+guest.dtb: guest.dts
+	dtc -I dts -O dtb -o $@ $<
 
 kpm-gtest.kpm: $(OBJS)
 	$(CC) -r -nostdlib -o $@ $^
@@ -36,6 +39,6 @@ vectors.o: vectors.S
 	$(CC) $(CFLAGS) -c -o $@ $<
 
 clean:
-	rm -f *.o *.kpm
+	rm -f *.o *.kpm guest.dtb
 
 .PHONY: all clean

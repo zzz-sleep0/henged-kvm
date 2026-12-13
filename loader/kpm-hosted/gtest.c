@@ -1,15 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 /*
- * kpm-gtest v0.3 - 最小世界切换测试。
- *
- * 只用开机模块 kpm-grabmem 发布的那块内存（kstorage gid=2 did=1）：
- *   页0     共享页（切换桩 + 状态）
- *   页1     guest 代码
- *   页2/3   guest 栈
- *   页4..   页表
- *
- * ctl0 "run"：建 guest 页表 -> 切 TTBR1 -> 跑 guest -> guest 回调打印 -> 退出。
- * 全程关中断，guest 很短；不处理异常，出错就是 panic。
+ * A single CPU0 worker owns the shared stub, test tables and Linux image.
+ * Commands enqueue work. Only explicit "run" and "linux run" switch worlds.
+ * Stopping a trusted EL1 guest requires it to reach a hostcall.
  */
 #include <compiler.h>
 #include <kpmodule.h>
@@ -18,7 +11,6 @@
 #include <linux/kernel.h>
 #include <linux/errno.h>
 #include <common.h>
-#include <kputils.h>
 #include <kallsyms.h>
 #include <kstorage.h>
 
@@ -26,15 +18,14 @@
 #include "ledger.h"
 
 KPM_NAME("kpm-gtest");
-KPM_VERSION("0.3.0");
+KPM_VERSION("0.4.0");
 KPM_LICENSE("GPL v2");
 KPM_AUTHOR("dsh");
-KPM_DESCRIPTION("manual test: minimal TTBR world switch");
+KPM_DESCRIPTION("single-CPU cooperative hosted Linux experiment");
 
 #define PAGE_SHIFT		12
 #define PAGE_BYTES		(1UL << PAGE_SHIFT)
-#define VABITS_FALLBACK		39
-#define STRUCT_PAGE_BYTES	64
+#define HOST_VA_BITS		39
 #define BLK_MAGIC		0x475241424D454D31ULL
 #define FDT_VA			0xFFFFFFC100000000ULL
 
@@ -112,9 +103,9 @@ enum {
 	 * Distinct from FAULT, which is the guest tripping over something.
 	 */
 	GUEST_EXIT_FAILED,
+	GUEST_EXIT_RESET,
+	GUEST_EXIT_STOPPED,
 };
-
-#define GUEST_TTBR_ACK	0x47545442ULL
 
 /* Keep in lockstep with the .equ block at the top of switch.S. */
 _Static_assert(__builtin_offsetof(struct sdata, handler) == 88, "sdata handler");
@@ -144,6 +135,7 @@ typedef void (*vunmap_t)(const void *addr);
 typedef int (*set_memory_x_t)(unsigned long addr, int numpages);
 typedef void (*cache_op_t)(unsigned long start, unsigned long end);
 
+static struct page *(*fn_pfn_to_online_page)(unsigned long pfn);
 static vmap_t			fn_vmap;
 static vunmap_t			fn_vunmap;
 static set_memory_x_t		fn_set_memory_x;
@@ -166,55 +158,94 @@ static u64			g_linux_size;
 static int			g_linux_active;
 static int			g_selftest_ping_seen;
 static int			g_test_linux_running;
-static int			g_idle_calls;
-static int			g_yield_calls;
-static int			g_irq_set_calls;
+static bool hosted_should_stop(void);
 static void			(*fn_msleep)(unsigned int msecs);
 
-/*
- * Give the host CPU a bounded window, then come back to the guest.
- *
- * This runs inside host_handler, which switch_guest_call invoked with SP set
- * to HOST_SP: the kthread's own task stack, not guest memory.  So the sleep
- * below is an ordinary kernel-thread sleep.  gtest_guest_park() pins the
- * thread to one CPU, so it resumes on the CPU whose TTBR1/VBAR switch.S saved
- * at entry; without that pin the guest would resume on someone else's tables.
- *
- * Interrupts are masked for the whole guest run by design (0007 routes IRQ
- * enable/disable through the loader), so they are unmasked only across this
- * sleep and restored immediately: that window is the only chance the host has
- * to take interrupts while a hosted guest is live.
- *
- * msleep() rather than schedule_hrtimeout_range(): the latter is a static
- * inline over __schedule_hrtimeout_range and has no symbol for
- * kallsyms_lookup_name to resolve.  msleep is a real exported function, and a
- * 1 ms granularity is well inside the useful range for a booting guest.
- */
-static void hosted_idle_host(u64 max_ns)
+/* One worker, one software deadline. No callbacks survive a guest exit. */
+static u64 counter_hz, timer_deadline;
+static bool timer_armed;
+static u64 (*fn_realtime_ns)(void);
+static void (*fn_usleep_range_state)(unsigned long, unsigned long, unsigned int);
+
+static void hosted_clock_init(void)
 {
-	unsigned int ms;
-
-	if (!fn_msleep)
-		return;
-	if (!max_ns || max_ns > 20000000ULL)
-		max_ns = 20000000ULL;		/* cap a single yield at 20 ms */
-	ms = (unsigned int)(max_ns / 1000000ULL);
-	if (ms == 0)
-		ms = 1;				/* always yield at least a tick */
-
-	asm volatile("msr daifclr, #0xf" ::: "memory");
-	fn_msleep(ms);
-	asm volatile("msr daifset, #0xf" ::: "memory");
+	asm volatile("mrs %0, cntfrq_el0" : "=r"(counter_hz));
+	fn_realtime_ns = (void *)kallsyms_lookup_name("ktime_get_real_fast_ns");
+	fn_usleep_range_state = (void *)kallsyms_lookup_name("usleep_range_state");
 }
-/*
- * The guest thread must stay on one host CPU.  switch.S saves TTBR1/VBAR/
- * TPIDR once, at entry, and every hostcall restores exactly those values: if
- * the kthread is migrated mid-run the guest's assumptions about which CPU's
- * page tables and vectors are live stop being true.  pinning is also what lets
- * an idle hostcall sleep without the guest resuming somewhere else.
+
+static u64 hosted_counter(void)
+{
+	u64 ticks;
+
+	asm volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(ticks));
+	return ticks;
+}
+
+static u64 hosted_clock_read(u64 which)
+{
+	switch (which) {
+	case HOSTED_TIME_COUNTER:
+		return hosted_counter();
+	case HOSTED_TIME_FREQ:
+		return counter_hz;
+	case HOSTED_TIME_REALTIME:
+		if (fn_realtime_ns)
+			return fn_realtime_ns();
+		return HOSTED_ENOSYS;
+	default:
+		return HOSTED_EINVAL;
+	}
+}
+
+static long hosted_arm_timer(u64 ns)
+{
+	if (!counter_hz || counter_hz > 0xffffffffULL || ns > HOSTED_TIMER_MAX_NS)
+		return HOSTED_ERANGE;
+	timer_armed = ns != 0;
+	if (timer_armed)
+		timer_deadline = hosted_counter() +
+			(ns * counter_hz + 999999999ULL) / 1000000000ULL;
+	return HOSTED_OK;
+}
+
+/* Only called from the pinned worker with host vectors, TLS and SP live.
+ * Restore the worker's actual mask for the sleep. Never clear all DAIF bits
+ * unconditionally. The requested interval is a hint to the host scheduler.
  */
-static int			(*fn_kthread_bind)(void *task, unsigned int cpu);
-static int			g_guest_cpu = 0;
+static long hosted_idle_host(struct sdata *sd, u64 max_ns, bool poll_timer)
+{
+	u64 us;
+
+	if (!g_test_linux_running || !fn_msleep || (sd->host_daif & (1UL << 7)))
+		return HOSTED_EBUSY;
+	if (!max_ns || max_ns > 20000000ULL)
+		max_ns = 20000000ULL;
+	if (poll_timer && timer_armed) {
+		s64 ticks = (s64)(timer_deadline - hosted_counter());
+		u64 ns;
+
+		if (ticks <= 0)
+			goto deliver;
+		ns = ((u64)ticks * 1000000000ULL + counter_hz - 1) / counter_hz;
+		if (ns < max_ns)
+			max_ns = ns;
+	}
+	us = (max_ns + 999) / 1000;
+	asm volatile("msr daif, %0\n\tisb" :: "r"(sd->host_daif) : "memory");
+	if (fn_usleep_range_state)
+		fn_usleep_range_state(us, us + 50, 2 /* TASK_UNINTERRUPTIBLE */);
+	else
+		fn_msleep((us + 999) / 1000);
+	asm volatile("msr daifset, #0xf\n\tisb" ::: "memory");
+	/* The borrowed mm/ASID may change while a kthread is asleep. */
+	asm volatile("mrs %0, ttbr1_el1" : "=r"(sd->host_ttbr));
+	if (!poll_timer || !timer_armed || (s64)(timer_deadline - hosted_counter()) > 0)
+		return HOSTED_OK;
+deliver:
+	timer_armed = false;
+	return HOSTED_EVENT_TIMER;
+}
 
 /*
  * KernelPatch 0.13.9 的加载器只把 SHN_UNDEF 解析到它自己的 .kp.symbol
@@ -227,31 +258,28 @@ static unsigned long sym(const char *name)
 	return kallsyms_lookup_name(name);
 }
 
-/*
- * The kernel VA layout is build-time selected (CONFIG_ARM64_VA_BITS) but
- * 52-bit kernels fall back to 48-bit on older CPUs, so read vabits_actual
- * instead of assuming 39 bits.
- */
-static u64 kernel_vabits(void)
+/* The bootstrap mappings are 4 KiB, three levels, AttrIndx 0. Refuse an
+ * incompatible translation regime before deriving *any* host address from
+ * the published PA. Repeat on the actual worker CPU before each request. */
+static int check_host_layout(void)
 {
-	static u64 cached;
-	u64 *pv;
+	u64 el, tcr, mair, sctlr;
+	const u64 mmu_caches = (1ULL << 0) | (1ULL << 2) | (1ULL << 12);
+	const u64 wxn_ee = (1ULL << 19) | (1ULL << 25);
 
-	if (cached)
-		return cached;
-	pv = (u64 *)sym("vabits_actual");
-	cached = pv ? *pv : VABITS_FALLBACK;
-	if (cached < 36 || cached > 52) {
-		pr_warn("gtest: bad vabits_actual=%llu, using %d\n",
-			cached, VABITS_FALLBACK);
-		cached = VABITS_FALLBACK;
-	}
-	return cached;
-}
-
-static u64 page_offset(void)
-{
-	return 0ULL - (1ULL << kernel_vabits());
+	asm volatile("mrs %0, CurrentEL" : "=r"(el));
+	if (el != (1ULL << 2))
+		return -EOPNOTSUPP;
+	asm volatile("mrs %0, tcr_el1" : "=r"(tcr));
+	asm volatile("mrs %0, mair_el1" : "=r"(mair));
+	asm volatile("mrs %0, sctlr_el1" : "=r"(sctlr));
+	if (((tcr >> 16) & 63) != 64 - HOST_VA_BITS || /* T1SZ */
+	    ((tcr >> 30) & 3) != 2 || /* TG1 */
+	    (tcr & ((1ULL << 23) | (1ULL << 59))) || /* EPD1, DS */
+	    (mair & 0xff) != 0xff || /* normal write-back */
+	    (sctlr & mmu_caches) != mmu_caches || (sctlr & wxn_ee))
+		return -EOPNOTSUPP;
+	return 0;
 }
 
 static struct blk_info g_scan_bi;
@@ -338,7 +366,7 @@ have_blk:
 	}
 
 	size = bi->pages << PAGE_SHIFT;
-	range = 1ULL << (kernel_vabits() - 1);	/* linear map spans 2^(bits-1) */
+	range = 1ULL << (HOST_VA_BITS - 1);	/* linear map spans 2^(bits-1) */
 	if (bi->pa + size < bi->pa ||
 	    bi->pa < *var_memstart ||
 	    bi->pa + size > *var_memstart + range) {
@@ -349,202 +377,96 @@ have_blk:
 	return 0;
 }
 
-/*
- * 两套调用约定共用这个 handler：
- *   call id 0     guest 内核的 stage 回调（early_map_kernel 的 hc_va(0, stage)），
- *                 必须返回 guest 继续启动；
- *   call id 1     自检的 ping（arg=0x4243 或 0x45）；
- *   call id 0xffff 自检要求退出，设置 exit_flag 后不再回 guest。
- */
-static void linux_fdt_fixup(void);
 static int linux_select_ttbr(struct sdata *sd);
-
-/* Hostcall trace, printed from the panic notifier: the only log that
- * survives a watchdog panic is the panic dump itself, so the trace goes there. */
-#define GUEST_TRACE_MAX 64
-static u64 g_trace[GUEST_TRACE_MAX][2];
-static int g_trace_count;
-static void gtest_trace(u64 call, u64 arg)
-{
-	int i = g_trace_count;
-
-	if (i < GUEST_TRACE_MAX) {
-		g_trace[i][0] = call;
-		g_trace[i][1] = arg;
-		g_trace_count = i + 1;
-	} else {
-		for (i = 1; i < GUEST_TRACE_MAX; i++)
-			g_trace[i - 1][0] = g_trace[i][0],
-			g_trace[i - 1][1] = g_trace[i][1];
-		g_trace[GUEST_TRACE_MAX - 1][0] = call;
-		g_trace[GUEST_TRACE_MAX - 1][1] = arg;
-	}
-}
-
-typedef int (*notifier_register_t)(void *head, void *nb);
-static notifier_register_t fn_notifier_register;
-static void *p_panic_notifier_list;
-static int gtest_panic_notify(void *nb, unsigned long val, void *v)
-{
-	int i;
-
-	(void)nb; (void)val; (void)v;
-	pr_emerg("gtest: PANIC trace (%d hostcalls)\n", g_trace_count);
-	hosted_ledger_dump(24);
-	for (i = 0; i < g_trace_count; i++)
-		pr_emerg("gtest: trace[%d] call=%llu arg=%#llx\n",
-			 i, g_trace[i][0], g_trace[i][1]);
-	return 0;
-}
-struct gtest_nb {
-	int (*notifier_call)(void *nb, unsigned long val, void *v);
-	struct gtest_nb *next;
-	int priority;
-};
-static struct gtest_nb g_panic_nb;
-
-/*
- * Decode the reason a guest passed to HOSTED_CALL_FAIL.  The guest cannot
- * print for itself before console_init(), so this name is the only thing that
- * tells a reader of the ledger what happened.
- */
-static const char *guest_fail_reason(u64 reason)
-{
-	switch (reason) {
-	case 1:  return "reboot";
-	case 2:  return "poweroff";
-	case 3:  return "panic with console";
-	case 4:  return "fault unwinding";
-	case 5:  return "panic before console";
-	default: return "unknown";
-	}
-}
 
 static void host_handler(struct sdata *sd)
 {
-	gtest_trace(sd->call_id, sd->arg0);
+	u64 a0 = sd->arg0, a1 = sd->arg1, a2 = sd->arg2;
+
+	sd->retval = HOSTED_OK;
 	switch (sd->call_id) {
-	case 0:
-		pr_info("gtest: hostcall stage=%#llx\n", sd->arg0);
-		if (sd->arg0 == 0x46)
-			linux_fdt_fixup();
-		sd->retval = 0;
+	case HOSTED_CALL_STAGE_OLD:
+		/* Both PI roots already include the FDT. Seal the boot-only
+		 * table switch service once the final root is live. */
+		if (a0 == 0x46) {
+			if (!g_linux_active || sd->guest_ttbr != g_swapper_pa) {
+				sd->retval = HOSTED_EINVAL;
+				sd->exit_reason = GUEST_EXIT_REJECTED;
+			}
+			g_linux_active = 0;
+		}
 		break;
-	case 1:
-		pr_info("gtest: guest ping arg=%#llx\n", sd->arg0);
-		if (!g_linux_active && sd->arg0 == 0x4243)
+	case HOSTED_CALL_STAGE:
+	case HOSTED_CALL_TRACE:
+		break;
+	case HOSTED_CALL_HELLO:
+		if (!g_test_linux_running && a0 == 0x4243)
 			g_selftest_ping_seen = 1;
 		sd->retval = 0x600d;
 		break;
-	case 2:
-		pr_info("gtest: guest fault esr=%#llx far=%#llx elr=%#llx lr=%#llx\n",
-			sd->guest_esr, sd->guest_far, sd->guest_elr,
-			sd->guest_lr);
-		sd->retval = 0;
+	case HOSTED_CALL_FAULT:
+		/* vectors.S uses x2-x4. Normalize it in the ledger. */
+		a0 = sd->guest_esr;
+		a1 = sd->guest_far;
+		a2 = sd->guest_elr;
+		sd->arg0 = a0;
 		sd->exit_reason = GUEST_EXIT_FAULT;
-		sd->exit_flag = 1;
 		break;
-	case 3:
+	case HOSTED_CALL_SET_TTBR:
 		if (linux_select_ttbr(sd)) {
-			pr_err("gtest: rejecting guest TTBR root=%#llx\n", sd->arg0);
-			sd->retval = 0;
+			sd->retval = HOSTED_ERANGE;
 			sd->exit_reason = GUEST_EXIT_REJECTED;
-			sd->exit_flag = 1;
 		} else {
-			sd->retval = GUEST_TTBR_ACK;
+			sd->retval = HOSTED_TTBR_ACK;
 		}
 		break;
-	case 4:
-		if (g_idle_calls < 8) {
-			pr_info("gtest: guest idle max_ns=%llu\n", sd->arg0);
-			g_idle_calls++;
-		}
-		if (g_test_linux_running)
-			hosted_idle_host(sd->arg0);
-		sd->retval = 0;
+	case HOSTED_CALL_IDLE:
+	case HOSTED_CALL_YIELD:
+		if (!hosted_should_stop())
+			sd->retval = sd->call_id == HOSTED_CALL_IDLE ?
+				hosted_idle_host(sd, a0, true) :
+				hosted_idle_host(sd, 1000000ULL, false);
 		break;
-	case 5:
-		if (g_yield_calls < 8) {
-			pr_info("gtest: guest yield\n");
-			g_yield_calls++;
-		}
-		if (g_test_linux_running)
-			hosted_idle_host(0);	/* one tick, then back */
-		sd->retval = 0;
-		break;
-	case 6:
-		pr_emerg("gtest: sk=%llu\n", sd->arg0);
-		sd->retval = 0;
-		break;
-	case 0xffff:
-		pr_info("gtest: guest exit request\n");
+	case HOSTED_CALL_EXIT_OLD:
 		sd->retval = 0x600d;
 		sd->exit_reason = GUEST_EXIT_REQUESTED;
-		sd->exit_flag = 1;
 		break;
-	/*
-	 * HOSTED_CALL_IRQ_SET (19)
-	 *
-	 * The guest no longer touches DAIF.I; "enable interrupts" is this
-	 * request.  There is nothing for the host to do: the guest owns no
-	 * interrupt controller, and events reach it as hostcalls at its own
-	 * yield points.  Record the intent and answer 0 (handled privately),
-	 * which is what makes the guest's irqflags.h path quiet instead of
-	 * warning on every enable.
-	 */
-	case 16:
-		pr_info("gtest: stage=%#llx\n", sd->arg0);
-		sd->retval = 0;
+	case HOSTED_CALL_EXIT:
+		sd->exit_reason = GUEST_EXIT_REQUESTED;
 		break;
-	case 18:
-		/*
-		 * HOSTED_CALL_TIME (18).  This loader does not read the host
-		 * clock; say so with ENOSYS rather than inventing a value.  The
-		 * guest's time_init() now sign-checks the answer and panics with
-		 * a clear message instead of running on a fabricated frequency.
-		 */
-		sd->retval = (u64)HOSTED_ENOSYS;
+	case HOSTED_CALL_TIME:
+		sd->retval = hosted_clock_read(a0);
 		break;
-	case 19:
-		if (g_irq_set_calls < 4) {
-			pr_info("gtest: guest irq_set(%llu)\n", sd->arg0);
-			g_irq_set_calls++;
-		}
-		sd->retval = 0;
+	case HOSTED_CALL_IRQ_SET:
+		/* Older guests use this for notification only. */
+		if (a0 > 1)
+			sd->retval = HOSTED_EINVAL;
 		break;
-	/*
-	 * HOSTED_CALL_FAIL (25)
-	 *
-	 * The guest is dying on purpose: panic() or machine_restart() with no
-	 * console to say it on.  Set exit_flag so switch.S returns to the host
-	 * world instead of re-entering the guest, which is what keeps a guest
-	 * fault from becoming a host watchdog bite.
-	 *
-	 * The ledger record is written after this switch, below, so the reason
-	 * is on record before control leaves.  Control does not go back to the
-	 * guest: hosted_fail() never returns, and switch.S takes exit_flag.
-	 */
-	case 25:
-		pr_emerg("gtest: guest FAILED reason=%llu (%s); guest is stopping\n",
-			 sd->arg0, guest_fail_reason(sd->arg0));
-		sd->retval = 0;
+	case HOSTED_CALL_TIMER:
+		sd->retval = g_test_linux_running ? hosted_arm_timer(a0) : HOSTED_EBUSY;
+		break;
+	case HOSTED_CALL_RESET:
+		sd->exit_reason = GUEST_EXIT_RESET;
+		break;
+	case HOSTED_CALL_FAIL:
 		sd->exit_reason = GUEST_EXIT_FAILED;
-		sd->exit_flag = 1;
 		break;
+	case HOSTED_CALL_SMP_CPU:
+	case HOSTED_CALL_MEMORY:
+		sd->retval = HOSTED_EPERM;
+		break;
+	case HOSTED_CALL_CONSOLE:
 	default:
-		pr_info("gtest: guest call id=%llu arg=%#llx\n",
-			sd->call_id, sd->arg0);
-		sd->retval = (u64)HOSTED_ENOSYS;
+		sd->retval = HOSTED_ENOSYS;
 		break;
 	}
-
-	/*
-	 * Every call ends here with exactly one ledger record.  This is the
-	 * single audit point: whatever the switch above decided, the ledger
-	 * holds what the guest asked for and what it got.
-	 */
-	hosted_ledger_record(sd->call_id, sd->arg0, sd->arg1, sd->arg2,
-			     (s64)sd->retval);
+	if (sd->exit_reason == GUEST_EXIT_NONE && hosted_should_stop())
+		sd->exit_reason = GUEST_EXIT_STOPPED;
+	if (sd->exit_reason != GUEST_EXIT_NONE) {
+		timer_armed = false;
+		sd->exit_flag = 1;
+	}
+	hosted_ledger_record(sd->call_id, a0, a1, a2, (s64)sd->retval);
 }
 
 static u32 *emit_movz(u32 *p, int rd, u32 imm, int hw)
@@ -617,34 +539,6 @@ static int map_page(u64 lin, u64 base_pa, u64 root_pa, u64 va, u64 pa, u64 attr)
 }
 
 /*
- * stage 0x46：guest 的 map_kernel() 已经把 swapper_pg_dir 换上去了，
- * 但 hosted 模式跳过了 map_fdt()，FDT_VA 在最终页表里没有映射。
- * 用块内线性别名把 FDT 页写进 guest 的 swapper_pg_dir。
- */
-static void linux_fdt_fixup(void)
-{
-	u64 attr = PAGE_ATTR | PTE_DBM | PTE_UXN | PTE_PXN;
-	u64 n = (g_fdt_size + PAGE_BYTES - 1) >> PAGE_SHIFT;
-	u64 i;
-
-	if (!g_linux_active || !g_swapper_pa || !g_fdt_pa || !g_fdt_size)
-		return;
-
-	for (i = 0; i < n; i++) {
-		if (map_page(g_linux_lin, g_linux_base, g_swapper_pa,
-			     FDT_VA + i * PAGE_BYTES,
-			     g_fdt_pa + i * PAGE_BYTES, attr)) {
-			pr_err("gtest: fdt fixup failed at %#llx\n",
-			       FDT_VA + i * PAGE_BYTES);
-			return;
-		}
-	}
-	pr_info("gtest: fdt mapped %#llx -> %#llx (%llu page) into swapper_pg_dir\n",
-		FDT_VA, g_fdt_pa, n);
-	g_linux_active = 0;
-}
-
-/*
  * No untrusted table pointer may escape the reserved physical block.
  */
 static int linux_table_pa_valid(u64 pa)
@@ -708,38 +602,63 @@ static int linux_select_ttbr(struct sdata *sd)
 		pr_err("gtest: TTBR image mapping rejected\n");
 		return -EINVAL;
 	}
+	/* Validate all FDT pages before committing either root. */
+	for (i = 0; (u64)i * PAGE_BYTES < g_fdt_size; i++) {
+		if (linux_resolve_pa(root, FDT_VA + i * PAGE_BYTES, &pa) ||
+		    pa != g_fdt_pa + i * PAGE_BYTES)
+			return -EINVAL;
+	}
 	sd->guest_ttbr = root;
 	pr_info("gtest: verified guest TTBR=%#llx\n", root);
 	return 0;
 }
 
-static int guest_return_status(const struct sdata *sd, const char *name,
-			       char *buf, unsigned long size, int *status)
+/* Published together when the worker returns to idle. */
+static struct {
+	int rc;
+	u64 reason;
+	u64 arg0;
+} g_result;
+static bool g_image_consumed;
+
+static const char *guest_exit_name(u64 reason)
 {
-	if (sd->exit_reason == GUEST_EXIT_FAULT) {
-		*status = -EFAULT;
-		return snprintf(buf, size,
-			"%s fault: esr=%#llx far=%#llx elr=%#llx lr=%#llx\n",
-			name, sd->guest_esr, sd->guest_far, sd->guest_elr,
-			sd->guest_lr);
+	switch (reason) {
+	case GUEST_EXIT_NONE:      return "none";
+	case GUEST_EXIT_REQUESTED: return "requested";
+	case GUEST_EXIT_FAULT:     return "fault";
+	case GUEST_EXIT_REJECTED:  return "rejected";
+	case GUEST_EXIT_FAILED:    return "failed";
+	case GUEST_EXIT_RESET:     return "reset";
+	case GUEST_EXIT_STOPPED:   return "stopped";
+	default:                   return "unknown";
 	}
-	if (sd->exit_reason == GUEST_EXIT_REJECTED) {
-		*status = -EIO;
-		return snprintf(buf, size, "%s failed: rejected TTBR root=%#llx\n",
-				name, sd->arg0);
+}
+
+static int guest_return_status(const struct sdata *sd, bool selftest)
+{
+	g_result.reason = sd->exit_reason;
+	g_result.arg0 = sd->arg0;
+	if (sd->exit_flag != 1)
+		return -EIO;
+	switch (sd->exit_reason) {
+	case GUEST_EXIT_REQUESTED:
+		if (selftest && (!g_selftest_ping_seen ||
+				 sd->call_id != HOSTED_CALL_EXIT_OLD))
+			return -EIO;
+		return 0;
+	case GUEST_EXIT_FAULT:
+		pr_err("gtest: fault esr=%#llx far=%#llx elr=%#llx lr=%#llx\n",
+		       sd->guest_esr, sd->guest_far, sd->guest_elr, sd->guest_lr);
+		return -EFAULT;
+	case GUEST_EXIT_STOPPED:
+	case GUEST_EXIT_RESET:
+		return -ECANCELED;
+	case GUEST_EXIT_FAILED:
+	case GUEST_EXIT_REJECTED:
+	default:
+		return -EIO;
 	}
-	/*
-	 * The guest stopped itself on purpose.  That is not a host fault: report
-	 * the reason the guest chose, and keep status distinct from FAULT.
-	 */
-	if (sd->exit_reason == GUEST_EXIT_FAILED) {
-		*status = -ECANCELED;
-		return snprintf(buf, size, "%s stopped by guest: reason=%llu (%s)\n",
-				name, sd->arg0, guest_fail_reason(sd->arg0));
-	}
-	*status = -EIO;
-	return snprintf(buf, size, "%s failed: exit_reason=%llu exit_flag=%llu\n",
-			name, sd->exit_reason, sd->exit_flag);
 }
 
 /* 返回 guest 页表里 va 的叶子项；表项无效返回 0 */
@@ -759,80 +678,18 @@ static u64 walk_pte(u64 lin, u64 base_pa, u64 root_pa, u64 va)
 	return l3[(va >> 12) & 0x1ff];
 }
 
-static long gtest_run(char __user *out_msg, int outlen, int dry)
+static int gtest_run(bool dry)
 {
-	struct blk_info bi;
 	struct sdata *sd;
-	struct page *pg[4];
-	struct page *page0;
-	u64 lin, vmbase, base_pa, va, guest_ttbr, code_va, call_va;
-	u32 *p;
-	u32 *code;
-	char buf[192];
-	void *map = NULL;
-	u64 blob_size, sdata_off, enter_off, call_off, vec_size, vec_off;
-	int n, i;
+	u64 lin = g_linux_lin, base_pa = g_linux_base, va = g_stub_va;
+	u64 guest_ttbr, code_va, call_va;
+	u32 *p, *code;
+	u64 sdata_off = switch_sdata - switch_blob_start;
+	u64 enter_off = switch_host_enter - switch_blob_start;
+	u64 call_off = switch_guest_call - switch_blob_start;
+	int i, rc;
 
-	if (read_blk(&bi) < 0 || !var_memstart) {
-		n = snprintf(buf, sizeof(buf), "no block info\n");
-		goto out;
-	}
-	if (!fn_vmap || !fn_vunmap || !fn_set_memory_x ||
-	    !fn_dcache_clean || !fn_icache_inval) {
-		n = snprintf(buf, sizeof(buf), "missing symbols\n");
-		goto out;
-	}
-	if (bi.pages < 32) {
-		n = snprintf(buf, sizeof(buf), "block too small\n");
-		goto out;
-	}
-
-	base_pa = bi.pa;
-	lin = page_offset() + (base_pa - *var_memstart);
-
-	/* struct page for block pages 0..3 */
-	vmbase = (0ULL - (1ULL << (kernel_vabits() - 6))) -
-		 ((*var_memstart >> PAGE_SHIFT) * STRUCT_PAGE_BYTES);
-	page0 = (struct page *)(vmbase + ((base_pa >> PAGE_SHIFT) * STRUCT_PAGE_BYTES));
-	for (i = 0; i < 4; i++)
-		pg[i] = (struct page *)((char *)page0 + i * STRUCT_PAGE_BYTES);
-
-	map = fn_vmap(pg, 4, 6 /* VM_ALLOC|VM_MAP */, 0x48000000000703ULL);
-	if (!map) {
-		n = snprintf(buf, sizeof(buf), "vmap failed\n");
-		goto out;
-	}
-	va = (u64)map;
-	if (fn_set_memory_x(va, 4)) {
-		n = snprintf(buf, sizeof(buf), "set_memory_x failed\n");
-		goto out;
-	}
-
-	/* 共享页放桩 + 状态 */
-	blob_size = (u64)(switch_blob_end - switch_blob_start);
-	sdata_off = (u64)(switch_sdata - switch_blob_start);
-	enter_off = (u64)(switch_host_enter - switch_blob_start);
-	call_off = (u64)(switch_guest_call - switch_blob_start);
-
-	if (blob_size > PAGE_BYTES - 256) {
-		n = snprintf(buf, sizeof(buf), "blob too big\n");
-		goto out;
-	}
-	memcpy((void *)va, switch_blob_start, blob_size);
-	memset((void *)(va + blob_size), 0, PAGE_BYTES - blob_size);
-
-	/* guest 向量页：放在同一页的 0x800，异常时回调 switch_guest_call */
-	vec_off = 0x800;
-	vec_size = (u64)(vec_blob_end - vec_blob_start);
-	if (vec_off + vec_size > PAGE_BYTES) {
-		n = snprintf(buf, sizeof(buf), "vectors too big\n");
-		goto out;
-	}
-	call_va = va + call_off;
-	memcpy((char *)va + vec_off, vec_blob_start, vec_size);
-	for (i = 0; i < 16; i++)
-		*(u64 *)((char *)va + vec_off + i * 0x80 + 24) = call_va;
-
+	g_selftest_ping_seen = 0;
 	sd = (struct sdata *)(va + sdata_off);
 	memset(sd, 0, sizeof(*sd));
 	sd->handler = (u64)host_handler;
@@ -842,30 +699,27 @@ static long gtest_run(char __user *out_msg, int outlen, int dry)
 	sd->guest_arg1 = 0;
 	sd->guest_arg2 = 0;
 	sd->guest_arg3 = 0;
-	sd->guest_vbar = va + vec_off;
+	sd->guest_vbar = va + 0x800;
 
 	/* guest 页表：页4..19 作表池 */
 	table_pool_next = base_pa + 4 * PAGE_BYTES;
 	table_pool_end = table_pool_next + TABLE_PAGES * PAGE_BYTES;
 	guest_ttbr = alloc_table_page();
-	if (!guest_ttbr) {
-		n = snprintf(buf, sizeof(buf), "no table pages\n");
-		goto out;
-	}
+	if (!guest_ttbr)
+		return -ENOMEM;
 	memset(lin_pa(lin, base_pa, guest_ttbr), 0, PAGE_BYTES);
 
 	for (i = 0; i < 4; i++) {
 		u64 attr = PAGE_ATTR | ((i >= 2) ? PTE_PXN : 0);
 
-		if (map_page(lin, base_pa, guest_ttbr,
-			     va + i * PAGE_BYTES, base_pa + i * PAGE_BYTES, attr)) {
-				n = snprintf(buf, sizeof(buf), "map failed\n");
-			goto out;
-		}
+		rc = map_page(lin, base_pa, guest_ttbr,
+			      va + i * PAGE_BYTES, base_pa + i * PAGE_BYTES, attr);
+		if (rc)
+			return rc;
 	}
 
 	/* guest 代码：调两次 guest_call（1=ping，0xffff=退出） */
-	code = (u32 *)(lin + PAGE_BYTES);
+	code = (u32 *)(va + PAGE_BYTES);
 	code_va = va + PAGE_BYTES;
 	sd->guest_entry = code_va;
 	call_va = va + call_off;
@@ -881,25 +735,28 @@ static long gtest_run(char __user *out_msg, int outlen, int dry)
 	    (walk_pte(lin, base_pa, guest_ttbr, va + PAGE_BYTES) &
 	     0x0000FFFFFFFFF000ULL) != (base_pa + PAGE_BYTES) ||
 	    !sd->guest_vbar) {
-		n = snprintf(buf, sizeof(buf), "page table self-check failed\n");
-		goto out;
+		pr_err("gtest: page table self-check failed\n");
+		return -EINVAL;
 	}
 
 	p = code;
-	p = emit_movz(p, 0, 1, 0);		/* x0 = 1 */
+	p = emit_movz(p, 0, HOSTED_CALL_HELLO, 0);
 	p = emit_movz(p, 1, 0x4243, 0);		/* x1 */
 	p = emit_movz(p, 9, (u32)call_va & 0xffff, 0);
 	p = emit_movk(p, 9, (u32)(call_va >> 16) & 0xffff, 1);
 	p = emit_movk(p, 9, (u32)(call_va >> 32) & 0xffff, 2);
 	p = emit_movk(p, 9, (u32)(call_va >> 48) & 0xffff, 3);
 	*p++ = 0xD63F0120;			/* blr x9 */
-	p = emit_movz(p, 0, 0xffff, 0);		/* x0 = 0xffff: exit */
+	p = emit_movz(p, 0, HOSTED_CALL_EXIT_OLD, 0);
+	p = emit_movz(p, 1, 0, 0);		/* clear caller-saved arguments */
+	p = emit_movz(p, 2, 0, 0);
+	p = emit_movz(p, 3, 0, 0);
 	p = emit_movz(p, 9, (u32)call_va & 0xffff, 0);
 	p = emit_movk(p, 9, (u32)(call_va >> 16) & 0xffff, 1);
 	p = emit_movk(p, 9, (u32)(call_va >> 32) & 0xffff, 2);
 	p = emit_movk(p, 9, (u32)(call_va >> 48) & 0xffff, 3);
 	*p++ = 0xD63F0120;			/* blr x9 */
-	*p++ = 0x14000000;			/* b . */
+	*p++ = 0;				/* udf #0 if EXIT unexpectedly returns */
 
 	fn_dcache_clean(va, va + 4 * PAGE_BYTES);
 	fn_icache_inval(va, va + 4 * PAGE_BYTES);
@@ -912,24 +769,12 @@ static long gtest_run(char __user *out_msg, int outlen, int dry)
 			walk_pte(lin, base_pa, guest_ttbr, va),
 			walk_pte(lin, base_pa, guest_ttbr, code_va),
 			sd->guest_vbar);
-	} else {
-		((void (*)(u64, u64))(void *)(va + enter_off))(guest_ttbr, code_va);
-		pr_info("gtest: guest returned, exit_flag=%llu\n", sd->exit_flag);
+		return hosted_should_stop() ? -ECANCELED : 0;
 	}
-
-	n = snprintf(buf, sizeof(buf),
-		     dry ? "dry ok: tables/code built, not switched\n"
-			 : "switch ok: guest call id=1 arg=0x4243, id=0xffff exit\n");
-out:
-	if (map)
-		fn_vunmap(map);
-	if (n < 0)
-		return n;
-	if (n >= outlen)
-		n = outlen - 1;
-	if (n > 0)
-		compat_copy_to_user(out_msg, buf, n);
-	return 0;
+	if (hosted_should_stop())
+		return -ECANCELED;
+	((void (*)(u64, u64))(void *)(va + enter_off))(guest_ttbr, code_va);
+	return guest_return_status(sd, true);
 }
 
 typedef struct file *(*filp_open_t)(const char *name, int flags, unsigned int mode);
@@ -956,18 +801,21 @@ static filp_close_t	fn_filp_close;
 #define RAM_OFF		(128ULL << 20)
 #define GUEST_RAM_MIN	(32ULL << 20)
 
-static long read_into(const char *path, u64 dst, u64 max, u64 *out)
+static int read_into(const char *path, u64 dst, u64 max, u64 *out)
 {
 	struct file *f;
 	long long pos = 0;
-	long n;
+	long n = 0;
+	char extra;
 	u64 off = 0;
 
 	if (!fn_filp_open || !fn_kernel_read || !fn_filp_close)
 		return -ENOENT;
 	f = fn_filp_open(path, 0, 0);
-	if (!f || (unsigned long)f >= (unsigned long)-4095)
+	if (!f)
 		return -ENOENT;
+	if ((unsigned long)f >= (unsigned long)-4095)
+		return (long)f;
 
 	while (off < max) {
 		u64 chunk = max - off;
@@ -979,7 +827,16 @@ static long read_into(const char *path, u64 dst, u64 max, u64 *out)
 			break;
 		off += (u64)n;
 	}
+	/* Distinguish EOF at the boundary from silently truncating a file. */
+	if (off == max)
+		n = fn_kernel_read(f, &extra, 1, &pos);
 	fn_filp_close(f, NULL);
+	if (n < 0)
+		return n;
+	if (n > 0)
+		return -EFBIG;
+	if (!off)
+		return -ENODATA;
 	*out = off;
 	return 0;
 }
@@ -1028,7 +885,7 @@ static int find_sym(const char *buf, u64 size, const char *name, u64 *out)
 				return 0;
 			}
 		}
-		p = le + 1;
+		p = le == end ? end : le + 1;
 	}
 	return -ENOENT;
 }
@@ -1065,9 +922,10 @@ static int map_pages_rw(u64 lin, u64 base_pa, u64 root_pa, u64 va, u64 pa, int c
 	int i;
 
 	for (i = 0; i < count; i++) {
-		if (map_page(lin, base_pa, root_pa, va + i * PAGE_BYTES,
-			     pa + i * PAGE_BYTES, attr))
-			return -ENOMEM;
+		int rc = map_page(lin, base_pa, root_pa, va + i * PAGE_BYTES,
+				  pa + i * PAGE_BYTES, attr);
+		if (rc)
+			return rc;
 	}
 	return 0;
 }
@@ -1078,9 +936,10 @@ static int map_pages_exec(u64 lin, u64 base_pa, u64 root_pa, u64 va, u64 pa, int
 	int i;
 
 	for (i = 0; i < count; i++) {
-		if (map_page(lin, base_pa, root_pa, va + i * PAGE_BYTES,
-			     pa + i * PAGE_BYTES, attr))
-			return -ENOMEM;
+		int rc = map_page(lin, base_pa, root_pa, va + i * PAGE_BYTES,
+				  pa + i * PAGE_BYTES, attr);
+		if (rc)
+			return rc;
 	}
 	return 0;
 }
@@ -1106,52 +965,17 @@ static void dump_pte(u64 lin, u64 base_pa, u64 root_pa, u64 va)
 	pr_info("gtest: pte %#llx l3=%#llx\n", va, e3);
 }
 
-static long gtest_linux(char __user *out_msg, int outlen, int do_switch)
+static int gtest_linux(bool dry)
 {
-	struct blk_info bi;
 	struct sdata *sd;
-	u64 lin, base_pa, va, guest_ttbr, image_size;
-	u64 hosted = 0, sdata_off, enter_off;
-	char buf[192];
-	int n;
-
-	if (read_blk(&bi) < 0 || !var_memstart) {
-		n = snprintf(buf, sizeof(buf), "no block info\n");
-		goto out;
-	}
-	if (!fn_vmap || !fn_vunmap || !fn_set_memory_x || !fn_dcache_clean ||
-	    !fn_icache_inval || !fn_filp_open || !fn_kernel_read || !fn_filp_close) {
-		n = snprintf(buf, sizeof(buf), "missing symbols\n");
-		goto out;
-	}
-	if (bi.mb < 160) {
-		n = snprintf(buf, sizeof(buf), "block too small (%llu MB)\n", bi.mb);
-		goto out;
-	}
-
-	base_pa = bi.pa;
-	lin = page_offset() + (base_pa - *var_memstart);
-
-	/* map_blocks() installs 2 MB blocks: the image base must be aligned */
-	if ((base_pa + IMG_OFF) & (BLK_2M - 1)) {
-		n = snprintf(buf, sizeof(buf), "image base not 2 MB aligned\n");
-		goto out;
-	}
-	if (!g_stub_va) {
-		n = snprintf(buf, sizeof(buf), "stub not ready\n");
-		goto out;
-	}
-	va = g_stub_va;
-	g_fdt_pa = base_pa + FDT_OFF;
-	g_linux_size = bi.pages << PAGE_SHIFT;
-	g_linux_lin = lin;
-	g_linux_base = base_pa;
-	g_linux_active = g_swapper_pa ? 1 : 0;
-	sdata_off = (u64)(switch_sdata - switch_blob_start);
-	enter_off = (u64)(switch_host_enter - switch_blob_start);
+	u64 lin = g_linux_lin, base_pa = g_linux_base, va = g_stub_va;
+	u64 guest_ttbr, image_size = g_img_size;
+	u64 sdata_off = switch_sdata - switch_blob_start;
+	u64 enter_off = switch_host_enter - switch_blob_start;
+	int rc;
 
 	/*
-	 * 与 linux64 的 __hosted_entry 对齐：x0=dTB VA, x1=boot_status,
+	 * 与 linux64 的 __hosted_entry 对齐：x0=DTB PA, x1=boot_status,
 	 * x2=hc_va（页对齐、blr 入口）, x3=hc_pa, x4=镜像 _text 的 PA,
 	 * x5=stage（0 = 只回调最后的 0x46）。
 	 */
@@ -1168,212 +992,217 @@ static long gtest_linux(char __user *out_msg, int outlen, int do_switch)
 	/*
 	 * stage=1 asks early_map_kernel() to emit its hc_va(0,1) and
 	 * hc_va(0,2) diagnostics; stage=3 would suppress the final 0x46
-	 * callback that linux_fdt_fixup() depends on. Use 1 so the early
-	 * stages report and the 0x46 fixup still runs.
+	 * callback that seals the boot-time table switch service.
 	 */
 	sd->guest_arg5 = 1;
 	sd->guest_vbar = va + 0x800;
 
-	image_size = g_img_size;
-	if (g_img_end > g_text + image_size)
+	if (g_img_end - g_text > image_size)
 		image_size = g_img_end - g_text;
-	hosted = g_hosted;
-	if (!image_size || !hosted) {
-		n = snprintf(buf, sizeof(buf), "no image loaded\n");
-		goto out;
-	}
 	table_pool_next = base_pa + TBL_OFF;
 	table_pool_end = table_pool_next + TABLE_PAGES * PAGE_BYTES;
 	guest_ttbr = alloc_table_page();
-	if (!guest_ttbr) {
-		n = snprintf(buf, sizeof(buf), "no table pages\n");
-		goto out;
-	}
+	if (!guest_ttbr)
+		return -ENOMEM;
 	memset(lin_pa(lin, base_pa, guest_ttbr), 0, PAGE_BYTES);
 
-	pr_info("gtest: mapping image %llu MB\n", ((image_size + BLK_2M - 1) & ~(BLK_2M - 1)) >> 20);
-	if (map_blocks(lin, base_pa, guest_ttbr, KIMAGE_VADDR_39,
-		       base_pa + IMG_OFF, (image_size + BLK_2M - 1) & ~(BLK_2M - 1)) ||
-	    map_pages_rw(lin, base_pa, guest_ttbr, FDT_VA,
-			 base_pa + FDT_OFF, (g_fdt_size + PAGE_BYTES - 1) >> PAGE_SHIFT) ||
-	    map_pages_exec(lin, base_pa, guest_ttbr, va, base_pa, 4)) {
-		n = snprintf(buf, sizeof(buf), "mapping failed\n");
-		goto out;
-	}
+	rc = map_blocks(lin, base_pa, guest_ttbr, KIMAGE_VADDR_39,
+			base_pa + IMG_OFF, (image_size + BLK_2M - 1) & ~(BLK_2M - 1));
+	if (!rc)
+		rc = map_pages_rw(lin, base_pa, guest_ttbr, FDT_VA,
+				  g_fdt_pa, (g_fdt_size + PAGE_BYTES - 1) >> PAGE_SHIFT);
+	if (!rc)
+		rc = map_pages_exec(lin, base_pa, guest_ttbr, va, base_pa, 4);
+	if (rc)
+		return rc;
 
 	sd->guest_ttbr = guest_ttbr;
-	sd->guest_entry = hosted;
+	sd->guest_entry = g_hosted;
 
 	fn_dcache_clean(va, va + 4 * PAGE_BYTES);
 	fn_icache_inval(va, va + 4 * PAGE_BYTES);
 
-	if (!do_switch) {
+	if (dry) {
 		dump_pte(lin, base_pa, guest_ttbr, KIMAGE_VADDR_39);
 		dump_pte(lin, base_pa, guest_ttbr, FDT_VA);
 		dump_pte(lin, base_pa, guest_ttbr, va);
-		n = snprintf(buf, sizeof(buf), "check done\n");
-		goto out;
+		return hosted_should_stop() ? -ECANCELED : 0;
 	}
 
-	pr_info("gtest: linux image=%llu MB image_pa=%#llx entry=%#llx ttbr=%#llx stub=%#llx\n",
-		image_size >> 20, base_pa + IMG_OFF, hosted, guest_ttbr, va);
-
+	if (hosted_should_stop())
+		return -ECANCELED;
+	/* Linux overwrites its initialized data and page tables in place. */
+	g_image_consumed = true;
+	g_linux_active = 1;
+	g_test_linux_running = 1;
 	((void (*)(u64, u64))(void *)(va + enter_off))(guest_ttbr, sd->guest_entry);
-
-	pr_info("gtest: linux guest entry returned\n");
-
-	n = snprintf(buf, sizeof(buf),
-		     "linux entry ok: image %llu MB, entry %#llx\n",
-		     image_size >> 20, (unsigned long long)hosted);
-	pr_info("gtest: %s", buf);
-out:
-	if (n < 0)
-		return n;
-	if (n >= outlen)
-		n = outlen - 1;
-	if (out_msg && n > 0)
-		compat_copy_to_user(out_msg, buf, n);
-	return 0;
+	g_test_linux_running = 0;
+	g_linux_active = 0;
+	return guest_return_status(sd, false);
 }
 
 /*
- * Guest execution context.
- *
- * Why a parked thread instead of kthread_create in ctl0:
- * KernelPatch calls a module's ctl0 from kp_module_control0() while holding
- * rcu_read_lock().  kthread_create() blocks in wait_for_completion_killable()
- * until kthreadd picks the request up, so creating the thread inside ctl0
- * sleeps inside a host RCU read-side critical section:
- *
- *     Voluntary context switch within RCU read-side critical section!
- *
- * The thread is therefore created once at init (no RCU constraint there) and
- * parks on a request flag.  ctl0 only stores a request and bumps a counter,
- * which never sleeps, so it stays safe under the lock.
+ * ctl0 runs under KernelPatch's RCU read lock. It only submits work, requests
+ * cancellation or takes a snapshot. A single worker owns all guest memory,
+ * even for dry runs. Only IDLE has bit zero set, so it doubles as the wait bit.
+ * Release/acquire on phase publishes the request and then the complete result.
  */
-#define GUEST_REQ_NONE   0
-#define GUEST_REQ_LINUX  1
-
+enum guest_op { OP_NONE, OP_DRY, OP_RUN, OP_LINUX_DRY, OP_LINUX_RUN };
+enum guest_phase { QUEUED = 0, IDLE = 1, RUNNING = 2, STOPPING = 4 };
+static unsigned long g_phase = IDLE;
+static enum guest_op g_op;
+static bool g_ctl_busy, g_closing;
 static void *g_guest_task;
-static volatile int g_guest_req;	/* written by ctl0, read by the park */
-static volatile int g_guest_done;	/* set by the park when it finishes */
+static const unsigned long *g_per_cpu_offset;
+
+struct wait_bit_key;
+typedef int wait_action_t(struct wait_bit_key *key, int mode);
+static int (*fn_wait_on_bit)(void *word, int bit, wait_action_t *action, unsigned int mode);
+static void (*fn_schedule)(void);
+static void (*fn_kthread_bind)(void *task, unsigned int cpu);
+static bool (*fn_kthread_should_stop)(void);
+static int (*fn_kthread_stop)(void *task);
+static void (*fn_migrate_disable)(void);
+static void (*fn_migrate_enable)(void);
+static void (*fn_synchronize_rcu)(void);
+static long (*fn_copy_to_user_nofault)(void __user *, const void *, size_t);
+
+static const char *op_name(enum guest_op op)
+{
+	switch (op) {
+	case OP_DRY:       return "dry";
+	case OP_RUN:       return "run";
+	case OP_LINUX_DRY: return "linux-dry";
+	case OP_LINUX_RUN: return "linux-run";
+	default:           return "none";
+	}
+}
+
+/* Only called from the guest kthread with host current restored. */
+static bool hosted_should_stop(void)
+{
+	return __atomic_load_n(&g_closing, __ATOMIC_ACQUIRE) ||
+	       __atomic_load_n(&g_phase, __ATOMIC_ACQUIRE) == STOPPING ||
+	       fn_kthread_should_stop();
+}
+
+/* prepare_to_wait has already set the task state. kthread_stop wakes the
+ * task without clearing the wait bit, so check its flag before every sleep. */
+static int guest_wait(struct wait_bit_key *key, int mode)
+{
+	(void)key;
+	(void)mode;
+	if (fn_kthread_should_stop())
+		return -EINTR;
+	fn_schedule();
+	return 0;
+}
+
+static int run_request(void)
+{
+	u64 offset;
+	int rc;
+
+	asm volatile("mrs %0, tpidr_el1" : "=r"(offset));
+	if (offset != g_per_cpu_offset[0])
+		return -ENODEV;
+	rc = check_host_layout();
+	if (rc)
+		return rc;
+	if (hosted_should_stop())
+		return -ECANCELED;
+	if (g_op == OP_LINUX_DRY || g_op == OP_LINUX_RUN)
+		return gtest_linux(g_op == OP_LINUX_DRY);
+	return gtest_run(g_op == OP_DRY);
+}
 
 static int gtest_guest_thread(void *arg)
 {
 	(void)arg;
+	while (!fn_kthread_should_stop()) {
+		unsigned long expected = QUEUED;
+		int rc = -ECANCELED;
 
-	for (;;) {
-		int req;
-
-		if (g_guest_req == GUEST_REQ_NONE) {
-			fn_msleep(100);
+		fn_wait_on_bit(&g_phase, 0, guest_wait, 1 /* TASK_INTERRUPTIBLE */);
+		if (fn_kthread_should_stop())
+			break;
+		/* A stop may have won while the request was queued. */
+		if (__atomic_compare_exchange_n(&g_phase, &expected, RUNNING,
+						false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+			g_result.reason = GUEST_EXIT_NONE;
+			g_result.arg0 = 0;
+			/* Keep the host CPU fixed even across a sleeping hostcall. */
+			fn_migrate_disable();
+			rc = run_request();
+			fn_migrate_enable();
+		} else if (expected == STOPPING) {
+			g_result.reason = GUEST_EXIT_STOPPED;
+			g_result.arg0 = 0;
+		} else {
 			continue;
 		}
-
-		req = g_guest_req;
-		g_guest_req = GUEST_REQ_NONE;
-
-		if (req == GUEST_REQ_LINUX) {
-			g_test_linux_running = 1;
-			gtest_linux(NULL, 1, 1);
-			g_test_linux_running = 0;
-		}
-		g_guest_done = req;
+		if (rc == -ECANCELED && g_result.reason == GUEST_EXIT_NONE)
+			g_result.reason = GUEST_EXIT_STOPPED;
+		g_result.rc = rc;
+		pr_info("gtest: op=%s rc=%d exit=%s arg0=%#llx consumed=%d\n",
+			op_name(g_op), rc, guest_exit_name(g_result.reason),
+			g_result.arg0, g_image_consumed);
+		if (rc && g_result.reason != GUEST_EXIT_STOPPED &&
+		    g_result.reason != GUEST_EXIT_NONE)
+			hosted_ledger_dump(24);
+		__atomic_store_n(&g_phase, IDLE, __ATOMIC_RELEASE);
 	}
 	return 0;
 }
 
-/* Called once from gtest_init, where sleeping is allowed. */
-static long gtest_guest_park(void)
+static int gtest_guest_park(void)
 {
-	void *task;
+	void *task = fn_kthread_create(gtest_guest_thread, NULL, -1, "%s",
+				       "kpm-gtest-guest");
 
-	if (!fn_kthread_create || !fn_msleep)
-		return -ENOENT;
-	if (g_guest_task)
-		return 0;
-
-	task = fn_kthread_create(gtest_guest_thread, NULL, -1, "%s",
-				 "kpm-gtest-guest");
-	if (!task || (unsigned long)task >= (unsigned long)-4095) {
-		g_guest_task = NULL;
+	if (!task)
 		return -ENOMEM;
-	}
-	/*
-	 * Pin before the first wake.  kthread_bind() sets the affinity mask and
-	 * requires the task to be stopped; it is still fresh here, so this is the
-	 * only safe window.  Without it the guest can be rescheduled onto another
-	 * CPU after an idle hostcall, and switch.S would then restore page tables
-	 * and vectors that belong to the CPU it left.
-	 */
-	if (fn_kthread_bind) {
-		int cpu = g_guest_cpu;
-
-		/*
-		 * cpu_online() is a per-CPU mask read, not a symbol that
-		 * kallsyms_lookup_name can resolve, so it cannot be probed
-		 * here.  CPUs 0..N-1 of an already-booted Android device are
-		 * online by the time a module loads; 0 is always safe.
-		 */
-		if (cpu < 0 || cpu >= 64)
-			cpu = 0;
-		fn_kthread_bind(task, (unsigned int)cpu);
-		pr_info("gtest: guest thread bound to cpu%d\n", cpu);
-	} else {
-		pr_warn("gtest: kthread_bind unavailable, guest may migrate\n");
-	}
+	if ((unsigned long)task >= (unsigned long)-4095)
+		return (long)task;
+	fn_kthread_bind(task, 0);
 	g_guest_task = task;
 	fn_wake_up_process(task);
 	return 0;
 }
 
-/*
- * Request guest execution.  Strictly non-blocking: under KernelPatch this
- * runs inside rcu_read_lock(), so it must not sleep, allocate, or wait.
- */
-static long gtest_guest_start(void)
-{
-	if (!g_guest_task)
-		return -ENOENT;
-	if (g_guest_req != GUEST_REQ_NONE)
-		return -EBUSY;
-	g_guest_req = GUEST_REQ_LINUX;
-	return 0;
-}
-
 static int setup_stub(struct blk_info *bi)
 {
-	u64 vmbase, base_pa = bi->pa;
-	struct page *pg[4], *page0;
+	struct page *pg[4];
 	void *map;
-	u64 blob_size;
+	u64 blob_size = switch_blob_end - switch_blob_start;
+	u64 vec_size = vec_blob_end - vec_blob_start;
 	int i;
 
-	vmbase = (0ULL - (1ULL << (kernel_vabits() - 6))) -
-		 ((*var_memstart >> PAGE_SHIFT) * STRUCT_PAGE_BYTES);
-	page0 = (struct page *)(vmbase + ((base_pa >> PAGE_SHIFT) * STRUCT_PAGE_BYTES));
-	for (i = 0; i < 4; i++)
-		pg[i] = (struct page *)((char *)page0 + i * STRUCT_PAGE_BYTES);
+	if (blob_size > 0x800 || vec_size != 0x800)
+		return -EINVAL;
 
-	map = fn_vmap(pg, 4, 6, 0x48000000000703ULL);
+	for (i = 0; i < 4; i++) {
+		pg[i] = fn_pfn_to_online_page((bi->pa >> PAGE_SHIFT) + i);
+		if (!pg[i])
+			return -ENODEV;
+	}
+
+	map = fn_vmap(pg, 4, 6 /* VM_ALLOC | VM_MAP */, PAGE_ATTR | PTE_PXN);
 	if (!map)
 		return -ENOMEM;
-	if (fn_set_memory_x((u64)map, 4)) {
+	/* Only the switch page executes through the host mapping. */
+	if (fn_set_memory_x((u64)map, 1)) {
 		fn_vunmap(map);
 		return -EIO;
 	}
 
-	blob_size = (u64)(switch_blob_end - switch_blob_start);
 	memcpy(map, switch_blob_start, blob_size);
 	memset((char *)map + blob_size, 0, PAGE_BYTES - blob_size);
 
 	{
 		u64 vec_off = 0x800;
-		u64 vec_size = (u64)(vec_blob_end - vec_blob_start);
 		u64 i, call_va = (u64)map + (u64)(switch_guest_call - switch_blob_start);
 
-		if (vec_off + vec_size > PAGE_BYTES)
-			return -EINVAL;
 		memcpy((char *)map + vec_off, vec_blob_start, vec_size);
 		for (i = 0; i < 16; i++)
 			*(u64 *)((char *)map + vec_off + i * 0x80 + 24) = call_va;
@@ -1488,15 +1317,25 @@ static int fdt_patch_memory(void *fdt, u64 fdt_size, u64 base, u64 ram)
 static long gtest_init(const char *args, const char *event, void *reserved)
 {
 	struct blk_info bi;
+	u64 lin;
+	const char *map;
+	int rc;
 
 	(void)event;
 	(void)reserved;
 	(void)args;
 
+	rc = check_host_layout();
+	if (rc) {
+		pr_err("gtest: incompatible host EL or translation regime\n");
+		return rc;
+	}
+
 	/* No hostcall can arrive before the module is loaded, so this is the
 	 * first and only place the ledger needs resetting. */
 	hosted_ledger_reset();
 
+	fn_pfn_to_online_page = (typeof(fn_pfn_to_online_page))sym("pfn_to_online_page");
 	fn_vmap = (vmap_t)sym("vmap");
 	fn_vunmap = (vunmap_t)sym("vunmap");
 	fn_set_memory_x = (set_memory_x_t)sym("set_memory_x");
@@ -1506,15 +1345,32 @@ static long gtest_init(const char *args, const char *event, void *reserved)
 	fn_filp_open = (filp_open_t)sym("filp_open");
 	fn_kernel_read = (kernel_read_t)sym("kernel_read");
 	fn_filp_close = (filp_close_t)sym("filp_close");
+	g_per_cpu_offset = (const unsigned long *)sym("__per_cpu_offset");
 	fn_kthread_create = (kthread_create_t)sym("kthread_create_on_node");
-	fn_kthread_bind = (int (*)(void *, unsigned int))sym("kthread_bind");
+	fn_kthread_bind = (typeof(fn_kthread_bind))sym("kthread_bind");
+	fn_kthread_stop = (typeof(fn_kthread_stop))sym("kthread_stop");
+	fn_kthread_should_stop = (typeof(fn_kthread_should_stop))sym("kthread_should_stop");
+	fn_wait_on_bit = (typeof(fn_wait_on_bit))sym("out_of_line_wait_on_bit");
+	fn_schedule = (typeof(fn_schedule))sym("schedule");
+	fn_migrate_disable = (typeof(fn_migrate_disable))sym("migrate_disable");
+	fn_migrate_enable = (typeof(fn_migrate_enable))sym("migrate_enable");
+	fn_synchronize_rcu = (typeof(fn_synchronize_rcu))sym("synchronize_rcu");
+	fn_copy_to_user_nofault = (typeof(fn_copy_to_user_nofault))sym("copy_to_user_nofault");
 	fn_wake_up_process = (wake_up_process_t)sym("wake_up_process");
 	fn_msleep = (void (*)(unsigned int))sym("msleep");
-	fn_notifier_register = (notifier_register_t)sym("atomic_notifier_chain_register");
-	p_panic_notifier_list = (void *)sym("panic_notifier_list");
+	hosted_clock_init();
+	if (!fn_msleep || !counter_hz || counter_hz > 0xffffffffULL)
+		return -ENODEV;
+	if (!g_per_cpu_offset || !fn_kthread_create || !fn_kthread_bind || !fn_kthread_stop ||
+	    !fn_kthread_should_stop || !fn_wake_up_process || !fn_wait_on_bit ||
+	    !fn_schedule || !fn_migrate_disable || !fn_migrate_enable ||
+	    !fn_synchronize_rcu || !fn_copy_to_user_nofault) {
+		pr_err("gtest: missing worker or control symbols\n");
+		return -ENOENT;
+	}
 
 	/* 任何一个为空都会在下面变成 NULL 调用，直接 panic */
-	if (!fn_vmap || !fn_vunmap || !fn_set_memory_x ||
+	if (!fn_pfn_to_online_page || !fn_vmap || !fn_vunmap || !fn_set_memory_x ||
 	    !fn_dcache_clean || !fn_icache_inval) {
 		pr_err("gtest: missing cache/vmap symbols\n");
 		return -ENOENT;
@@ -1524,160 +1380,172 @@ static long gtest_init(const char *args, const char *event, void *reserved)
 		return -ENOENT;
 	}
 
-	if (read_blk(&bi) < 0) {
-		pr_err("gtest: no block info\n");
+	rc = read_blk(&bi);
+	if (rc)
+		return rc;
+	g_linux_size = bi.pages << PAGE_SHIFT;
+	if (g_linux_size < RAM_OFF + GUEST_RAM_MIN ||
+	    g_linux_size < TBL_OFF + TABLE_PAGES * PAGE_BYTES)
+		return -ENOSPC;
+	if ((bi.pa + IMG_OFF) & (BLK_2M - 1))
+		return -EINVAL;
+	g_linux_base = bi.pa;
+	lin = (0ULL - (1ULL << HOST_VA_BITS)) + (bi.pa - *var_memstart);
+	g_linux_lin = lin;
+	g_fdt_pa = bi.pa + FDT_OFF;
+
+	/* File I/O and mapping are confined to init. */
+	rc = read_into("/sdcard/Download/DSH-Go/guest/Image",
+		       lin + IMG_OFF, MAP_OFF - IMG_OFF, &g_img_size);
+	if (rc) {
+		pr_err("gtest: image read failed rc=%d\n", rc);
+		return rc;
+	}
+	rc = read_into("/sdcard/Download/DSH-Go/guest/guest.dtb",
+		       lin + FDT_OFF, IMG_OFF - FDT_OFF, &g_fdt_size);
+	if (rc) {
+		pr_err("gtest: dtb read failed rc=%d\n", rc);
+		return rc;
+	}
+	rc = fdt_patch_memory((void *)(lin + FDT_OFF), g_fdt_size,
+			      bi.pa + RAM_OFF, g_linux_size - RAM_OFF);
+	if (rc) {
+		pr_err("gtest: dtb memory patch failed rc=%d\n", rc);
+		return rc;
+	}
+	rc = read_into("/sdcard/Download/DSH-Go/guest/System.map",
+		       lin + MAP_OFF, TBL_OFF - MAP_OFF, &g_map_size);
+	if (rc) {
+		pr_err("gtest: map read failed rc=%d\n", rc);
+		return rc;
+	}
+	map = (const char *)(lin + MAP_OFF);
+	if (find_sym(map, g_map_size, "_text", &g_text) ||
+	    find_sym(map, g_map_size, "_end", &g_img_end) ||
+	    find_sym(map, g_map_size, "__hosted_entry", &g_hosted) ||
+	    find_sym(map, g_map_size, "swapper_pg_dir", &g_swapper_va)) {
+		pr_err("gtest: incomplete System.map\n");
 		return -ENODATA;
 	}
-	pr_info("gtest: block pa=%#llx mb=%llu pages=%llu\n",
-		bi.pa, bi.mb, bi.pages);
-
-	/*
-	 * The image path needs Image + dtb + System.map + page tables inside
-	 * the block.  Only touch the block once we know it is large enough;
-	 * reading 120 MB into a smaller block is an instant corruption.
-	 */
-	if (bi.mb < 160 ||
-	    bi.pages << PAGE_SHIFT < TBL_OFF + TABLE_PAGES * PAGE_BYTES) {
-		pr_warn("gtest: block only %llu MB, image path disabled\n",
-			bi.mb);
-		return 0;
+	if (g_text != KIMAGE_VADDR_39 || g_img_end <= g_text || g_img_size < 4 ||
+	    g_img_end - g_text > MAP_OFF - IMG_OFF || (g_hosted & 3) ||
+	    g_hosted < g_text || g_hosted - g_text > g_img_size - 4 ||
+	    g_swapper_va < g_text || (g_swapper_va & (PAGE_BYTES - 1)) ||
+	    g_swapper_va > g_img_end - PAGE_BYTES) {
+		pr_err("gtest: invalid guest image layout\n");
+		return -EINVAL;
 	}
+	g_swapper_pa = bi.pa + IMG_OFF + (g_swapper_va - g_text);
+	rc = setup_stub(&bi);
+	if (rc)
+		return rc;
+	fn_dcache_clean(lin + IMG_OFF, lin + IMG_OFF + g_img_size);
+	fn_icache_inval(lin + IMG_OFF, lin + IMG_OFF + g_img_size);
+	fn_dcache_clean(lin + FDT_OFF, lin + FDT_OFF + g_fdt_size);
+	fn_icache_inval(lin + FDT_OFF, lin + FDT_OFF + g_fdt_size);
+	/* KernelPatch also invokes exit on a failing init. It owns cleanup. */
+	rc = gtest_guest_park();
+	if (rc)
+		pr_err("gtest: worker creation failed rc=%d\n", rc);
+	return rc;
+}
 
-	/* File I/O must happen here: the ctl0 path holds an RCU read lock. */
-	if (var_memstart) {
-		u64 lin = page_offset() + (bi.pa - *var_memstart);
+static long guest_status(unsigned long phase, char __user *out_msg, int outlen)
+{
+	char buf[160];
+	int n;
 
-		/* Image must stay below System.map at MAP_OFF. */
-		if (read_into("/sdcard/Download/DSH-Go/guest/Image",
-			      lin + IMG_OFF, MAP_OFF - IMG_OFF, &g_img_size) ||
-		    !g_img_size || g_img_size > MAP_OFF - IMG_OFF) {
-			pr_err("gtest: image read failed\n");
-			return -ENODATA;
-		}
-		pr_info("gtest: image read %llu bytes\n", g_img_size);
-
-		if (read_into("/sdcard/Download/DSH-Go/guest/guest.dtb",
-			      lin + FDT_OFF, 1ULL << 20, &g_fdt_size) ||
-		    !g_fdt_size || g_fdt_size > (1ULL << 20)) {
-			pr_err("gtest: dtb read failed\n");
-			return -ENODATA;
-		}
-		pr_info("gtest: dtb read %llu bytes\n", g_fdt_size);
-
-		{
-			u64 ram_pa = bi.pa + RAM_OFF;
-			u64 ram_size = (bi.mb << 20) - RAM_OFF;
-
-			if (ram_size < GUEST_RAM_MIN) {
-				pr_err("gtest: only %llu MB left for guest RAM\n",
-				       ram_size >> 20);
-				return -ENODATA;
-			}
-			if (fdt_patch_memory((void *)(lin + FDT_OFF),
-					     g_fdt_size, ram_pa, ram_size)) {
-				pr_err("gtest: dtb memory patch failed\n");
-				return -ENODATA;
-			}
-			pr_info("gtest: guest ram %#llx+%#llx\n",
-				ram_pa, ram_size);
-		}
-
-		if (read_into("/sdcard/Download/DSH-Go/guest/System.map",
-			      lin + MAP_OFF, 24ULL << 20, &g_map_size) ||
-		    !g_map_size || g_map_size > (24ULL << 20)) {
-			pr_err("gtest: map read failed\n");
-			return -ENODATA;
-		}
-		pr_info("gtest: map read %llu bytes\n", g_map_size);
-
-		if (find_sym((char *)(lin + MAP_OFF), g_map_size, "_end",
-			     &g_img_end))
-			g_img_end = 0;
-		if (find_sym((char *)(lin + MAP_OFF), g_map_size, "_text", &g_text) ||
-		    find_sym((char *)(lin + MAP_OFF), g_map_size,
-			     "__hosted_entry", &g_hosted)) {
-			pr_err("gtest: symbols not found\n");
-			return -ENODATA;
-		}
-		pr_info("gtest: symbols text=%#llx hosted=%#llx\n", g_text, g_hosted);
-
-		if (!find_sym((char *)(lin + MAP_OFF), g_map_size,
-			      "swapper_pg_dir", &g_swapper_va) &&
-		    g_swapper_va >= g_text) {
-			g_swapper_pa = bi.pa + IMG_OFF +
-				       (g_swapper_va - g_text);
-			pr_info("gtest: swapper_pg_dir %#llx pa=%#llx\n",
-				g_swapper_va, g_swapper_pa);
-		} else {
-			pr_warn("gtest: swapper_pg_dir not found\n");
-		}
-
-		if (setup_stub(&bi)) {
-			pr_err("gtest: stub setup failed\n");
-			return -ENODEV;
-		}
-		pr_info("gtest: stub va=%#llx\n", g_stub_va);
-
-		/* Guest will execute the image through a different VA alias;
-		 * make sure the I-cache sees the bytes we just wrote.
-		 */
-		fn_dcache_clean(lin + IMG_OFF, lin + IMG_OFF + g_img_size);
-		fn_icache_inval(lin + IMG_OFF, lin + IMG_OFF + g_img_size);
-		fn_dcache_clean(lin + FDT_OFF, lin + FDT_OFF + g_fdt_size);
-		fn_icache_inval(lin + FDT_OFF, lin + FDT_OFF + g_fdt_size);
-		pr_info("gtest: image cache sync done\n");
-	}
-	if (fn_notifier_register && p_panic_notifier_list) {
-		g_panic_nb.notifier_call = gtest_panic_notify;
-		fn_notifier_register(p_panic_notifier_list, &g_panic_nb);
-		pr_info("gtest: panic notifier registered\n");
+	if (phase == IDLE && g_op != OP_NONE) {
+		n = snprintf(buf, sizeof(buf),
+			     "state=done op=%s rc=%d exit=%s arg0=%#llx consumed=%d\n",
+			     op_name(g_op), g_result.rc, guest_exit_name(g_result.reason),
+			     g_result.arg0, g_image_consumed);
 	} else {
-		pr_warn("gtest: panic notifier unavailable\n");
+		const char *state = phase == QUEUED ? "queued" :
+			phase == RUNNING ? "running" : phase == STOPPING ? "stopping" : "idle";
+
+		n = snprintf(buf, sizeof(buf), "state=%s op=%s\n", state, op_name(g_op));
 	}
+	if (n < 0 || n >= (int)sizeof(buf))
+		return -EOVERFLOW;
+	pr_info("gtest: %s", buf);
+	if (!out_msg || outlen == 0)
+		return 0;
+	if (outlen <= n)
+		return -ENOSPC;
+	return fn_copy_to_user_nofault(out_msg, buf, n + 1);
+}
 
-	/*
-	 * Create the guest execution context here, not in ctl0: this runs in
-	 * module-init context where sleeping is legal, while ctl0 runs under
-	 * KernelPatch's rcu_read_lock() and must never sleep.
-	 */
-	if (gtest_guest_park())
-		pr_warn("gtest: guest park thread unavailable\n");
+static long guest_control(const char *cmd, char __user *out_msg, int outlen)
+{
+	unsigned long phase = __atomic_load_n(&g_phase, __ATOMIC_ACQUIRE);
+	enum guest_op op;
+
+	if (!cmd || outlen < 0)
+		return -EINVAL;
+	if (!strcmp(cmd, "status") || !strcmp(cmd, "linux status"))
+		return guest_status(phase, out_msg, outlen);
+	if (!strcmp(cmd, "stop") || !strcmp(cmd, "linux stop")) {
+		/* The only competing transitions are QUEUED -> RUNNING -> IDLE. */
+		while (phase == QUEUED || phase == RUNNING) {
+			if (__atomic_compare_exchange_n(&g_phase, &phase, STOPPING,
+					false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+				return 0;
+		}
+		return phase == STOPPING ? 0 : -EALREADY;
+	}
+	if (!strcmp(cmd, "dry"))
+		op = OP_DRY;
+	else if (!strcmp(cmd, "run"))
+		op = OP_RUN;
+	else if (!strcmp(cmd, "linux") || !strcmp(cmd, "linux dry"))
+		op = OP_LINUX_DRY;
+	else if (!strcmp(cmd, "linux run"))
+		op = OP_LINUX_RUN;
 	else
-		pr_info("gtest: guest park thread ready\n");
-
+		return -EINVAL;
+	if (phase != IDLE)
+		return -EBUSY;
+	if (g_image_consumed)
+		return -EALREADY;
+	g_op = op;
+	__atomic_store_n(&g_phase, QUEUED, __ATOMIC_RELEASE);
+	/* Wake our sole waiter. The wake pairs with prepare_to_wait's barrier. */
+	fn_wake_up_process(g_guest_task);
 	return 0;
 }
 
 static long gtest_ctl0(const char *ctl_args, char *__user out_msg, int outlen)
 {
-	/*
-	 * 只有显式 "run" 才会切 TTBR；默认走 dry，避免一条手滑的 ctl0
-	 * 就把手机打进 panic。dry 不会切换，只建表并打印校验结果。
-	 *
-	 *   ctl0 dry           最小世界切换：只建表/自检
-	 *   ctl0 run           最小世界切换：真正切换并回调
-	 *   ctl0 linux         装入 guest 镜像后的 Linux 路径：只查页表
-	 *   ctl0 linux run     同上：真正跳进 guest 镜像
-	 */
-	if (ctl_args && !strncmp(ctl_args, "linux", 5)) {
-		int run = !strncmp(ctl_args + 5, " run", 4);
+	long rc;
 
-		if (run)
-			return gtest_guest_start();
-		return gtest_linux(out_msg, outlen, 0);
-	}
-
-	return gtest_run(out_msg, outlen,
-			 !(ctl_args && !strncmp(ctl_args, "run", 3)));
+	if (__atomic_exchange_n(&g_ctl_busy, true, __ATOMIC_ACQUIRE))
+		return -EBUSY;
+	if (__atomic_load_n(&g_closing, __ATOMIC_ACQUIRE))
+		rc = -ESHUTDOWN;
+	else
+		rc = guest_control(ctl_args, out_msg, outlen);
+	__atomic_store_n(&g_ctl_busy, false, __ATOMIC_RELEASE);
+	return rc;
 }
 
 static long gtest_exit(void *reserved)
 {
 	(void)reserved;
-	if (g_stub_va && fn_vunmap) {
+	__atomic_store_n(&g_closing, true, __ATOMIC_RELEASE);
+	if (g_guest_task) {
+		/* KernelPatch unlinks first, drops RCU and calls exit before it
+		 * drains readers. Wait here for ctl0 callers holding the task.
+		 * A timeout cannot make unloading live worker code safe. */
+		fn_synchronize_rcu();
+		fn_kthread_stop(g_guest_task);
+		g_guest_task = NULL;
+	}
+	if (g_stub_va) {
 		fn_vunmap((void *)g_stub_va);
 		g_stub_va = 0;
 	}
+	/* kpm-grabmem owns the backing block throughout this KPM's lifetime. */
 	return 0;
 }
 

@@ -1,0 +1,80 @@
+diff --git a/arch/arm64/kernel/setup.c b/arch/arm64/kernel/setup.c
+index a707deb..0e74418 100644
+--- a/arch/arm64/kernel/setup.c
++++ b/arch/arm64/kernel/setup.c
+@@ -314,10 +314,11 @@ void __init __no_sanitize_address setup_arch(char **cmdline_p)
+ 	local_daif_restore(DAIF_PROCCTX_NOIRQ);
+ 
+ 	/*
+-	 * TTBR0 is only used for the identity mapping at this stage. Make it
+-	 * point to zero page to avoid speculatively fetching new entries.
++	 * Native boot installed an identity map in TTBR0. Hosted entry only
++	 * switched TTBR1 and must leave the host's TTBR0 and T0SZ alone.
+ 	 */
+-	cpu_uninstall_idmap();
++	if (!IS_ENABLED(CONFIG_HOSTED))
++		cpu_uninstall_idmap();
+ 
+ 	xen_early_init();
+ 	efi_init();
+diff --git a/arch/arm64/mm/init.c b/arch/arm64/mm/init.c
+index 4e7682d..899637e 100644
+--- a/arch/arm64/mm/init.c
++++ b/arch/arm64/mm/init.c
+@@ -197,6 +197,7 @@ early_param("mem", early_mem);
+ void __init arm64_memblock_init(void)
+ {
+ 	s64 linear_region_size = PAGE_END - _PAGE_OFFSET(vabits_actual);
++	int ret;
+ 
+ 	/*
+ 	 * Corner case: 52-bit VA capable systems running KVM in nVHE mode may
+@@ -215,6 +216,16 @@ void __init arm64_memblock_init(void)
+ 	/* Remove memory above our supported physical address size */
+ 	memblock_remove(1ULL << PHYS_MASK_SHIFT, ULLONG_MAX);
+ 
++	/*
++	 * The hosted DT describes the allocator pool above the loaded image.
++	 * Include the image in the linear map before choosing memstart_addr.
++	 * Keep the gap containing loader metadata outside guest RAM.
++	 */
++	if (IS_ENABLED(CONFIG_HOSTED) &&
++	    (__pa_symbol(_end) - 1 > PHYS_MASK ||
++	     memblock_add(__pa_symbol(_text), _end - _text)))
++		panic("hosted: cannot register kernel image memory");
++
+ 	/*
+ 	 * Select a suitable value for the base of physical memory.
+ 	 */
+@@ -291,7 +302,9 @@ void __init arm64_memblock_init(void)
+ 	 * Register the kernel text, kernel data, initrd, and initial
+ 	 * pagetables with memblock.
+ 	 */
+-	memblock_reserve(__pa_symbol(_text), _end - _text);
++	ret = memblock_reserve(__pa_symbol(_text), _end - _text);
++	if (IS_ENABLED(CONFIG_HOSTED) && ret)
++		panic("hosted: cannot reserve kernel image memory");
+ 	if (IS_ENABLED(CONFIG_BLK_DEV_INITRD) && phys_initrd_size) {
+ 		/* the generic initrd code expects virtual addresses */
+ 		initrd_start = __phys_to_virt(phys_initrd_start);
+diff --git a/arch/arm64/mm/mmu.c b/arch/arm64/mm/mmu.c
+index 19459a4..75af74a 100644
+--- a/arch/arm64/mm/mmu.c
++++ b/arch/arm64/mm/mmu.c
+@@ -1201,6 +1201,16 @@ static void __init map_mem(void)
+ 	BUILD_BUG_ON(pgd_index(direct_map_end - 1) == pgd_index(direct_map_end) &&
+ 		     pgd_index(_PAGE_OFFSET(VA_BITS_MIN)) != PTRS_PER_PGD - 1);
+ 
++	/*
++	 * The initial page tables follow __bss_stop. Only the memory bank
++	 * walk below maps their linear aliases. Check that the hosted image
++	 * is still a single mappable bank after DT reservations and mem=.
++	 */
++	if (IS_ENABLED(CONFIG_HOSTED) &&
++	    (!memblock_is_region_memory(kernel_start, _end - _text) ||
++	     !memblock_is_map_memory(kernel_start)))
++		panic("hosted: incomplete kernel image linear map");
++
+ 	arm64_kfence_map_pool();
+ 
+ 	linear_map_requires_bbml3 = !force_pte_mapping() && can_set_direct_map();

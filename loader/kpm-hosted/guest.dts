@@ -19,20 +19,8 @@
 		reg = <0x0 0x0 0x0 0x0>;
 	};
 
-	/*
-	 * 前 128MB 是 loader 元数据（镜像/DTB/System.map/页表/桩）。
-	 * 不写 no-map：保留，但仍在线性映射里，kernel 的 __va() 可用。
-	 */
-	reserved-memory {
-		#address-cells = <2>;
-		#size-cells = <2>;
-		ranges;
-
-		loader@0 {
-			reg = <0x0 0x0 0x0 0x0>;
-		};
-	};
-
+	/* The loader excludes its metadata from /memory. The guest adds
+	 * and reserves just its image bank during arm64_memblock_init(). */
 	cpus {
 		#address-cells = <1>;
 		#size-cells = <0>;

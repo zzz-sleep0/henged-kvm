@@ -13,6 +13,17 @@ for line in pathlib.Path(sys.argv[1]).read_text().splitlines():
         config[line[2:-11]] = "n"
 
 required = {
+    "CONFIG_HOSTED": "y",
+    "CONFIG_KVM": "n",
+    "CONFIG_CPU_IDLE": "n",
+    "CONFIG_ARM64_CNP": "n",
+    "CONFIG_UNMAP_KERNEL_AT_EL0": "n",
+    "CONFIG_ARM64_MTE": "n",
+    "CONFIG_ARM64_SVE": "n",
+    "CONFIG_ARM64_SME": "n",
+    "CONFIG_ARM64_PSEUDO_NMI": "n",
+    "CONFIG_SOFTIRQ_ON_OWN_STACK": "n",
+    "CONFIG_TICK_ONESHOT": "y",
     "CONFIG_EXPERT": "y",
     "CONFIG_ARM64_4K_PAGES": "y",
     "CONFIG_ARM64_VA_BITS": "39",
