@@ -52,7 +52,9 @@ def check_switch(gtest, switch):
     reads = set(re.findall(r"^\s*mrs\s+\w+\s*,\s*(\w+)", switch.lower(), re.M))
     writes = set(re.findall(r"^\s*msr\s+(\w+)\s*,", switch.lower(), re.M))
     required = {"ttbr1_el1", "vbar_el1", "tpidr_el0", "tpidrro_el0",
-                "tpidr_el1", "sp_el0", "daif"}
+                "tpidr_el1", "sp_el0", "daif", "ttbr0_el1", "cpacr_el1",
+                "elr_el1", "spsr_el1", "far_el1", "esr_el1", "mdscr_el1",
+                "tcr_el1", "sctlr_el1", "mair_el1"}
     for op, actual in (("mrs", reads), ("msr", writes)):
         if required - actual:
             sys.exit(f"missing {op} for {sorted(required - actual)}")

@@ -25,7 +25,7 @@
  *   - SP_EL0 contains current/init_task while EL1 code runs. Swap it before
  *     entering host C, just like TPIDR_EL1; the guest later installs its own.
  *   - The guest kernel runs with DAIF masked; host IRQs are only taken at
- *     explicit idle/preempt host calls, which this minimal test does not use.
+ *     explicit IDLE / YIELD host calls on the worker stack.
  *
  * Ordering: page-table stores must be visible to the walker (DSB) before the
  * new TTBR is installed.  The shared stub survives that write; invalidate old
@@ -71,12 +71,33 @@
 	 * its payload in GUEST_ESR/FAR/ELR above, untouched. */
 	.equ ARG1,        280
 	.equ ARG2,        288
-	/* The guest's own SP_EL0, saved before the entry path clears it. */
-	.equ GUEST_SP_EL0_SAVE, 296
+	/* Starts at a private empty root, preserved across A1 in x21. */
+	.equ GUEST_TTBR0, 296
 	/* Non-zero while a host-side probe runs through switch_guest_call.
 	 * A probe is not a guest call: it must not capture the host SP into
 	 * GUEST_SP, or the loader's chosen guest stack is lost before entry. */
 	.equ IN_PROBE,     304
+
+	.equ HOST_TTBR0, 312
+	.equ HOST_CPACR_EL1, 320
+	.equ GUEST_CPACR_EL1, 328
+	.equ HOST_ELR_EL1, 336
+	.equ GUEST_ELR_EL1, 344
+	.equ HOST_SPSR_EL1, 352
+	.equ GUEST_SPSR_EL1, 360
+	.equ HOST_ESR_EL1, 368
+	.equ GUEST_ESR_EL1, 376
+	.equ HOST_FAR_EL1, 384
+	.equ GUEST_FAR_EL1, 392
+	.equ HOST_MDSCR_EL1, 400
+	.equ GUEST_MDSCR_EL1, 408
+
+	.equ HOST_TCR_EL1, 416
+	.equ GUEST_TCR_EL1, 424
+	.equ HOST_SCTLR_EL1, 432
+	.equ GUEST_SCTLR_EL1, 440
+	.equ HOST_MAIR_EL1, 448
+	.equ GUEST_MAIR_EL1, 456
 
 	/* x19-x30: six pairs; keep the host stack 16-byte aligned. */
 	.equ HOST_FRAME_SIZE, 96
@@ -88,9 +109,71 @@
 	.global switch_host_enter
 	.global switch_guest_call
 
+	/* x9 points at the shared save area. x10 and x11 are scratch.
+	 * TCR, SCTLR and MAIR start compatible. Avoid redundant writes. Preserve exception state even
+	 * over host IRQs taken during a sleeping IDLE or YIELD call. */
+	.macro save_el1 world
+	mrs	x10, ttbr0_el1
+	str	x10, [x9, #\world\()_TTBR0]
+	mrs	x10, cpacr_el1
+	str	x10, [x9, #\world\()_CPACR_EL1]
+	mrs	x10, elr_el1
+	str	x10, [x9, #\world\()_ELR_EL1]
+	mrs	x10, spsr_el1
+	str	x10, [x9, #\world\()_SPSR_EL1]
+	mrs	x10, esr_el1
+	str	x10, [x9, #\world\()_ESR_EL1]
+	mrs	x10, far_el1
+	str	x10, [x9, #\world\()_FAR_EL1]
+	mrs	x10, mdscr_el1
+	str	x10, [x9, #\world\()_MDSCR_EL1]
+	mrs	x10, tcr_el1
+	str	x10, [x9, #\world\()_TCR_EL1]
+	mrs	x10, sctlr_el1
+	str	x10, [x9, #\world\()_SCTLR_EL1]
+	mrs	x10, mair_el1
+	str	x10, [x9, #\world\()_MAIR_EL1]
+	.endm
+
+	.macro load_el1 world
+	ldr	x10, [x9, #\world\()_TTBR0]
+	msr	ttbr0_el1, x10
+	ldr	x10, [x9, #\world\()_CPACR_EL1]
+	msr	cpacr_el1, x10
+	ldr	x10, [x9, #\world\()_ELR_EL1]
+	msr	elr_el1, x10
+	ldr	x10, [x9, #\world\()_SPSR_EL1]
+	msr	spsr_el1, x10
+	ldr	x10, [x9, #\world\()_ESR_EL1]
+	msr	esr_el1, x10
+	ldr	x10, [x9, #\world\()_FAR_EL1]
+	msr	far_el1, x10
+	ldr	x10, [x9, #\world\()_MDSCR_EL1]
+	msr	mdscr_el1, x10
+	ldr	x10, [x9, #\world\()_TCR_EL1]
+	mrs	x11, tcr_el1
+	cmp	x11, x10
+	b.eq	9f
+	msr	tcr_el1, x10
+9:
+	ldr	x10, [x9, #\world\()_SCTLR_EL1]
+	mrs	x11, sctlr_el1
+	cmp	x11, x10
+	b.eq	9f
+	msr	sctlr_el1, x10
+9:
+	ldr	x10, [x9, #\world\()_MAIR_EL1]
+	mrs	x11, mair_el1
+	cmp	x11, x10
+	b.eq	9f
+	msr	mair_el1, x10
+9:
+	.endm
+
 switch_blob_start:
 /* callable from the guest kernel at hc_va: x0 = call id, x1 = argument */
 switch_guest_call:
+	msr	daifset, #0xf
 	adr	x9, switch_sdata
 	str	x30, [x9, #GUEST_LR]
 	str	x0, [x9, #CALL_ID]
@@ -122,6 +205,7 @@ switch_guest_call:
 	str	x10, [x9, #GUEST_TPIDR1]
 	mrs	x10, sp_el0
 	str	x10, [x9, #GUEST_SP_EL0]
+	save_el1 GUEST
 	/* save the guest's current table; it may be swapper_pg_dir by now */
 	mrs	x10, ttbr1_el1
 	str	x10, [x9, #GUEST_TTBR]
@@ -132,8 +216,9 @@ switch_guest_call:
 	ldr	x10, [x9, #HOST_VBAR]
 	msr	vbar_el1, x10
 	isb
-	ldr	x10, [x9, #HOST_TTBR]
 	dsb	sy
+	load_el1 HOST
+	ldr	x10, [x9, #HOST_TTBR]
 	msr	ttbr1_el1, x10
 	isb
 	tlbi	vmalle1
@@ -158,8 +243,13 @@ switch_guest_call:
 	ldr	x10, [x9, #EXIT_FLAG]
 	cbnz	x10, 2f
 	/* back to the guest: its TTBR, vectors, platform/TLS state and SP */
-	ldr	x10, [x9, #GUEST_TTBR]
+	/* A sleeping worker may now borrow a different mm or ASID. */
+	save_el1 HOST
+	mrs	x10, ttbr1_el1
+	str	x10, [x9, #HOST_TTBR]
 	dsb	sy
+	load_el1 GUEST
+	ldr	x10, [x9, #GUEST_TTBR]
 	msr	ttbr1_el1, x10
 	isb
 	tlbi	vmalle1
@@ -218,14 +308,16 @@ switch_host_enter:
 	stp	x25, x26, [sp, #64]
 	stp	x27, x28, [sp, #80]
 	adr	x9, switch_sdata
+	mrs	x10, daif
+	msr	daifset, #0xf
+	str	x10, [x9, #HOST_DAIF]
+	save_el1 HOST
 	mrs	x10, ttbr1_el1
 	str	x10, [x9, #HOST_TTBR]
 	mrs	x10, vbar_el1
 	str	x10, [x9, #HOST_VBAR]
 	mov	x10, sp
 	str	x10, [x9, #HOST_SP]
-	mrs	x10, daif
-	str	x10, [x9, #HOST_DAIF]
 	/* host platform/TLS state for the handler; the guest may own these */
 	str	x18, [x9, #HOST_X18]
 	mrs	x10, tpidr_el0
@@ -236,11 +328,7 @@ switch_host_enter:
 	str	x10, [x9, #HOST_TPIDR1]
 	mrs	x10, sp_el0
 	str	x10, [x9, #HOST_SP_EL0]
-	msr	daifset, #0xf
-	/* Save the guest's own SP_EL0 before the probes repurpose the
-	 * register, so leaving the guest restores the value it really had. */
-	mrs	x10, sp_el0
-	str	x10, [x9, #GUEST_SP_EL0_SAVE]
+	ldr	x21, [x9, #GUEST_TTBR0]
 	/* probe A1: host world, about to switch.  Preserve the arguments in
 	 * callee-saved registers across the call, because the handler may
 	 * clobber x0-x4. */
@@ -263,19 +351,22 @@ switch_host_enter:
 	str	x1, [x9, #GUEST_ENTRY]
 	ldr	x10, [x9, #GUEST_SP]
 	dsb	sy
+	msr	ttbr0_el1, x21
 	msr	ttbr1_el1, x0
 	isb
 	tlbi	vmalle1
 	dsb	sy
 	isb
 	mov	sp, x10
-	/* Remember the guest's own SP_EL0 while it is still the register the
-	 * guest had (saved at the top of this function), then clear the live
-	 * one so no host pointer leaks into guest-visible state. */
-	ldr	x10, [x9, #GUEST_SP_EL0_SAVE]
-	str	x10, [x9, #GUEST_SP_EL0]
+	/* The guest sets up its own current, per-CPU base and TLS later. */
 	mov	x18, xzr
 	msr	sp_el0, xzr
+	msr	tpidr_el0, xzr
+	msr	tpidrro_el0, xzr
+	msr	tpidr_el1, xzr
+	/* No guest FP/SIMD ownership, single-step or debug monitors. */
+	msr	cpacr_el1, xzr
+	msr	mdscr_el1, xzr
 	ldr	x10, [x9, #GUEST_VBAR]
 	msr	vbar_el1, x10
 	/* probe A2: the guest table and the shared stub are live.  It clobbers
@@ -308,7 +399,5 @@ switch_host_enter:
 
 	.align 3
 switch_sdata:
-	/* host_* / guest_* / args through ARG2(288), SP_EL0_SAVE(296),
-	 * IN_PROBE(304) -> 312 bytes. */
-	.space 312
+	.space 464
 switch_blob_end:

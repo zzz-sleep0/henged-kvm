@@ -136,6 +136,7 @@ jobs:
         run: |
           cd linux
           time make ARCH=arm64 LLVM=-18 CC="ccache clang-18" Image -j"$(nproc)"
+          python3 ../scripts/check-hosted-image.py arch/arm64/boot/Image System.map
           echo "=== ccache after build ==="
           ccache -s
 

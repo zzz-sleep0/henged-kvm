@@ -24,6 +24,8 @@ required = {
     "CONFIG_ARM64_PSEUDO_NMI": "n",
     "CONFIG_SOFTIRQ_ON_OWN_STACK": "n",
     "CONFIG_TICK_ONESHOT": "y",
+    "CONFIG_HZ_PERIODIC": "y",
+    "CONFIG_NO_HZ_COMMON": "n",
     "CONFIG_EXPERT": "y",
     "CONFIG_ARM64_4K_PAGES": "y",
     "CONFIG_ARM64_VA_BITS": "39",

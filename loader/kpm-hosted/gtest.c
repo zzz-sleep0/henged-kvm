@@ -37,6 +37,8 @@ KPM_DESCRIPTION("single-CPU cooperative hosted Linux experiment");
 #define PTE_UXN			(1ULL << 54)
 #define PAGE_ATTR		(PTE_TYPE_PAGE | PTE_SH | PTE_AF | PTE_DBM | PTE_UXN)
 
+/* Outside both table pools, before the FDT. */
+#define EMPTY_ROOT_OFF		(32ULL * PAGE_BYTES)
 #define TABLE_PAGES		16
 
 struct page;
@@ -88,8 +90,27 @@ struct sdata {
 	uint64_t guest_vbar_save;
 	uint64_t arg1;
 	uint64_t arg2;
-	uint64_t guest_sp_el0_save;
+	uint64_t guest_ttbr0;
 	uint64_t in_probe;
+	uint64_t host_ttbr0;
+	uint64_t host_cpacr_el1;
+	uint64_t guest_cpacr_el1;
+	uint64_t host_elr_el1;
+	uint64_t guest_elr_el1;
+	uint64_t host_spsr_el1;
+	uint64_t guest_spsr_el1;
+	uint64_t host_esr_el1;
+	uint64_t guest_esr_el1;
+	uint64_t host_far_el1;
+	uint64_t guest_far_el1;
+	uint64_t host_mdscr_el1;
+	uint64_t guest_mdscr_el1;
+	uint64_t host_tcr_el1;
+	uint64_t guest_tcr_el1;
+	uint64_t host_sctlr_el1;
+	uint64_t guest_sctlr_el1;
+	uint64_t host_mair_el1;
+	uint64_t guest_mair_el1;
 };
 
 enum {
@@ -114,11 +135,11 @@ _Static_assert(__builtin_offsetof(struct sdata, host_x18) == 176, "sdata x18");
 _Static_assert(__builtin_offsetof(struct sdata, guest_tpidr1) == 232, "sdata tpidr1");
 _Static_assert(__builtin_offsetof(struct sdata, arg1) == 280, "sdata arg1");
 _Static_assert(__builtin_offsetof(struct sdata, arg2) == 288, "sdata arg2");
-_Static_assert(__builtin_offsetof(struct sdata, guest_sp_el0_save) == 296,
-	       "sdata sp_el0 save");
+_Static_assert(__builtin_offsetof(struct sdata, guest_ttbr0) == 296,
+	       "sdata guest ttbr0");
 _Static_assert(__builtin_offsetof(struct sdata, in_probe) == 304,
 	       "sdata in_probe");
-_Static_assert(sizeof(struct sdata) == 312, "sdata size");
+_Static_assert(sizeof(struct sdata) == 464, "sdata size");
 _Static_assert(HOSTED_LEDGER_MAX > 0, "ledger");
 
 struct page;
@@ -158,6 +179,8 @@ static u64			g_linux_size;
 static int			g_linux_active;
 static int			g_selftest_ping_seen;
 static int			g_test_linux_running;
+/* A durable progress marker even when TIME fills the diagnostic ring. */
+static u64 g_progress;
 static bool hosted_should_stop(void);
 static void			(*fn_msleep)(unsigned int msecs);
 
@@ -238,8 +261,6 @@ static long hosted_idle_host(struct sdata *sd, u64 max_ns, bool poll_timer)
 	else
 		fn_msleep((us + 999) / 1000);
 	asm volatile("msr daifset, #0xf\n\tisb" ::: "memory");
-	/* The borrowed mm/ASID may change while a kthread is asleep. */
-	asm volatile("mrs %0, ttbr1_el1" : "=r"(sd->host_ttbr));
 	if (!poll_timer || !timer_armed || (s64)(timer_deadline - hosted_counter()) > 0)
 		return HOSTED_OK;
 deliver:
@@ -273,7 +294,9 @@ static int check_host_layout(void)
 	asm volatile("mrs %0, tcr_el1" : "=r"(tcr));
 	asm volatile("mrs %0, mair_el1" : "=r"(mair));
 	asm volatile("mrs %0, sctlr_el1" : "=r"(sctlr));
-	if (((tcr >> 16) & 63) != 64 - HOST_VA_BITS || /* T1SZ */
+	if ((tcr & 63) != 64 - HOST_VA_BITS || /* T0SZ */
+	    ((tcr >> 14) & 3) != 0 || /* TG0 */
+	    ((tcr >> 16) & 63) != 64 - HOST_VA_BITS || /* T1SZ */
 	    ((tcr >> 30) & 3) != 2 || /* TG1 */
 	    (tcr & ((1ULL << 23) | (1ULL << 59))) || /* EPD1, DS */
 	    (mair & 0xff) != 0xff || /* normal write-back */
@@ -386,6 +409,7 @@ static void host_handler(struct sdata *sd)
 	sd->retval = HOSTED_OK;
 	switch (sd->call_id) {
 	case HOSTED_CALL_STAGE_OLD:
+		__atomic_store_n(&g_progress, a0, __ATOMIC_RELAXED);
 		/* Both PI roots already include the FDT. Seal the boot-only
 		 * table switch service once the final root is live. */
 		if (a0 == 0x46) {
@@ -398,6 +422,7 @@ static void host_handler(struct sdata *sd)
 		break;
 	case HOSTED_CALL_STAGE:
 	case HOSTED_CALL_TRACE:
+		__atomic_store_n(&g_progress, a0, __ATOMIC_RELAXED);
 		break;
 	case HOSTED_CALL_HELLO:
 		if (!g_test_linux_running && a0 == 0x4243)
@@ -693,6 +718,8 @@ static int gtest_run(bool dry)
 	sd = (struct sdata *)(va + sdata_off);
 	memset(sd, 0, sizeof(*sd));
 	sd->handler = (u64)host_handler;
+	sd->guest_ttbr0 = base_pa + EMPTY_ROOT_OFF;
+	memset((void *)(lin + EMPTY_ROOT_OFF), 0, PAGE_BYTES);
 	sd->guest_sp = va + 4 * PAGE_BYTES;
 	sd->exit_flag = 0;
 	sd->guest_arg0 = 0;
@@ -982,6 +1009,8 @@ static int gtest_linux(bool dry)
 	sd = (struct sdata *)(va + sdata_off);
 	memset(sd, 0, sizeof(*sd));
 	sd->handler = (u64)host_handler;
+	sd->guest_ttbr0 = base_pa + EMPTY_ROOT_OFF;
+	memset((void *)(lin + EMPTY_ROOT_OFF), 0, PAGE_BYTES);
 	sd->exit_flag = 0;
 	sd->guest_sp = va + 3 * PAGE_BYTES;
 	sd->guest_arg0 = g_fdt_pa;
@@ -1427,7 +1456,12 @@ static long gtest_init(const char *args, const char *event, void *reserved)
 		pr_err("gtest: incomplete System.map\n");
 		return -ENODATA;
 	}
-	if (g_text != KIMAGE_VADDR_39 || g_img_end <= g_text || g_img_size < 4 ||
+	/* Reject mismatched arm64 headers before creating an executable mapping. */
+	if (g_img_size < 64 || *(u32 *)(lin + IMG_OFF + 56) != 0x644d5241 ||
+	    *(u64 *)(lin + IMG_OFF + 8) != 0 ||
+	    (*(u64 *)(lin + IMG_OFF + 24) & 7) != 2 ||
+	    *(u64 *)(lin + IMG_OFF + 16) != g_img_end - g_text ||
+	    g_text != KIMAGE_VADDR_39 || g_img_end <= g_text ||
 	    g_img_end - g_text > MAP_OFF - IMG_OFF || (g_hosted & 3) ||
 	    g_hosted < g_text || g_hosted - g_text > g_img_size - 4 ||
 	    g_swapper_va < g_text || (g_swapper_va & (PAGE_BYTES - 1)) ||
@@ -1452,19 +1486,22 @@ static long gtest_init(const char *args, const char *event, void *reserved)
 
 static long guest_status(unsigned long phase, char __user *out_msg, int outlen)
 {
-	char buf[160];
+	char buf[224];
+	u64 progress = __atomic_load_n(&g_progress, __ATOMIC_RELAXED);
+	u64 calls = hosted_ledger_calls();
 	int n;
 
 	if (phase == IDLE && g_op != OP_NONE) {
 		n = snprintf(buf, sizeof(buf),
-			     "state=done op=%s rc=%d exit=%s arg0=%#llx consumed=%d\n",
+			     "state=done op=%s rc=%d exit=%s arg0=%#llx consumed=%d progress=%#llx calls=%llu\n",
 			     op_name(g_op), g_result.rc, guest_exit_name(g_result.reason),
-			     g_result.arg0, g_image_consumed);
+			     g_result.arg0, g_image_consumed, progress, calls);
 	} else {
 		const char *state = phase == QUEUED ? "queued" :
 			phase == RUNNING ? "running" : phase == STOPPING ? "stopping" : "idle";
 
-		n = snprintf(buf, sizeof(buf), "state=%s op=%s\n", state, op_name(g_op));
+		n = snprintf(buf, sizeof(buf), "state=%s op=%s progress=%#llx calls=%llu\n",
+			     state, op_name(g_op), progress, calls);
 	}
 	if (n < 0 || n >= (int)sizeof(buf))
 		return -EOVERFLOW;
@@ -1508,6 +1545,7 @@ static long guest_control(const char *cmd, char __user *out_msg, int outlen)
 		return -EBUSY;
 	if (g_image_consumed)
 		return -EALREADY;
+	__atomic_store_n(&g_progress, 0, __ATOMIC_RELAXED);
 	g_op = op;
 	__atomic_store_n(&g_phase, QUEUED, __ATOMIC_RELEASE);
 	/* Wake our sole waiter. The wake pairs with prepare_to_wait's barrier. */
