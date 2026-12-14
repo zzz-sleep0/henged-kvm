@@ -14,6 +14,7 @@ for line in pathlib.Path(sys.argv[1]).read_text().splitlines():
 
 required = {
     "CONFIG_HOSTED": "y",
+    "CONFIG_PRINTK": "y",
     "CONFIG_KVM": "n",
     "CONFIG_CPU_IDLE": "n",
     "CONFIG_ARM64_CNP": "n",

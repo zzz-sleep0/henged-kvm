@@ -1,6 +1,12 @@
 name: build-guest-kernel
 on:
   workflow_dispatch:
+    inputs:
+      build_gki:
+        description: Also build the reference GKI and external module bundle
+        type: boolean
+        required: false
+        default: false
 permissions:
   contents: read
 jobs:
@@ -113,6 +119,10 @@ jobs:
           ccache -s
           time make ARCH=arm64 LLVM=-18 CC="ccache clang-18" Image -j"$(nproc)"
           python3 ../scripts/check-hosted-image.py arch/arm64/boot/Image System.map
+          python3 ../scripts/check-hosted-console.py arch/arm64/boot/Image System.map
+          python3 ../scripts/check-hosted-probe.py arch/arm64/boot/Image System.map
+          sha256sum arch/arm64/boot/Image System.map .config include/linux/hosted-abi.h > SHA256SUMS
+          sha256sum -c SHA256SUMS
           echo "=== ccache after build ==="
           ccache -s
 
@@ -126,6 +136,8 @@ jobs:
             linux/arch/arm64/boot/Image
             linux/System.map
             linux/.config
+            linux/include/linux/hosted-abi.h
+            linux/SHA256SUMS
 
       - name: Collect guest diagnostics
         if: always()
@@ -152,6 +164,7 @@ jobs:
 
       # Keep all inputs used by prepare-ko.py and free space for GKI DWARF and BTF.
       - name: Stage the verified guest build
+        if: inputs.build_gki
         run: |
           mkdir guest
           (cd linux && cp --parents arch/arm64/boot/Image System.map .config \
@@ -161,12 +174,14 @@ jobs:
           df -h .
 
       - name: Fetch the pinned Android common kernel
+        if: inputs.build_gki
         run: |
           git clone --depth 1 --branch "$GKI_TAG" https://android.googlesource.com/kernel/common common
           test "$(git -C common rev-parse HEAD)" = "$GKI_COMMIT"
           test -s common/android/abi_gki_aarch64.stg
 
       - name: Build GKI and check the external module bundle
+        if: inputs.build_gki
         env:
           BRANCH: android14-6.1
           KMI_GENERATION: "11"
@@ -185,7 +200,7 @@ jobs:
           (cd bundle && sha256sum -c SHA256SUMS)
 
       - name: Collect host diagnostics and build manifest
-        if: always()
+        if: always() && inputs.build_gki
         run: |
           mkdir -p diag
           if [ -f gki-out/.config ]; then cp gki-out/.config diag/host.config; fi
@@ -208,9 +223,11 @@ jobs:
           done
 
       - name: Check the artifact manifest
+        if: inputs.build_gki
         run: sha256sum --strict -c diag/build-manifest.txt
 
       - name: Upload verified bundle and diagnostics
+        if: inputs.build_gki
         uses: actions/upload-artifact@v4
         with:
           name: guest-kernel
