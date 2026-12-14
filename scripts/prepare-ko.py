@@ -59,8 +59,9 @@ def prepare(linux, dtb, output):
     symbols = linux / 'System.map'
     inputs = (image, symbols, dtb)
     before = [path.stat() for path in inputs]
-    if (ROOT / 'abi/hosted-abi.h').read_bytes() != (linux / 'include/linux/hosted-abi.h').read_bytes():
-        sys.exit('Guest ABI header differs from the loader')
+    for name in ('hosted-abi.h', 'hosted-memory.h'):
+        if (ROOT / 'abi' / name).read_bytes() != (linux / 'include/linux' / name).read_bytes():
+            sys.exit(f'Guest {name} differs from the loader')
     check('scripts/check-hosted-config.py', linux / '.config')
     check('scripts/check-hosted-image.py', image, symbols)
     check('scripts/check-hosted-dtb.py', dtb)

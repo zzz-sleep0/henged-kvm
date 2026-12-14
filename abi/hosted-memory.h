@@ -12,6 +12,7 @@
 #define HOSTED_PAGE_SHIFT 12
 #define HOSTED_PAGE_SIZE (1ULL << HOSTED_PAGE_SHIFT)
 #define HOSTED_MAX_PAGES (1U << 19) /* 2 GiB */
+#define HOSTED_MAX_MAP_SLOTS (1U << 20)
 #define HOSTED_PA_LIMIT (1ULL << 48)
 #define HOSTED_GPA_BASE (1ULL << 30)
 
@@ -21,6 +22,18 @@ struct hosted_map {
 	unsigned int capacity, slots, count;
 	unsigned long long *g2h;	/* Full physical bases in guest order. */
 	unsigned int *h2g;	/* Zero or a one-based index into g2h. */
+};
+
+/*
+ * The 4 KiB mode4 map is part of the guest image.  The loader owns the
+ * contents and initializes the hosted_map pointers to the guest virtual
+ * addresses of the two arrays.  The guest reads this area through ordinary
+ * loads; it is loader-owned virtual hardware state, not a host-private index.
+ */
+struct hosted_phys_map_area {
+	struct hosted_map map;
+	unsigned long long g2h[HOSTED_MAX_PAGES];
+	unsigned int h2g[HOSTED_MAX_MAP_SLOTS];
 };
 
 static inline unsigned int hosted_map_slots(unsigned int capacity)

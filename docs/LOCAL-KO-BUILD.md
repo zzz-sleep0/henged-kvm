@@ -43,7 +43,8 @@ python3 scripts/stage-ko-kdir.py
 ~~~~
 
 Supply GUEST_DIR as a patched guest build containing .config, Image,
-System.map and the byte-matched include/linux/hosted-abi.h. Current
+System.map and the byte-matched include/linux/hosted-abi.h and
+include/linux/hosted-memory.h. Current
 guest-arm64-4k artifacts contain the first three files. Place those in a
 temporary guest build directory and copy the public ABI header from
 abi/hosted-abi.h to include/linux/hosted-abi.h there. The packaging check

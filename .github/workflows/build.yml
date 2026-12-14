@@ -85,6 +85,7 @@ jobs:
           grep -q 'clockevents_config_and_register' arch/arm64/machine/time.c
           grep -q 'hosted_timer_interrupt' arch/arm64/kernel/hosted.c
           cmp ../abi/hosted-abi.h include/linux/hosted-abi.h
+          cmp ../abi/hosted-memory.h include/linux/hosted-memory.h
           python3 ../tools/check-system-state.py .. .
           grep -q 'set_handle_irq(hosted_handle_irq)' arch/arm64/machine/irq.c
           # 0008: the timer rate must be sign-checked before the u32 cast
@@ -113,7 +114,8 @@ jobs:
           python3 ../scripts/check-hosted-console.py arch/arm64/boot/Image System.map
           python3 ../scripts/check-hosted-probe.py arch/arm64/boot/Image System.map
           python3 ../scripts/audit-hosted-image.py arch/arm64/boot/Image System.map --report-only | head -80
-          sha256sum arch/arm64/boot/Image System.map .config include/linux/hosted-abi.h > SHA256SUMS
+          sha256sum arch/arm64/boot/Image System.map .config \
+            include/linux/hosted-abi.h include/linux/hosted-memory.h > SHA256SUMS
           sha256sum -c SHA256SUMS
           echo "=== ccache after build ==="
           ccache -s
@@ -129,6 +131,7 @@ jobs:
             linux/System.map
             linux/.config
             linux/include/linux/hosted-abi.h
+            linux/include/linux/hosted-memory.h
             linux/SHA256SUMS
 
       - name: Collect guest diagnostics
