@@ -7,6 +7,13 @@ verifies a matched guest build. Guest entry and context switching remain
 in the [legacy KPM](docs/KPM-RUNTIME.md). The two kernels would share EL1,
 so a guest fault or stalled guest can corrupt or hang the host.
 
+The proposed Guest kernel direction and patch sequence are in
+[GUEST-PATCH-ARCHITECTURE.md](docs/GUEST-PATCH-ARCHITECTURE.md). The more
+detailed address-space and KO runtime design is in
+[KO-RUNTIME-ARCHITECTURE.md](docs/KO-RUNTIME-ARCHITECTURE.md). The KVM/arm64
+trap and ownership coverage checklist is in
+[KVM-HOSTED-COVERAGE.md](docs/KVM-HOSTED-COVERAGE.md).
+
 ## Native arm64 build
 
 The manual [build workflow](.github/workflows/build.yml) uses an arm64

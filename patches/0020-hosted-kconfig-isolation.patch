@@ -1,0 +1,78 @@
+diff --git a/arch/Kconfig b/arch/Kconfig
+--- a/arch/Kconfig
++++ b/arch/Kconfig
+@@ -15,6 +15,7 @@
+ if !ARCH_CONFIGURES_CPU_MITIGATIONS
+ config CPU_MITIGATIONS
+ 	def_bool y
++	depends on !HOSTED
+ endif
+ 
+ #
+diff --git a/arch/arm64/Kconfig b/arch/arm64/Kconfig
+--- a/arch/arm64/Kconfig
++++ b/arch/arm64/Kconfig
+@@ -99,17 +99,17 @@
+ 	select ARCH_WANTS_THP_SWAP if ARM64_4K_PAGES
+ 	select ARCH_HAS_UBSAN
+ 	select ARM_AMBA
+-	select ARM_ARCH_TIMER
+-	select ARM_GIC
++	select ARM_ARCH_TIMER if !HOSTED
++	select ARM_GIC if !HOSTED
+ 	select AUDIT_ARCH_COMPAT_GENERIC
+-	select ARM_GIC_V2M if PCI
+-	select ARM_GIC_V3
+-	select ARM_GIC_V3_ITS if PCI
+-	select ARM_GIC_V5
+-	select ARM_PSCI_FW
++	select ARM_GIC_V2M if PCI && !HOSTED
++	select ARM_GIC_V3 if !HOSTED
++	select ARM_GIC_V3_ITS if PCI && !HOSTED
++	select ARM_GIC_V5 if !HOSTED
++	select ARM_PSCI_FW if !HOSTED
+ 	select BUILDTIME_TABLE_SORT
+ 	select CLONE_BACKWARDS
+-	select COMMON_CLK
++	select COMMON_CLK if !HOSTED
+ 	select CPU_PM if (SUSPEND || CPU_IDLE)
+ 	select CPUMASK_OFFSTACK if NR_CPUS > 256
+ 	select DCACHE_WORD_ACCESS
+@@ -132,7 +132,7 @@
+ 	select GENERIC_IDLE_POLL_SETUP
+ 	select GENERIC_IOREMAP
+ 	select GENERIC_IRQ_ENTRY
+-	select GENERIC_IRQ_IPI
++	select GENERIC_IRQ_IPI if SMP
+ 	select GENERIC_IRQ_KEXEC_CLEAR_VM_FORWARD
+ 	select GENERIC_IRQ_PROBE
+ 	select GENERIC_IRQ_SHOW
+@@ -360,6 +360,7 @@
+ 
+ config KERNEL_MODE_NEON
+ 	def_bool y
++	depends on !HOSTED
+ 
+ config FIX_EARLYCON_MEM
+ 	def_bool y
+@@ -1703,8 +1704,10 @@
+ 
+ config NR_CPUS
+ 	int "Maximum number of CPUs (2-4096)"
+-	range 2 4096
++	range 2 4096 if !HOSTED
++	range 2 2 if HOSTED
+ 	default "512"
++	default "2" if HOSTED
+ 
+ config HOTPLUG_CPU
+ 	bool "Support for hot-pluggable CPUs"
+@@ -1891,7 +1894,7 @@
+ 
+ menuconfig COMPAT
+ 	bool "Kernel support for 32-bit EL0"
+-	depends on ARM64_4K_PAGES || EXPERT
++	depends on !HOSTED && (ARM64_4K_PAGES || EXPERT)
+ 	select HAVE_UID16
+ 	select OLD_SIGSUSPEND3
+ 	select COMPAT_OLD_SIGACTION

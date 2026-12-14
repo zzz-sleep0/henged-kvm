@@ -1,0 +1,30 @@
+diff --git a/arch/arm64/kernel/hosted.c b/arch/arm64/kernel/hosted.c
+--- a/arch/arm64/kernel/hosted.c
++++ b/arch/arm64/kernel/hosted.c
+@@ -25,6 +25,7 @@
+ #include <linux/init.h>
+ #include <linux/kernel.h>
+ #include <linux/processor.h>
++#include <linux/psci.h>
+ #include <linux/types.h>
+ 
+ #include <asm/barrier.h>
+@@ -222,3 +223,18 @@
+ 	hosted_call(HOSTED_CALL_RESET, reason, 0, 0);
+ 	hosted_fail(reason);
+ }
++
++/*
++ * The hosted profile compiles out firmware/PSCI discovery.  A few arm64
++ * core files still reference the symbols unconditionally; keep them
++ * fail-closed with empty stubs instead of linking the SMC/HVC firmware
++ * drivers back in.
++ */
++#if IS_ENABLED(CONFIG_HOSTED) && !IS_ENABLED(CONFIG_HAVE_ARM_SMCCC_DISCOVERY)
++bool smccc_trng_available;
++void kvm_arm_target_impl_cpu_init(void) { }
++#endif
++
++#if IS_ENABLED(CONFIG_HOSTED) && !IS_ENABLED(CONFIG_ARM_PSCI_FW)
++struct psci_operations psci_ops;
++#endif

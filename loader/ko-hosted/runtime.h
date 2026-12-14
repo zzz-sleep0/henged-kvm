@@ -1,0 +1,23 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+#ifndef HOSTED_RUNTIME_H
+#define HOSTED_RUNTIME_H
+
+#include <linux/types.h>
+
+/*
+ * Tiny self-contained probe runtime: build a private guest page table for
+ * the shared switch page and a one-page HELLO/EXIT program, enter it once
+ * and return to the host.  This is the first KO-side vertical slice; it does
+ * not consume the Linux image yet.
+ */
+bool hosted_stopping(void);
+#include <linux/firmware.h>
+#include "../../abi/hosted-memory.h"
+
+int hosted_probe(bool dry);
+int hosted_linux_probe(bool dry, const struct hosted_map *ram,
+		       const struct firmware *image,
+		       const struct firmware *symbols);
+const char *hosted_probe_detail(void);
+
+#endif /* HOSTED_RUNTIME_H */

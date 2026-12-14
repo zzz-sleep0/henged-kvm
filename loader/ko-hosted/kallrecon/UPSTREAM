@@ -1,0 +1,7 @@
+Vendored from Dere3046/KallRecon
+  https://github.com/Dere3046/KallRecon.git
+  commit 60df897 ("fix style")
+License: GPL-2.0-only (see file headers)
+Only lib/ core files are vendored; src/main.c and src/verify.c (the
+standalone probe and kprobe self-test) are intentionally not included.
+The hosted_guest module owns module_init/module_exit and all ABI types.

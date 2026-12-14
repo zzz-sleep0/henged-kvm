@@ -4,11 +4,13 @@
 #include <crypto/sha2.h>
 #include <linux/cpu.h>
 #include <linux/device.h>
+#include <linux/file.h>
 #include <linux/firmware.h>
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/sizes.h>
+#include <linux/string.h>
 #include <linux/vmalloc.h>
 #include <linux/workqueue.h>
 #include <asm/pgtable-hwdef.h>
@@ -16,8 +18,12 @@
 #include <asm/sysreg.h>
 
 #include "hosted-abi.h"
+#include "ledger.h"
+#include "runtime.h"
+#include "symbols.h"
 
 static bool stopping(void);
+static void set_diagnostic(const char *stage, const char *file, const char *detail);
 
 #include "ram.h"
 #include "control.h"
@@ -29,24 +35,29 @@ MODULE_PARM_DESC(ram_mib, "Total guest MiB for populate, including 128 MiB of bo
 static_assert(sizeof(struct hosted_ledger_rec) == 56);
 static_assert(sizeof(struct hosted_ledger_hdr) == 32);
 
-struct guest_file {
-	char name[32];
-	size_t size;
-	u8 digest[SHA256_DIGEST_SIZE];
-};
-
 /* Fixed layout lets the packaging step check the actual linked records. */
 static_assert(sizeof(struct guest_file) == 72);
+static_assert(SHA256_DIGEST_SIZE == 32);
 static const struct guest_file files[] __used __section(".hosted_files") = {
 #include "guest-files.h"
 };
 static_assert(ARRAY_SIZE(files) == GUEST_FILE_COUNT);
 
-static const char * const phases[] = { "idle", "queued", "running", "stopping", "done" };
+static const char * const phases[] = { "idle", "queued", "running", "stopping", "done", "uploading" };
+static size_t upload_size;
 static struct device *host;
 static struct workqueue_struct *worker;
 static DEFINE_MUTEX(lock);
 static struct preflight_state state;
+
+static void set_diagnostic(const char *stage, const char *file, const char *detail)
+{
+	mutex_lock(&lock);
+	strscpy(state.stage, stage, sizeof(state.stage));
+	strscpy(state.file, file ?: "-", sizeof(state.file));
+	strscpy(state.detail, detail, sizeof(state.detail));
+	mutex_unlock(&lock);
+}
 
 /* Inspect the actual worker CPU without modifying host translation state. */
 static int check_host(void)
@@ -56,20 +67,48 @@ static int check_host(void)
 	const u64 tcr = TCR_TxSZ(39) | TCR_TG0_4K | TCR_TG1_4K;
 	const u64 caches = SCTLR_ELx_M | SCTLR_ELx_C | SCTLR_ELx_I;
 	u64 freq;
+	const char *reason = "unknown";
 	int rc = -EOPNOTSUPP;
 
 	preempt_disable();
-	if (smp_processor_id() != 0 || read_sysreg(CurrentEL) != CurrentEL_EL1)
+	if (smp_processor_id() != 0) {
+		reason = "worker-not-cpu0";
 		goto out;
+	}
+	if (read_sysreg(CurrentEL) != CurrentEL_EL1) {
+		reason = "not-el1";
+		goto out;
+	}
 	freq = read_sysreg(cntfrq_el0);
-	if (PAGE_SIZE != SZ_4K || VA_BITS != 39 || !freq || freq > U32_MAX ||
-	    (read_sysreg(tcr_el1) & mask) != tcr ||
-	    (read_sysreg(mair_el1) & 0xff) != 0xff ||
-	    (read_sysreg(sctlr_el1) & (caches | SCTLR_ELx_WXN | SCTLR_ELx_EE)) != caches)
+	if (PAGE_SIZE != SZ_4K) {
+		reason = "page-size-not-4k";
 		goto out;
+	}
+	if (VA_BITS != 39) {
+		reason = "va-bits-not-39";
+		goto out;
+	}
+	if (!freq || freq > U32_MAX) {
+		reason = "counter-frequency";
+		goto out;
+	}
+	if ((read_sysreg(tcr_el1) & mask) != tcr) {
+		reason = "tcr-mismatch";
+		goto out;
+	}
+	if ((read_sysreg(mair_el1) & 0xff) != 0xff) {
+		reason = "mair-mismatch";
+		goto out;
+	}
+	if ((read_sysreg(sctlr_el1) & (caches | SCTLR_ELx_WXN | SCTLR_ELx_EE)) != caches) {
+		reason = "sctlr-mismatch";
+		goto out;
+	}
 	rc = 0;
 out:
 	preempt_enable();
+	if (rc)
+		set_diagnostic("host-check", NULL, reason);
 	return rc;
 }
 
@@ -83,52 +122,74 @@ static bool stopping(void)
 	return stop;
 }
 
-/* Only transfer ownership of bytes that passed the complete digest check. */
-static int verify_file(const struct guest_file *file, const struct firmware **keep)
+bool hosted_stopping(void)
 {
-	const struct firmware *fw;
+	return stopping();
+}
+
+/* Only transfer ownership of bytes that passed the complete digest check. */
+static int verify_file(const struct guest_file *file, const struct firmware *uploaded,
+		       const struct firmware **keep)
+{
+	const struct firmware *fw = uploaded;
+	const char *source = uploaded ? "upload" : "firmware";
 	struct crypto_shash *tfm;
 	SHASH_DESC_ON_STACK(desc, tfm);
 	u8 digest[SHA256_DIGEST_SIZE];
 	size_t pos, len;
 	int rc;
 
-	rc = request_firmware_direct(&fw, file->name, host);
-	if (rc)
-		return rc;
+	if (!uploaded) {
+		rc = request_firmware_direct(&fw, file->name, host);
+		if (rc) {
+			set_diagnostic(source, file->name, "request-failed");
+			return rc;
+		}
+	}
 	if (fw->size != file->size) {
 		rc = -EBADMSG;
+		set_diagnostic(source, file->name, "size-mismatch");
 		goto out;
 	}
 	tfm = crypto_alloc_shash("sha256", 0, 0);
 	if (IS_ERR(tfm)) {
 		rc = PTR_ERR(tfm);
+		set_diagnostic("sha256", file->name, "allocate-failed");
 		goto out;
 	}
 	desc->tfm = tfm;
 	rc = crypto_shash_init(desc);
-	if (rc)
+	if (rc) {
+		set_diagnostic("sha256", file->name, "init-failed");
 		goto free_hash;
+	}
 	for (pos = 0; pos < fw->size; pos += len) {
 		if (stopping()) {
 			rc = -ECANCELED;
+			set_diagnostic("sha256", file->name, "cancelled");
 			goto free_hash;
 		}
 		len = min_t(size_t, SZ_64K, fw->size - pos);
 		rc = crypto_shash_update(desc, fw->data + pos, len);
-		if (rc)
+		if (rc) {
+			set_diagnostic("sha256", file->name, "update-failed");
 			goto free_hash;
+		}
 		cond_resched();
 	}
 	rc = crypto_shash_final(desc, digest);
-	if (!rc && memcmp(digest, file->digest, sizeof(digest)))
+	if (rc) {
+		set_diagnostic("sha256", file->name, "final-failed");
+	} else if (memcmp(digest, file->digest, sizeof(digest))) {
 		rc = -EBADMSG;
+		set_diagnostic(source, file->name, "sha256-mismatch");
+	}
 free_hash:
 	crypto_free_shash(tfm);
 out:
 	if (!rc && keep)
 		*keep = fw;
-	else
+	else if (!uploaded)
 		release_firmware(fw);
 	return rc;
 }
@@ -141,22 +202,45 @@ static void preflight(struct work_struct *work)
 	int rc = -ECANCELED;
 
 	mutex_lock(&lock);
+	take_upload(&state, &pending);
 	if (cancelled(&state))
 		goto done;
 	state.phase = RUNNING;
 	op = state.op;
+	strscpy(state.stage, "starting", sizeof(state.stage));
+	strscpy(state.file, "-", sizeof(state.file));
+	strscpy(state.detail, "in-progress", sizeof(state.detail));
 	mutex_unlock(&lock);
 
+	set_diagnostic("host-check", NULL, "in-progress");
 	rc = check_host();
 	if (!rc && op == OP_POPULATE) {
 		/* release is excluded until finish(), including during shutdown. */
+		set_diagnostic("populate", NULL, "in-progress");
 		rc = guest_populate(&pending.ram, &state.staged, ram_mib,
 				    HOSTED_DTB_REG_OFFSET);
 	}
+	if (!rc && (op == OP_DRY || op == OP_RUN)) {
+		set_diagnostic("probe", NULL, "in-progress");
+		rc = hosted_probe(op == OP_DRY);
+		if (rc)
+			set_diagnostic("probe", NULL, hosted_probe_detail());
+	}
+	if (!rc && (op == OP_LINUX_DRY || op == OP_LINUX_RUN)) {
+		set_diagnostic("linux-probe", NULL, "in-progress");
+		rc = hosted_linux_probe(op == OP_LINUX_DRY, &state.staged.ram,
+					state.staged.refs[GUEST_IMAGE],
+					state.staged.refs[GUEST_SYMBOLS]);
+		if (rc)
+			set_diagnostic("linux-probe", NULL, hosted_probe_detail());
+	}
 	for (i = 0; (op == OP_VERIFY || op == OP_STAGE) && !rc && i < ARRAY_SIZE(files); i++) {
+		const struct firmware *view = pending.upload ? &pending.upload->views[i] : NULL;
+
 		if (stopping())
 			break;
-		rc = verify_file(&files[i], op == OP_STAGE ? &pending.refs[i] : NULL);
+		set_diagnostic(view ? "upload" : "firmware", files[i].name, "in-progress");
+		rc = verify_file(&files[i], view, op == OP_STAGE ? &pending.refs[i] : NULL);
 		if (!rc) {
 			mutex_lock(&lock);
 			state.verified++;
@@ -166,6 +250,22 @@ static void preflight(struct work_struct *work)
 	mutex_lock(&lock);
 done:
 	finish(&state, &pending, rc);
+	if (state.rc == -ECANCELED) {
+		strscpy(state.stage, "cancelled", sizeof(state.stage));
+		strscpy(state.file, "-", sizeof(state.file));
+		strscpy(state.detail, "request-cancelled", sizeof(state.detail));
+	} else if (!state.rc) {
+		strscpy(state.stage, "complete", sizeof(state.stage));
+		strscpy(state.file, "-", sizeof(state.file));
+		strscpy(state.detail, "ok", sizeof(state.detail));
+	}
+	if (state.rc)
+		dev_err(host, "op=%s failed rc=%d stage=%s file=%s detail=%s\n",
+			operations[state.op], state.rc, state.stage, state.file, state.detail);
+	else
+		dev_info(host, "op=%s complete verified=%u staged=%u ram_pages=%u\n",
+			 operations[state.op], state.verified, !!state.staged.refs[0],
+			 state.staged.ram.count);
 	mutex_unlock(&lock);
 }
 static DECLARE_WORK(request, preflight);
@@ -176,12 +276,26 @@ static ssize_t status_show(struct device *dev, struct device_attribute *attr, ch
 	ssize_t n;
 
 	mutex_lock(&lock);
-	n = sysfs_emit(buf, "mode=preflight state=%s op=%s rc=%d verified=%u staged=%u "
-		       "ram_mib=%llu pages_4k=%u index_bytes=%zu\n",
-		       phases[state.phase], operations[state.op], state.rc, state.verified,
-		       !!state.staged.refs[0], ram->count * HOSTED_PAGE_SIZE >> 20,
-		       ram->count,
-		       ram->capacity * sizeof(*ram->g2h) + ram->slots * sizeof(*ram->h2g));
+	{
+		const struct hosted_symbol_state *syms = hosted_symbols_state();
+
+		n = sysfs_emit(buf, "mode=preflight state=%s op=%s rc=%d verified=%u staged=%u "
+			       "ram_mib=%llu pages_4k=%u index_bytes=%zu "
+			       "received=%zu expected=%zu stage=%s file=%s detail=%s "
+			       "sym_ready=%u sym_layout=%d sym_count=%u sym_fail=%d "
+			       "calls=%llu refused=%llu\n",
+			       phases[state.phase], operations[state.op], state.rc, state.verified,
+			       !!state.staged.refs[0], ram->count * HOSTED_PAGE_SIZE >> 20,
+			       ram->count,
+			       ram->capacity * sizeof(*ram->g2h) + ram->slots * sizeof(*ram->h2g),
+			       state.incoming ? state.incoming->received : 0, upload_size,
+			       state.stage[0] ? state.stage : "-",
+			       state.file[0] ? state.file : "-",
+			       state.detail[0] ? state.detail : "-",
+			       syms->ready, syms->layout, syms->count, syms->fail,
+			       (unsigned long long)hosted_ledger_calls(),
+			       (unsigned long long)hosted_ledger_refusals());
+	}
 	mutex_unlock(&lock);
 	return n;
 }
@@ -207,6 +321,25 @@ static ssize_t control_store(struct device *dev, struct device_attribute *attr,
 
 	mutex_lock(&lock);
 	rc = submit(&state, buf, count, enqueue_preflight);
+	if (rc) {
+		dev_err(host, "control rejected rc=%d bytes=%zu\n", rc, count);
+	} else if (state.phase == QUEUED) {
+		strscpy(state.stage, "queued", sizeof(state.stage));
+		strscpy(state.file, "-", sizeof(state.file));
+		strscpy(state.detail, "accepted", sizeof(state.detail));
+	} else if (state.phase == STOPPING) {
+		strscpy(state.stage, "stopping", sizeof(state.stage));
+		strscpy(state.file, "-", sizeof(state.file));
+		strscpy(state.detail, "cancellation-requested", sizeof(state.detail));
+	} else if (state.op == OP_UPLOAD) {
+		strscpy(state.stage, "cancelled", sizeof(state.stage));
+		strscpy(state.file, "-", sizeof(state.file));
+		strscpy(state.detail, "upload-cancelled", sizeof(state.detail));
+	} else if (state.op == OP_RELEASE) {
+		strscpy(state.stage, "release", sizeof(state.stage));
+		strscpy(state.file, "-", sizeof(state.file));
+		strscpy(state.detail, "complete", sizeof(state.detail));
+	}
 	mutex_unlock(&lock);
 	if (rc)
 		return rc;
@@ -214,21 +347,58 @@ static ssize_t control_store(struct device *dev, struct device_attribute *attr,
 }
 static DEVICE_ATTR_WO(control);
 
+/* Leave i_size at zero so sysfs cannot silently truncate a write at EOF. */
+static ssize_t upload_write(struct file *writer, struct kobject *kobj,
+			    struct bin_attribute *attr, char *buf, loff_t pos, size_t count)
+{
+	int rc;
+
+	mutex_lock(&lock);
+	rc = upload_chunk(&state, writer, files, upload_size, buf, pos, count);
+	if (!rc && (!pos || state.incoming->received == upload_size)) {
+		strscpy(state.stage, "upload", sizeof(state.stage));
+		strscpy(state.file, "-", sizeof(state.file));
+		strscpy(state.detail, state.incoming->received == upload_size ?
+			"ready-for-verification" : "receiving", sizeof(state.detail));
+	}
+	mutex_unlock(&lock);
+	if (rc)
+		return rc;
+	return count;
+}
+static BIN_ATTR_WO(upload, 0);
+
+static struct bin_attribute *hosted_bin_attrs[] = {
+	&bin_attr_upload,
+	NULL,
+};
+
 static struct attribute *hosted_attrs[] = {
 	&dev_attr_status.attr,
 	&dev_attr_control.attr,
 	NULL,
 };
-static const struct attribute_group hosted_group = { .attrs = hosted_attrs };
+static const struct attribute_group hosted_group = {
+	.attrs = hosted_attrs,
+	.bin_attrs = hosted_bin_attrs,
+};
 
 static int __init hosted_init(void)
 {
 	int rc;
 
+	/* Bound the sum and allocation before publishing the upload interface. */
+	if (!files[GUEST_IMAGE].size || files[GUEST_IMAGE].size > GUEST_SYMBOLS_OFF - GUEST_IMAGE_OFF ||
+	    !files[GUEST_SYMBOLS].size || files[GUEST_SYMBOLS].size > GUEST_TABLES_OFF - GUEST_SYMBOLS_OFF ||
+	    !files[GUEST_DTB].size || files[GUEST_DTB].size > GUEST_IMAGE_OFF - GUEST_DTB_OFF)
+		return -EINVAL;
+	upload_size = files[GUEST_IMAGE].size + files[GUEST_SYMBOLS].size + files[GUEST_DTB].size;
 	if (ram_mib < GUEST_MIN_MIB || ram_mib > GUEST_MAX_MIB)
 		return -EINVAL;
 	if (!IS_ENABLED(CONFIG_SYSFS) || !IS_ENABLED(CONFIG_FW_LOADER))
 		return -EOPNOTSUPP;
+	hosted_symbols_init();
+	hosted_ledger_reset();
 	host = root_device_register(KBUILD_MODNAME);
 	if (IS_ERR(host))
 		return PTR_ERR(host);
@@ -254,6 +424,7 @@ static void __exit hosted_exit(void)
 	/* Drain sysfs callbacks before flushing the private queue. */
 	sysfs_remove_group(&host->kobj, &hosted_group);
 	destroy_workqueue(worker);
+	discard_upload(state.incoming);
 	drop_files(&state.staged);
 	root_device_unregister(host);
 }

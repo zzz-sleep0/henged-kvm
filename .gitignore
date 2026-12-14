@@ -12,3 +12,5 @@
 /loader/ko-hosted/guest.dtb
 
 /bundle/
+/loader/ko-hosted/kallrecon/*.o
+/loader/ko-hosted/kallrecon/.*.cmd

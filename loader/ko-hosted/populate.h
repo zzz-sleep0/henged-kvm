@@ -55,27 +55,45 @@ static int guest_populate(struct hosted_map *map, const struct guest_files *stag
 	unsigned long long reg[2];
 	int rc;
 
-	if (mib < GUEST_MIN_MIB || mib > GUEST_MAX_MIB)
+	if (mib < GUEST_MIN_MIB || mib > GUEST_MAX_MIB) {
+		set_diagnostic("populate", NULL, "ram-size-out-of-range");
 		return -EINVAL;
+	}
 	if (!dtb || !image || !symbols || !dtb->data || !image->data || !symbols->data ||
 	    !image->size || image->size > GUEST_SYMBOLS_OFF - GUEST_IMAGE_OFF ||
 	    !symbols->size || symbols->size > GUEST_TABLES_OFF - GUEST_SYMBOLS_OFF ||
 	    dtb->size > GUEST_IMAGE_OFF - GUEST_DTB_OFF || reg_offset < 40 || reg_offset % 4 ||
 	    reg_offset > dtb->size || dtb->size - reg_offset < sizeof(reg) ||
-	    memcmp(dtb->data + reg_offset, (unsigned char[16]){}, sizeof(reg)))
+	    memcmp(dtb->data + reg_offset, (unsigned char[16]){}, sizeof(reg))) {
+		set_diagnostic("populate", NULL, "guest-file-layout-invalid");
 		return -EBADMSG;
+	}
+	set_diagnostic("populate", NULL, "memory-allocation");
 	rc = guest_ram_alloc(map, size >> HOSTED_PAGE_SHIFT);
-	if (rc)
+	if (rc) {
+		set_diagnostic("populate", NULL, "allocation-failed");
 		return rc;
+	}
 	reg[0] = cpu_to_be64(map->base + GUEST_RAM_OFF);
 	reg[1] = cpu_to_be64(size - GUEST_RAM_OFF);
+	set_diagnostic("populate-copy", "guest.dtb", "in-progress");
 	rc = guest_copy(map, GUEST_DTB_OFF, dtb->data, dtb->size);
 	if (!rc)
 		rc = guest_copy(map, GUEST_DTB_OFF + reg_offset, (unsigned char *)reg, sizeof(reg));
-	if (!rc)
+	if (rc)
+		set_diagnostic("populate-copy", "guest.dtb", "copy-failed");
+	if (!rc) {
+		set_diagnostic("populate-copy", "Image", "in-progress");
 		rc = guest_copy(map, GUEST_IMAGE_OFF, image->data, image->size);
-	if (!rc)
+		if (rc)
+			set_diagnostic("populate-copy", "Image", "copy-failed");
+	}
+	if (!rc) {
+		set_diagnostic("populate-copy", "System.map", "in-progress");
 		rc = guest_copy(map, GUEST_SYMBOLS_OFF, symbols->data, symbols->size);
+		if (rc)
+			set_diagnostic("populate-copy", "System.map", "copy-failed");
+	}
 	if (rc)
 		guest_ram_release(map);
 	return rc;

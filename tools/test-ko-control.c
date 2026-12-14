@@ -5,11 +5,48 @@
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
 
 #include "../abi/hosted-memory.h"
 
-struct firmware { unsigned int id; };
-static const struct firmware inputs[] = { { 0 }, { 1 }, { 2 } };
+struct firmware { unsigned int id; size_t size; const unsigned char *data; };
+static const struct firmware inputs[] = { { .id = 0 }, { .id = 1 }, { .id = 2 } };
+struct file { unsigned int refs; };
+static bool low_memory, fail_alloc;
+static void *allocation;
+
+static struct file *get_file(struct file *file)
+{
+	assert(!file->refs++);
+	return file;
+}
+
+static void fput(struct file *file)
+{
+	assert(file->refs-- == 1);
+}
+
+static void *vzalloc(size_t n)
+{
+	assert(!allocation);
+	if (fail_alloc)
+		return NULL;
+	return allocation = calloc(1, n);
+}
+
+static void vfree(void *p)
+{
+	assert(p && p == allocation);
+	free(p);
+	allocation = NULL;
+}
+
+static bool guest_has_room(unsigned int pages)
+{
+	assert(pages == 1);
+	return !low_memory;
+}
+
 static unsigned int held;
 static int queue_rc;
 
@@ -170,6 +207,96 @@ static void test_populate(bool unload)
 		assert(!state.staged.refs[i]);
 }
 
+static const struct guest_file files[] = { { .size = 4 }, { .size = 3 }, { .size = 2 } };
+#define chunk(f, pos, str) upload_chunk(&state, &f, files, 9, str, pos, sizeof(str) - 1)
+
+static void test_upload(void)
+{
+	struct preflight_state state = {};
+	struct guest_files pending = {};
+	struct file first = {}, other = {};
+	unsigned int i;
+
+	assert(chunk(first, -1, "a") == -EINVAL);
+	assert(chunk(first, 1, "a") == -EINVAL);
+	assert(chunk(first, 0, "0123456789") == -EFBIG);
+	assert(chunk(first, 0, "") == -EINVAL);
+	low_memory = true;
+	assert(chunk(first, 0, "x") == -ENOMEM);
+	low_memory = false;
+	fail_alloc = true;
+	assert(chunk(first, 0, "x") == -ENOMEM);
+	fail_alloc = false;
+	assert(!allocation && !first.refs && state.phase == IDLE);
+	assert(!chunk(first, 0, "abc"));
+	assert(state.phase == UPLOADING && state.op == OP_UPLOAD && first.refs == 1);
+	assert(command("stage") == -ENODATA && command("verify") == -ENODATA);
+	assert(command("check") == -EBUSY && command("populate") == -EBUSY);
+	assert(chunk(other, 0, "x") == -EBUSY && chunk(other, 3, "x") == -EBUSY);
+	assert(chunk(first, 0, "x") == -EINVAL && chunk(first, 4, "x") == -EINVAL);
+	assert(chunk(first, 3, "defghij") == -EFBIG && state.incoming->received == 3);
+	assert(!chunk(first, 3, "defghi") && state.incoming->received == 9);
+	assert(chunk(first, 9, "x") == -EFBIG);
+	queue_rc = -ENODEV;
+	assert(command("stage") == -ENODEV && state.phase == UPLOADING);
+	queue_rc = 0;
+	assert(!command("stage"));
+	assert(chunk(first, 9, "x") == -EBUSY);
+	take_upload(&state, &pending);
+	assert(!first.refs && !other.refs && !state.incoming && pending.upload);
+	state.phase = RUNNING;
+	for (i = 0; i < GUEST_FILE_COUNT; i++) {
+		pending.refs[i] = &pending.upload->views[i];
+		assert(pending.refs[i]->size == files[i].size);
+	}
+	finish(&state, &pending, 0);
+	assert(!state.rc && !pending.upload && state.staged.upload == allocation);
+	assert(!memcmp(state.staged.refs[0]->data, "abcd", 4));
+	assert(!memcmp(state.staged.refs[1]->data, "efg", 3));
+	assert(!memcmp(state.staged.refs[2]->data, "hi", 2));
+	assert(chunk(first, 0, "x") == -EALREADY);
+	assert(!command("release") && !allocation);
+
+	for (i = 0; i < 3; i++) {
+		assert(!chunk(first, 0, "abcdefghi"));
+		assert(!submit(&state, i ? "stage" : "verify", i ? 5 : 6, enqueue));
+		if (i == 1)
+			assert(!command("stop"));
+		take_upload(&state, &pending);
+		if (i == 2)
+			pending.refs[0] = &pending.upload->views[0];
+		finish(&state, &pending, i == 2 ? -EBADMSG : 0);
+		assert(state.rc == (i == 2 ? -EBADMSG : i ? -ECANCELED : 0));
+		assert(!allocation && !first.refs && !state.staged.refs[0]);
+	}
+	assert(!chunk(first, 0, "x") && !command("release"));
+	assert(!first.refs && !allocation && !state.incoming);
+	assert(!chunk(first, 0, "x") && !command("stop"));
+	assert(state.rc == -ECANCELED && !first.refs && !allocation && !state.incoming);
+	assert(!chunk(other, 0, "x"));
+	state.closing = true;
+	assert(chunk(other, 1, "y") == -ESHUTDOWN);
+	discard_upload(state.incoming);
+	assert(!other.refs && !allocation && !held);
+}
+
+
+static void test_probe_commands(void)
+{
+	struct preflight_state state = {};
+	struct guest_files pending = {};
+
+	queue_rc = 0;
+	assert(command("linux run") == -ENODATA && command("linux") == -ENODATA);
+	assert(!command("dry") && state.op == OP_DRY && state.phase == QUEUED);
+	assert(command("run") == -EBUSY);
+	finish(&state, &pending, 0);
+	assert(state.phase == DONE && !state.rc && state.op == OP_DRY);
+	assert(!command("run") && state.op == OP_RUN && state.phase == QUEUED);
+	finish(&state, &pending, 0);
+	assert(state.phase == DONE && !state.rc && state.op == OP_RUN);
+}
+
 int main(void)
 {
 	struct preflight_state state = {};
@@ -179,8 +306,9 @@ int main(void)
 	assert(command("") == -EINVAL);
 	assert(command("check\0bad") == -EINVAL);
 	assert(command("check\n\n") == -EINVAL);
-	assert(command("linux run") == -EOPNOTSUPP);
-	assert(command("dry") == -EOPNOTSUPP);
+	assert(command("linux run") == -ENODATA);
+	assert(command("linux dry") == -ENODATA);
+	assert(command("linux") == -ENODATA);
 	assert(command("stop") == -EALREADY);
 	assert(command("release") == -EALREADY);
 	queue_rc = -ENODEV;
@@ -234,8 +362,10 @@ int main(void)
 	assert(!held && state.rc == -ECANCELED);
 	assert(command("check") == -ESHUTDOWN);
 	test_shutdown_after_stage();
+	test_probe_commands();
+	test_upload();
 	test_populate(false);
 	test_populate(true);
-	puts("PASS KO commands, admission, cancellation, staging, RAM population, release and shutdown");
+	puts("PASS KO commands, admission, upload, cancellation, staging, RAM population, release and shutdown");
 	return 0;
 }

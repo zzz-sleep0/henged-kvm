@@ -2,16 +2,17 @@
 KDIR ?= /lib/modules/$(shell uname -r)/build
 LLVM ?= -18
 GUEST_DIR ?=
-GKI_DIRS ?= $(patsubst %/abi_gki_aarch64.stg,%,$(wildcard $(KDIR)/source/android/abi_gki_aarch64.stg))
+GKI_DIRS ?= $(wildcard $(KDIR)/gki-abi/gki-*)
+MODPOST ?= $(if $(wildcard $(KDIR)/scripts/mod/modpost-checked),scripts/mod/modpost-checked,scripts/mod/modpost)
 PYTHON ?= python3
-TEST_CC ?= clang$(LLVM)
+TEST_CC ?= $(if $(filter 1,$(LLVM)),clang,clang$(LLVM))
 ROOT := $(abspath ../..)
 MODULE := $(CURDIR)/hosted_guest.ko
-BUILD := $(MAKE) -C "$(abspath $(KDIR))" M="$(CURDIR)" ARCH=arm64 LLVM="$(LLVM)"
+BUILD := $(MAKE) -C "$(abspath $(KDIR))" M="$(CURDIR)" ARCH=arm64 LLVM="$(LLVM)" MODPOST="$(MODPOST)"
 BUNDLE_DIR ?= $(ROOT)/bundle
 PAIR = $(PYTHON) $(ROOT)/scripts/bundle-ko.py "$(MODULE)" "$(GUEST_DIR)" guest.dtb
 
-.PHONY: all modules check clean prepare bundle test-control test-memory test-ram
+.PHONY: all modules check clean prepare bundle test-control test-memory test-ram test-populate
 all: modules
 
 # The companion guest must already be built and pass the layout checks.
@@ -28,13 +29,13 @@ modules: prepare
 	$(PYTHON) $(ROOT)/tools/check-ko.py "$(MODULE)" "$(KDIR)" $(addprefix --gki ,$(GKI_DIRS))
 	$(PAIR)
 
-test-control test-memory test-ram:
+test-control test-memory test-ram test-populate:
 	@set -e; tmp=$$(mktemp -d); trap 'rm -f "$$tmp/test"; rmdir "$$tmp"' EXIT; \
 		$(TEST_CC) -std=gnu11 -O2 -Wall -Wextra -Werror \
 			$(ROOT)/tools/$(subst -,-ko-,$@).c -o "$$tmp/test"; \
 		"$$tmp/test"
 
-check: modules test-control test-memory test-ram
+check: modules test-control test-memory test-ram test-populate
 	$(PYTHON) $(ROOT)/scripts/test-hosted-dtb.py guest.dtb
 	$(PYTHON) $(ROOT)/scripts/test-prepare-ko.py "$(GUEST_DIR)" guest.dtb
 	$(PYTHON) $(ROOT)/tools/test-check-ko.py "$(MODULE)" "$(KDIR)"
