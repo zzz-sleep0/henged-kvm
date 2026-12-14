@@ -100,7 +100,7 @@ def main():
     check_switch(gtest, switch)
 
     abi = abi_macros(args.root / "abi/hosted-abi.h")
-    for name, value in (("HOSTED_CALL_FAIL", "25"), ("HOSTED_CALL_LAST", "26")):
+    for name, value in (("HOSTED_CALL_FAIL", "25"), ("HOSTED_CALL_LAST", "28")):
         if abi.get(name) != value:
             sys.exit(f"ABI must define {name}={value}")
     if args.linux:

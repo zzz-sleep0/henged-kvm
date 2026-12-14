@@ -74,7 +74,8 @@
 #define HOSTED_CALL_MEMORY		23	/* arg0 = bytes, arg1 = flags  */
 #define HOSTED_CALL_RESET		24	/* arg0 = reason               */
 #define HOSTED_CALL_FAIL		25	/* arg0 = reason, never returns */
-#define HOSTED_CALL_LAST		26
+#define HOSTED_CALL_HOST_IRQ		27	/* physical IRQ service trap    */
+#define HOSTED_CALL_LAST		28
 
 /* Status codes returned in x0.  Negative values mean the loader recorded the
  * request and refused it; the guest must treat the facility as unavailable

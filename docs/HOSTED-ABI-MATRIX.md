@@ -24,11 +24,12 @@ The control interface submits work separately under RCU.
 | 23 | MEMORY | Bytes and flags | EPERM |
 | 24 | RESET | Reboot or poweroff | End the guest, leave the phone running |
 | 25 | FAIL | Fatal reason | Unwind to the worker without resuming the guest |
+| 27 | HOST_IRQ | Physical IRQ trap | Guest IRQ entry hands a host IRQ to the loader; the loader services it and may stop the guest |
 | 0xffff | EXIT_OLD | Legacy reason | Terminal probe exit |
 
 ## Return values and timing
 
-IDs 0 through 6 and 0xffff are stable. LAST is 26. Unknown calls return
+IDs 0 through 6 and 0xffff are stable. LAST is 28. Unknown calls return
 HOSTED_ENOSYS. The negative codes in the ABI are distinct from Linux errno.
 Each call records its signed return value once. Positive payloads count as
 success. A failure report accepted by the worker can have a zero ABI result

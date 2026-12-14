@@ -1,0 +1,106 @@
+diff --git a/arch/arm64/include/asm/hosted.h b/arch/arm64/include/asm/hosted.h
+index 7c95756..0f38794
+--- a/arch/arm64/include/asm/hosted.h
++++ b/arch/arm64/include/asm/hosted.h
+@@ -47,6 +47,8 @@ u64 hosted_time_freq(void);
+  * as "not available", never as "retry later".
+  */
+ long hosted_irq_set(bool enable);
++/* Physical IRQ handoff from the guest exception path to the loader. */
++void hosted_host_irq(void);
+ long hosted_timer_set(u64 ns_from_now);
+ long hosted_console(const char *buf, unsigned int len);
+ long hosted_smp_start(u64 cpu, u64 entry);
+diff --git a/arch/arm64/kernel/entry-common.c b/arch/arm64/kernel/entry-common.c
+index 4d30dbb..3ab9edc
+--- a/arch/arm64/kernel/entry-common.c
++++ b/arch/arm64/kernel/entry-common.c
+@@ -22,6 +22,7 @@
+ #include <asm/esr.h>
+ #include <asm/exception.h>
+ #include <asm/fpsimd.h>
++#include <asm/hosted.h>
+ #include <asm/irq_regs.h>
+ #include <asm/kprobes.h>
+ #include <asm/mmu.h>
+@@ -575,6 +576,11 @@ static __always_inline void __el1_irq(struct pt_regs *regs,
+ static void noinstr el1_interrupt(struct pt_regs *regs,
+ 				  void (*handler)(struct pt_regs *))
+ {
++	if (IS_ENABLED(CONFIG_HOSTED)) {
++		hosted_host_irq();
++		return;
++	}
++
+ 	if (!IS_ENABLED(CONFIG_HOSTED))
+ 		write_sysreg(DAIF_PROCCTX_NOIRQ, daif);
+ 
+@@ -880,6 +886,11 @@ asmlinkage void noinstr el0t_64_sync_handler(struct pt_regs *regs)
+ static void noinstr el0_interrupt(struct pt_regs *regs,
+ 				  void (*handler)(struct pt_regs *))
+ {
++	if (IS_ENABLED(CONFIG_HOSTED)) {
++		hosted_host_irq();
++		return;
++	}
++
+ 	arm64_enter_from_user_mode(regs);
+ 
+ 	if (!IS_ENABLED(CONFIG_HOSTED))
+diff --git a/arch/arm64/kernel/entry.S b/arch/arm64/kernel/entry.S
+index 58d470f..dc30e83
+--- a/arch/arm64/kernel/entry.S
++++ b/arch/arm64/kernel/entry.S
+@@ -430,10 +430,11 @@ alternative_else_nop_endif
+ 	.endif
+ 
+ #ifdef CONFIG_HOSTED
+-	/* Restore guest state in memory. ERET must keep IRQ/FIQ masked. */
++	/* Restore the logical guest mask; physical IRQs belong to the loader. */
+ 	and	x0, x22, #PSR_I_BIT
+ 	str_l	x0, hosted_irq_mask, x1
+-	orr	x22, x22, #(PSR_I_BIT | PSR_F_BIT)
++	bic	x22, x22, #PSR_I_BIT
++	orr	x22, x22, #PSR_F_BIT
+ #endif
+ 	msr	elr_el1, x21			// set up the return data
+ 	msr	spsr_el1, x22
+diff --git a/arch/arm64/kernel/hosted.c b/arch/arm64/kernel/hosted.c
+index bf542db..40fb2ec
+--- a/arch/arm64/kernel/hosted.c
++++ b/arch/arm64/kernel/hosted.c
+@@ -78,6 +78,20 @@ static noinline u64 hosted_call(u64 id, u64 a0, u64 a1, u64 a2)
+ 	return fn(id, a0, a1, a2);
+ }
+ 
++/*
++ * Physical interrupts are the loader's events, not the guest's.  The guest
++ * IRQ entry hands them back before touching its own interrupt bookkeeping;
++ * the loader services the host interrupt and either resumes this guest or
++ * unwinds it when a forced stop is pending.
++ */
++noinstr void hosted_host_irq(void)
++{
++	hosted_hc_fn fn = (hosted_hc_fn)READ_ONCE(hosted_hc_va);
++
++	if (fn)
++		fn(HOSTED_CALL_HOST_IRQ, 0, 0, 0);
++}
++
+ /* Keep the ABI refusal negative. The wire codes are private to this ABI. */
+ static long hosted_status(u64 rc)
+ {
+diff --git a/include/linux/hosted-abi.h b/include/linux/hosted-abi.h
+index dbaff77..5edefef
+--- a/include/linux/hosted-abi.h
++++ b/include/linux/hosted-abi.h
+@@ -74,7 +74,8 @@
+ #define HOSTED_CALL_MEMORY		23	/* arg0 = bytes, arg1 = flags  */
+ #define HOSTED_CALL_RESET		24	/* arg0 = reason               */
+ #define HOSTED_CALL_FAIL		25	/* arg0 = reason, never returns */
+-#define HOSTED_CALL_LAST		26
++#define HOSTED_CALL_HOST_IRQ		27	/* physical IRQ service trap    */
++#define HOSTED_CALL_LAST		28
+ 
+ /* Status codes returned in x0.  Negative values mean the loader recorded the
+  * request and refused it; the guest must treat the facility as unavailable
