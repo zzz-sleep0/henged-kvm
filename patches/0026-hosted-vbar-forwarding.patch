@@ -1,0 +1,77 @@
+diff --git a/arch/arm64/kernel/entry.S b/arch/arm64/kernel/entry.S
+index dc30e83..1609d63 100644
+--- a/arch/arm64/kernel/entry.S
++++ b/arch/arm64/kernel/entry.S
+@@ -565,6 +565,44 @@ SYM_CODE_START(vectors)
+ 	kernel_ventry	0, t, 32, error		// Error 32-bit EL0
+ SYM_CODE_END(vectors)
+ 
++#ifdef CONFIG_HOSTED
++	/*
++	 * The loader owns VBAR.  Its forwarding vector saves x16/x17 on the
++	 * active guest stack, loads one of these stub addresses, and branches
++	 * here.  Each stub restores the pair and enters the original vector.
++	 * The stubs must stay 16 bytes apart; the loader patches the matching
++	 * addresses into its 16 vector slots.
++	 */
++	.macro hosted_vec_stub off
++	ldp	x16, x17, [sp], #16
++	b	vectors + \off
++	.space 8
++	.endm
++
++	.balign 16
++SYM_CODE_START(hosted_vec_stubs)
++	hosted_vec_stub 0x000
++	hosted_vec_stub 0x080
++	hosted_vec_stub 0x100
++	hosted_vec_stub 0x180
++	hosted_vec_stub 0x200
++	hosted_vec_stub 0x280
++	hosted_vec_stub 0x300
++	hosted_vec_stub 0x380
++	hosted_vec_stub 0x400
++	hosted_vec_stub 0x480
++	hosted_vec_stub 0x500
++	hosted_vec_stub 0x580
++	hosted_vec_stub 0x600
++	hosted_vec_stub 0x680
++	hosted_vec_stub 0x700
++	hosted_vec_stub 0x780
++	.if . - hosted_vec_stubs != 0x100
++	.error "hosted_vec_stubs must be 16 entries of 16 bytes"
++	.endif
++SYM_CODE_END(hosted_vec_stubs)
++#endif
++
+ SYM_CODE_START_LOCAL(__bad_stack)
+ 	/*
+ 	 * We detected an overflow in kernel_ventry, which switched to the
+diff --git a/arch/arm64/kernel/head.S b/arch/arm64/kernel/head.S
+index 9557299..1c79c7b 100644
+--- a/arch/arm64/kernel/head.S
++++ b/arch/arm64/kernel/head.S
+@@ -302,9 +302,11 @@ SYM_FUNC_START_LOCAL(__primary_switched)
+ 	adr_l	x4, init_task
+ 	init_cpu_task x4, x5, x6
+ 
++#ifndef CONFIG_HOSTED
+ 	adr_l	x8, vectors			// load VBAR_EL1 with virtual
+ 	msr	vbar_el1, x8			// vector table address
+ 	isb
++#endif
+ 
+ 	stp	x29, x30, [sp, #-16]!
+ 	mov	x29, sp
+@@ -468,9 +470,11 @@ SYM_FUNC_START_LOCAL(__secondary_switched)
+ 	bl	finalise_el2
+ 
+ 	str_l	xzr, __early_cpu_boot_status, x3
++#ifndef CONFIG_HOSTED
+ 	adr_l	x5, vectors
+ 	msr	vbar_el1, x5
+ 	isb
++#endif
+ 
+ 	adr_l	x0, secondary_data
+ 	ldr	x2, [x0, #CPU_BOOT_TASK]
