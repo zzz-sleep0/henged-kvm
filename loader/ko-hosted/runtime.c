@@ -44,6 +44,7 @@
 #define PROBE_IMAGE_SLOT (94ULL << 20)
 
 extern unsigned int hosted_boot_checkpoint;
+extern unsigned int hosted_guest_spin;
 
 /* Keep in lockstep with switch.S. */
 struct sdata {
@@ -494,8 +495,13 @@ static void host_handler(struct sdata *sd)
 	case HOSTED_CALL_TRACE:
 		probe_progress = a0;
 		pr_info("hosted: guest trace=%llu\n", a0);
+		sd->retval = 0;
 		if (boot_ctx.active && a0 == 1)
 			sd->guest_irq_enable = 1;
+		if (boot_ctx.active && a0 == 1 && hosted_guest_spin) {
+			sd->retval = HOSTED_EVENT_SPIN;
+			pr_info("hosted: guest spin requested at trace=1\n");
+		}
 		if (hosted_boot_checkpoint && a0 == hosted_boot_checkpoint)
 			sd->exit_reason = GUEST_EXIT_CHECKPOINT;
 		break;

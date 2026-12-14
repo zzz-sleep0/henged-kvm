@@ -69,7 +69,9 @@ publishes the final result after unwinding, then parks. A Linux image that
 was entered stays consumed until unload. A queued request can be canceled
 before entry. A full Linux guest accepts a stop at the next hostcall or
 host IRQ handoff; the loader-owned-vector probe exits when a real host IRQ
-enters that vector. The full guest still owns VBAR.
+enters that vector. The full guest still owns VBAR. The `guest_spin`
+parameter exercises the no-hostcall case: a TRACE return event loops in
+the guest until the next host IRQ handoff delivers the stop.
 
 On unload KernelPatch first unlinks the module. The loader closes admission,
 waits for preexisting control readers via synchronize_rcu, joins the worker

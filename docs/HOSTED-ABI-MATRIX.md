@@ -13,7 +13,7 @@ The control interface submits work separately under RCU.
 | 3 | SET_TTBR | Root PA | Boot only, validate image, FDT and four shared pages, acknowledge with 0x47545442 or exit rejected |
 | 4 | IDLE | Requested maximum ns, 0 selects 20 ms | Sleep capped by one deadline and a 20 ms request limit, return event bits |
 | 5 | YIELD | None | Request a 1 ms sleep, pending timer preserved |
-| 6 | TRACE | Boot checkpoint | Update progress |
+| 6 | TRACE | Boot checkpoint | Update progress; may return HOSTED_EVENT_SPIN for a loader-requested no-hostcall spin |
 | 16 | STAGE | Boot stage | Update progress |
 | 17 | EXIT | Reason | Finish the guest |
 | 18 | TIME | 0 counter, 1 realtime, 2 frequency | Virtual counter ticks, optional Unix ns, or ticks per second |
@@ -43,6 +43,9 @@ a kernel-mode register frame for tick accounting. TIME reads cannot invoke
 callbacks. The guest's direct delay loops can still read the architectural
 counter. HOST_IRQ is a physical host IRQ trap used by the guest after
 TRACE 1; it is not a guest-controlled virtual IRQ injection path.
+When module parameter `guest_spin` is set, TRACE 1 returns
+`HOSTED_EVENT_SPIN` and the guest loops without another hostcall; the next
+host IRQ can then force a stop.
 
 STOP is checked at every hostcall and every host IRQ handoff. At a hostcall
 a terminal guest reason takes precedence over a simultaneous host stop.

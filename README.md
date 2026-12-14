@@ -125,10 +125,12 @@ not yet a loader-owned vector.
 spins without calling the loader, but a real host timer IRQ enters the
 loader-owned vector, records the interrupted ELR, and completes with
 `rc=0`.  The full guest boot with host IRQ handoff reached initcall stage
-`0x107` with `calls=819`, `refused=0`. A full-guest stop request during
-boot exited at the next guest hostcall (`call=18`); a dedicated
-no-hostcall full-guest spin is still needed to exercise stop specifically
-at the host IRQ handoff.
+`0x107` with `calls=819`, `refused=0`.  The writable `guest_spin` parameter
+returns `HOSTED_EVENT_SPIN` from TRACE 1 and puts the full guest in a
+no-hostcall loop. With `checkpoint=0`, the device run logged `guest spin
+requested at trace=1`, a serviced physical host IRQ, and `forced stop at
+call=27`; the operation ended `rc=-125`. This validates that stop is
+delivered from the host IRQ handoff without further guest hostcalls.
 
 The [hostcall ABI](docs/HOSTED-ABI-MATRIX.md),
 [ownership matrix](docs/HOSTED-STATE-MATRIX.md) and

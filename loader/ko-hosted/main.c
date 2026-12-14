@@ -35,6 +35,9 @@ MODULE_PARM_DESC(ram_mib, "Total guest MiB for populate, including 128 MiB of bo
 unsigned int hosted_boot_checkpoint;
 module_param_named(checkpoint, hosted_boot_checkpoint, uint, 0644);
 MODULE_PARM_DESC(checkpoint, "Stop at this guest trace id or initcall stage (0 disables)");
+unsigned int hosted_guest_spin;
+module_param_named(guest_spin, hosted_guest_spin, uint, 0644);
+MODULE_PARM_DESC(guest_spin, "Return HOSTED_EVENT_SPIN from TRACE 1 for a no-hostcall stop test");
 static_assert(sizeof(struct hosted_ledger_rec) == 56);
 static_assert(sizeof(struct hosted_ledger_hdr) == 32);
 

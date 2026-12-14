@@ -252,8 +252,11 @@ parameter and exit cooperatively.
 With host IRQ handoff active, a full boot again reached stage `0x107`
 (`calls=819`, `refused=0`); the loader logged its first serviced physical
 host IRQ. A `stop` request during that boot exited at the next guest
-hostcall (`call=18`), so stop-via-host-IRQ still needs a no-hostcall
-full-guest workload for direct validation.
+hostcall (`call=18`). A separate `guest_spin=1` run returned
+`HOSTED_EVENT_SPIN` from TRACE 1 and made no further hostcalls; the loader
+logged `forced stop at call=27` at the host IRQ handoff (`rc=-125`). A
+later full-boot regression on the spin-event guest reached `0x107` with
+`calls=994`, `refused=0`.
 
 Still missing: a loader-owned physical exception vector for the full guest,
 forced suspend/reset and device revocation, the loader-owned
