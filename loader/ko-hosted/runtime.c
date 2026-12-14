@@ -44,6 +44,8 @@
 
 extern unsigned int hosted_boot_checkpoint;
 
+#define HOSTED_CALL_HOST_IRQ 0x1000UL
+
 /* Keep in lockstep with switch.S. */
 struct sdata {
 	u64 host_ttbr;
@@ -104,6 +106,7 @@ struct sdata {
 	u64 guest_sctlr_el1;
 	u64 host_mair_el1;
 	u64 guest_mair_el1;
+	u64 guest_irq_enable;
 };
 
 enum {
@@ -115,6 +118,7 @@ enum {
 	GUEST_EXIT_RESET,
 	GUEST_EXIT_STOPPED,
 	GUEST_EXIT_CHECKPOINT,
+	GUEST_EXIT_PREEMPTED,
 };
 
 static_assert(__builtin_offsetof(struct sdata, handler) == 88, "sdata handler");
@@ -125,7 +129,8 @@ static_assert(__builtin_offsetof(struct sdata, arg1) == 280, "sdata arg1");
 static_assert(__builtin_offsetof(struct sdata, arg2) == 288, "sdata arg2");
 static_assert(__builtin_offsetof(struct sdata, guest_ttbr0) == 296, "sdata guest ttbr0");
 static_assert(__builtin_offsetof(struct sdata, in_probe) == 304, "sdata in_probe");
-static_assert(sizeof(struct sdata) == 464, "sdata size");
+static_assert(__builtin_offsetof(struct sdata, guest_irq_enable) == 464, "sdata irq enable");
+static_assert(sizeof(struct sdata) == 472, "sdata size");
 
 extern char switch_blob_start[], switch_blob_end[];
 extern char switch_sdata[], switch_host_enter[], switch_guest_call[];
@@ -512,6 +517,11 @@ static void host_handler(struct sdata *sd)
 	case HOSTED_CALL_FAIL:
 		sd->exit_reason = GUEST_EXIT_FAILED;
 		break;
+	case HOSTED_CALL_HOST_IRQ:
+		pr_info("hosted: forced guest IRQ at elr=%#llx spsr=%#llx\n",
+			sd->guest_elr_el1, sd->guest_spsr_el1);
+		sd->exit_reason = GUEST_EXIT_PREEMPTED;
+		break;
 	case HOSTED_CALL_SMP_CPU:
 	case HOSTED_CALL_MEMORY:
 		sd->retval = HOSTED_EPERM;
@@ -725,6 +735,22 @@ static void probe_emit_program(void *map, u64 call_va)
 	*p++ = 0;          /* udf if EXIT unexpectedly returns */
 }
 
+static void probe_emit_spin_program(void *map, u64 call_va)
+{
+	u32 *p = (u32 *)((char *)map + PROBE_PAGE_SIZE);
+
+	p = emit_mov64(p, 10, 0x10000000ULL);
+	*p++ = 0xf100054a; /* subs x10, x10, #1 */
+	*p++ = 0x54ffffe1; /* b.ne loop */
+	p = emit_movz(p, 0, HOSTED_CALL_EXIT_OLD, 0);
+	p = emit_movz(p, 1, 0, 0);
+	p = emit_movz(p, 2, 0, 0);
+	p = emit_movz(p, 3, 0, 0);
+	p = emit_mov64(p, 9, call_va);
+	*p++ = 0xD63F0120; /* blr x9 */
+	*p++ = 0;          /* udf if EXIT unexpectedly returns */
+}
+
 static int probe_setup(struct probe_alloc *a, u64 extra_va, u64 extra_pa,
 			u64 *va_out)
 {
@@ -890,7 +916,8 @@ static int probe_prepare(void)
 	return 0;
 }
 
-static int probe_flush_and_enter(struct probe_alloc *a, bool dry, bool boot)
+static int probe_flush_and_enter(struct probe_alloc *a, bool dry, bool boot,
+				 bool irq_probe)
 {
 	hosted_dcache_clean((u64)a->map,
 			    (u64)a->map + PROBE_SHARED_PAGES * PROBE_PAGE_SIZE);
@@ -913,6 +940,26 @@ static int probe_flush_and_enter(struct probe_alloc *a, bool dry, bool boot)
 		set_probe_detail("no-exit");
 		return -EIO;
 	}
+	if (irq_probe) {
+		if (a->sd->exit_reason == GUEST_EXIT_PREEMPTED) {
+			set_probe_detail("preempted");
+			return 0;
+		}
+		if (a->sd->exit_reason == GUEST_EXIT_STOPPED) {
+			set_probe_detail("stopped");
+			return 0;
+		}
+		if (a->sd->exit_reason == GUEST_EXIT_FAULT) {
+			set_probe_detail("fault");
+			return -EFAULT;
+		}
+		if (a->sd->exit_reason == GUEST_EXIT_REQUESTED) {
+			set_probe_detail("irq-not-taken");
+			return -EIO;
+		}
+		set_probe_detail("irq-rejected");
+		return -EIO;
+	}
 	if (boot) {
 		if (a->sd->exit_reason == GUEST_EXIT_REJECTED) {
 			set_probe_detail("ttbr-rejected");
@@ -928,6 +975,10 @@ static int probe_flush_and_enter(struct probe_alloc *a, bool dry, bool boot)
 		}
 		if (a->sd->exit_reason == GUEST_EXIT_CHECKPOINT) {
 			set_probe_detail("checkpoint");
+			return 0;
+		}
+		if (a->sd->exit_reason == GUEST_EXIT_PREEMPTED) {
+			set_probe_detail("preempted");
 			return 0;
 		}
 		if (a->sd->exit_reason == GUEST_EXIT_FAULT) {
@@ -971,7 +1022,7 @@ int hosted_probe(bool dry)
 	call_va = va + (u64)(switch_guest_call - switch_blob_start);
 	probe_emit_program(a.map, call_va);
 	a.sd->guest_entry = va + PROBE_PAGE_SIZE;
-	rc = probe_flush_and_enter(&a, dry, false);
+	rc = probe_flush_and_enter(&a, dry, false, false);
 out:
 	probe_release(&a);
 	if (rc) {
@@ -981,6 +1032,38 @@ out:
 		pr_info("hosted: probe %s complete calls=%llu refused=%llu progress=%#llx\n",
 			dry ? "dry" : "run", hosted_ledger_calls(),
 			hosted_ledger_refusals(), probe_progress);
+	}
+	return rc;
+}
+
+int hosted_irq_probe(void)
+{
+	struct probe_alloc a = {};
+	u64 va = 0, call_va;
+	int rc;
+
+	rc = probe_prepare();
+	if (rc)
+		return rc;
+	rc = probe_setup(&a, 0, 0, &va);
+	if (rc) {
+		if (!strcmp(probe_detail, "in-progress"))
+			set_probe_detail("setup-failed");
+		goto out;
+	}
+	call_va = va + (u64)(switch_guest_call - switch_blob_start);
+	probe_emit_spin_program(a.map, call_va);
+	a.sd->guest_entry = va + PROBE_PAGE_SIZE;
+	a.sd->guest_irq_enable = 1;
+	rc = probe_flush_and_enter(&a, false, false, true);
+out:
+	probe_release(&a);
+	if (rc) {
+		pr_err("hosted: irq probe failed rc=%d detail=%s\n", rc, probe_detail);
+		hosted_ledger_dump(16);
+	} else {
+		pr_info("hosted: irq probe complete calls=%llu refused=%llu\n",
+			hosted_ledger_calls(), hosted_ledger_refusals());
 	}
 	return rc;
 }
@@ -1169,7 +1252,7 @@ int hosted_linux_probe(bool dry, bool boot, const struct hosted_map *ram,
 					    (u64)page_address(dummy) + PROBE_PAGE_SIZE);
 		}
 	}
-	rc = probe_flush_and_enter(&a, dry, boot);
+	rc = probe_flush_and_enter(&a, dry, boot, false);
 out:
 	memset(&boot_ctx, 0, sizeof(boot_ctx));
 	probe_release(&a);

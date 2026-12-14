@@ -295,6 +295,10 @@ static void test_probe_commands(void)
 	assert(!command("run") && state.op == OP_RUN && state.phase == QUEUED);
 	finish(&state, &pending, 0);
 	assert(state.phase == DONE && !state.rc && state.op == OP_RUN);
+	assert(!command("irq run") && state.op == OP_IRQ_RUN &&
+	       state.phase == QUEUED);
+	finish(&state, &pending, 0);
+	assert(state.phase == DONE && !state.rc && state.op == OP_IRQ_RUN);
 }
 
 int main(void)

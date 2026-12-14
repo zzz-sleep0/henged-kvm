@@ -29,8 +29,10 @@ The guest owns private page tables, guest memory, guest scheduler state, guest T
 | CurrentEL | host | check for EL1 before mapping or running |
 | FP/SIMD, PAC, SVE and SME data | host | no data register transfer, guest userspace and SIMD workloads unsupported |
 
-The switch saves 58 words in 464 bytes. A shared page contains code and
-state below offset 0x800 and diagnostic vectors above it. The host and guest
+The switch state block is 472 bytes (59 words); `guest_irq_enable` is loader
+policy for the probe vector, not guest-visible architecture state. A shared
+page contains code and state below offset 0x800 and diagnostic vectors above
+it. The host and guest
 must keep the active mapping compatible throughout a call. Register saves
 cannot recover from a guest that destroys this mapping. Local translation
 invalidation is part of each switch. This design provides no EL2 isolation.
@@ -65,7 +67,9 @@ See the [call matrix](HOSTED-ABI-MATRIX.md) for sleep and event semantics.
 A terminal call returns through the original host stack frame. The worker
 publishes the final result after unwinding, then parks. A Linux image that
 was entered stays consumed until unload. A queued request can be canceled
-before entry. A running guest can stop only at the next hostcall.
+before entry. A full Linux guest can stop only at the next hostcall; the
+loader-owned-vector probe can also be exited when a real host IRQ enters
+that vector.
 
 On unload KernelPatch first unlinks the module. The loader closes admission,
 waits for preexisting control readers via synchronize_rcu, joins the worker

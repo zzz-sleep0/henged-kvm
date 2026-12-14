@@ -231,6 +231,12 @@ and no forced preemption.
   against the 49217508305 artifacts, repeated `run`, and module unload all
   succeed.
 
+The loader-owned vector now catches a real host timer IRQ while a generated
+spin probe is running (`irq run`) and returns control without a guest
+hostcall.  The full Linux guest still switches to its own VBAR and physical
+IRQ policy, so its stop path remains cooperative until the guest exception
+path is virtualized.
+
 The 4K mode4 map area, full image/FDT mapping and `SET_TTBR` validation are
 implemented.  A real guest run reached `sched_init`, then, after forcing
 vmemmap to base pages, reached TRACE 15 (`rest_init`) and initcall stages

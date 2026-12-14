@@ -229,6 +229,12 @@ static void preflight(struct work_struct *work)
 		if (rc)
 			set_diagnostic("probe", NULL, hosted_probe_detail());
 	}
+	if (!rc && op == OP_IRQ_RUN) {
+		set_diagnostic("irq-probe", NULL, "in-progress");
+		rc = hosted_irq_probe();
+		if (rc)
+			set_diagnostic("irq-probe", NULL, hosted_probe_detail());
+	}
 	if (!rc && (op == OP_LINUX_DRY || op == OP_LINUX_RUN ||
 		    op == OP_LINUX_BOOT_DRY || op == OP_LINUX_BOOT)) {
 		set_diagnostic("linux-probe", NULL, "in-progress");

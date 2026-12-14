@@ -90,6 +90,7 @@ command enters `queued`. Wait for `state=done` and check `rc` for the result.
 | `linux dry` / `linux run` | Build an entry-page guest mapping and run the bounded Linux probe. |
 | `linux boot dry` | Fill the guest map area, validate the full image/FDT mappings and build tables without entering the guest. |
 | `linux boot` | Enter the full Linux guest using the loader-built initial tables. |
+| `irq run` | Enter a generated spin probe with physical IRQs unmasked; the first host IRQ is taken through the loader-owned vector and exits the guest. |
 
 `verified` counts files checked by the current or last operation. `staged=1`
 means the complete set is held. A failed or canceled stage drops partial
@@ -112,9 +113,15 @@ and the shared stub at each `SET_TTBR`.
 The writable `checkpoint` module parameter stops a full boot cooperatively
 at a guest TRACE id (1 through 15) or an initcall stage (`0x100` through
 `0x107`); zero disables it. A checkpoint exit reports `rc=0`,
-`detail=checkpoint`, and the progress in dmesg. `stop` remains cooperative:
-the loader has not yet installed physical exception routing, so a guest
-that stops making hostcalls cannot be preempted.
+and the progress in dmesg. `stop` remains cooperative:
+the full Linux guest has not yet been moved onto the loader-owned physical
+IRQ path, so a full guest that stops making hostcalls cannot be preempted.
+
+`irq run` is a focused proof of forced preemption: the generated guest
+spins without calling the loader, but a real host timer IRQ enters the
+loader-owned vector, records the interrupted ELR, and completes with
+`rc=0`. It does not yet virtualize the full Linux guest's
+VBAR/DAIF or resume a guest after an interrupt.
 
 The [hostcall ABI](docs/HOSTED-ABI-MATRIX.md),
 [ownership matrix](docs/HOSTED-STATE-MATRIX.md) and

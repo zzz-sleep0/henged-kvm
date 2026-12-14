@@ -15,6 +15,7 @@ bool hosted_stopping(void);
 #include "../../abi/hosted-memory.h"
 
 int hosted_probe(bool dry);
+int hosted_irq_probe(void);
 int hosted_linux_probe(bool dry, bool boot, const struct hosted_map *ram,
 		       const struct firmware *image,
 		       const struct firmware *symbols,

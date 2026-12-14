@@ -98,6 +98,7 @@
 	.equ GUEST_SCTLR_EL1, 440
 	.equ HOST_MAIR_EL1, 448
 	.equ GUEST_MAIR_EL1, 456
+	.equ GUEST_IRQ_ENABLE, 464
 
 	/* x19-x30: six pairs; keep the host stack 16-byte aligned. */
 	.equ HOST_FRAME_SIZE, 96
@@ -392,6 +393,10 @@ switch_host_enter:
 	ldr	x0, [x9, #GUEST_ARG0]
 	ldr	x10, [x9, #GUEST_VBAR]
 	msr	vbar_el1, x10
+	ldr	x10, [x9, #GUEST_IRQ_ENABLE]
+	cbz	x10, .Lhosted_guest_irq_masked
+	msr	daifclr, #2
+.Lhosted_guest_irq_masked:
 	ldr	x10, [x9, #GUEST_ENTRY]
 	dsb	sy
 	isb
@@ -399,5 +404,5 @@ switch_host_enter:
 
 	.align 3
 switch_sdata:
-	.space 464
+	.space 472
 switch_blob_end:
