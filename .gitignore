@@ -1,3 +1,14 @@
 /loader/kpm-hosted/*.o
 /loader/kpm-hosted/*.kpm
 /loader/kpm-hosted/*.dtb
+/loader/ko-hosted/.*.cmd
+/loader/ko-hosted/*.o
+/loader/ko-hosted/*.ko
+/loader/ko-hosted/*.mod
+/loader/ko-hosted/*.mod.c
+/loader/ko-hosted/Module.symvers
+/loader/ko-hosted/modules.order
+/loader/ko-hosted/guest-files.h
+/loader/ko-hosted/guest.dtb
+
+/bundle/

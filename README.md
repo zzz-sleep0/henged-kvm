@@ -1,91 +1,101 @@
 # hosted-linux-guest
 
-This experiment runs a patched arm64 Linux kernel on one Android/GKI worker
-at EL1. It assumes a trusted guest. Both kernels have the same privilege
-level and a faulty guest can corrupt or stall the host. A successful build
-only establishes that a matching set of binaries was produced.
+The project is moving a trusted arm64 Linux guest from KernelPatch to a
+standard Android/GKI kernel module. Development targets
+[`hosted_guest.ko`](loader/ko-hosted/). The module checks the host and
+verifies a matched guest build. Guest entry and context switching remain
+in the [legacy KPM](docs/KPM-RUNTIME.md). The two kernels would share EL1,
+so a guest fault or stalled guest can corrupt or hang the host.
 
-## Runtime model
+## Native arm64 build
 
-The guest builds its own page tables. A shared, page-aligned trampoline
-switches between the two kernels. The loader checks the image, device tree
-and shared mappings before accepting each early TTBR1 change. The guest
-keeps its local IRQ mask in memory. The host retains the physical IRQs.
+The manual [build workflow](.github/workflows/build.yml) uses an arm64
+runner, LLVM 18, Linux v7.4-rc5 and Android common `android14-6.1.157_r00`.
+It applies the numbered patches in order, checks the shared ABI, builds the
+guest and host separately, and packages the KO. The `guest-arm64-4k` artifact contains the verified Image, System.map and
+resolved `.config`. The `guest-kernel` artifact
+contains `bundle/` and `diag/`. Diagnostics include the resolved configs,
+commit IDs, tool versions and hashes. No build step loads a module.
 
-A pinned worker services synchronous calls, holds one timer deadline and
-sleeps with host state restored. The guest polls for expired events in the
-idle loop and between normal initcalls. A busy loop that never calls back can
-block host IRQs, stall ticks and prevent stop or unload. This milestone has
-no forced preemption, physical IRQ forwarding, guest SMP or userspace image.
-
-The split between switch state and event delivery draws on the design in
-[AFK-surf/xnulinux](https://github.com/AFK-surf/xnulinux/tree/88decfe85160f39afa5c5f612212808c865b4c05/xnu-ko).
-This implementation uses Linux clockevents and a single cooperative vCPU.
-
-## Build and inspect
-
-The manual `build.yml` workflow pins mainline Linux v7.4-rc5 and KernelPatch.
-It applies the full series in order, compares both copies of the ABI header,
-checks the resolved guest configuration, builds the KPM, DTB and kernel,
-and checks the linked Image against System.map. The `guest-kernel` artifact
-contains the following files.
-
-| Path | Contents |
-|---|---|
-| `linux/arch/arm64/boot/Image` and `linux/System.map` | Guest and its symbol addresses |
-| `runtime/kpm-gtest.kpm` and `runtime/guest.dtb` | Loader and guest device tree |
-| `diag/build-manifest.txt` | Project, Linux and KernelPatch commits, compiler and file hashes |
-| `diag/kernel.config` and `diag/` | Final configuration and boot diagnostics |
-
-For a local loader build, use the KernelPatch commit in the workflow,
-AArch64 GCC and the device tree compiler. From the repository root run
+To build locally, use native arm64 Clang/LLD and LLVM tools, Python 3.11+
+with the standard library, make, dtc, libfdt.so.1, fdtget, fdtput, sha256sum and pahole.
+Use the workflow's guest configuration steps with a clean kernel checkout.
+Set `GUEST_DIR` to the patched, built tree containing `.config`,
+`include/linux/hosted-abi.h`, `arch/arm64/boot/Image` and `System.map`.
+`KDIR` should point to the target host's kernel build with its generated
+headers, `.config`, `Module.symvers`, native build tools and matching
+`vmlinux` for BTF. Use a fresh output directory for each bundle.
 
 ```sh
-make -C loader/kpm-hosted KP_DIR=/path/to/KernelPatch
-python3 tools/check-system-state.py .
+test "$(uname -m)" = aarch64
+GUEST_DIR=/path/to/built/guest
+KDIR=/path/to/host/build
+GKI_DIRS=/path/to/android/common/android
+python3 tools/check-system-state.py . "$GUEST_DIR"
+make -C loader/ko-hosted KDIR="$KDIR" GUEST_DIR="$GUEST_DIR" \
+  GKI_DIRS="$GKI_DIRS" LLVM=-18 W=1 BUNDLE_DIR="$PWD/bundle" bundle
+(cd bundle && sha256sum -c SHA256SUMS)
 ```
 
-Pass a patched Linux tree as the second argument to the state checker for
-the cross-tree ABI comparison. The build never loads a module or boots the
-guest. Keep image, map, DTB and loader from the same verified artifact.
+The state checker compares guest ABI macros and checks the legacy switch
+layout. The KO build checks the ABI header byte for byte, the guest config,
+the linked image layout and the shared [DTB template](config/guest.dts).
+It checks the module's AArch64 ELF metadata, vermagic, versioned imports
+and BTF when configured. `GKI_DIRS` accepts space-separated directories
+containing `abi_gki_aarch64.stg`. Each supplied snapshot must agree with
+the imported symbol CRCs. The `check` target runs the offline tests without
+publishing a bundle. These checks cannot establish vendor kernel compatibility,
+signature acceptance, or a successful boot.
 
-## Control protocol
+## Bundle and controls
 
-The loader expects an EL1 host with 39-bit VA and 4 KiB pages, CPU0 online,
-and a 2 MiB-aligned contiguous block of at least 160 MiB. The first 128 MiB
-are reserved for the loader and image. The rest is guest RAM. The external
-`kpm-grabmem` provider must hold the block for the loader's entire lifetime.
-The loader reads Image, guest.dtb and System.map from
-`/sdcard/Download/DSH-Go/guest/` at module initialization.
+The module requests the three firmware paths below through
+`request_firmware_direct`. They are relative to the host firmware search
+path. Keep the files with their paired KO. The build checks their names,
+sizes and SHA-256 digests against the final module's `.hosted_files` section
+before publishing. The module checks size and digest again at runtime.
 
-Commands are exact strings. Serialize control, load and unload operations.
-A zero return from a submission means the worker accepted a request. Only
-`state=done` reports its result. Use a resident user buffer for status or
-read the status line in the host log.
+```text
+bundle/
+  hosted_guest.ko
+  SHA256SUMS
+  hosted-linux-guest/
+    Image
+    System.map
+    guest.dtb
+```
 
-| Control | Effect |
+The KO exposes `control` (write) and `status` (read) under
+`/sys/devices/hosted_guest/`. Both are restricted to the owner. Write a
+single command with an optional trailing newline. An accepted asynchronous
+command enters `queued`. Wait for `state=done` and check `rc` for the result.
+
+| Command | Effect |
 |---|---|
-| `dry` | Prepare and inspect the minimal switch mappings |
-| `linux` or `linux dry` | Prepare and inspect the image mappings |
-| `run` | Enter the short HELLO and EXIT probe |
-| `linux run` | Enter the guest once, consuming the in-memory image |
-| `status` or `linux status` | Snapshot state, operation, progress and cumulative call count |
-| `stop` or `linux stop` | Cancel queued work or request termination at a hostcall |
+| `check` | Check CPU0, EL1, 39-bit VA, 4 KiB pages and host register settings. |
+| `verify` | Check the host and all three files, releasing each after validation. |
+| `stage` | Check the same inputs and hold all three read-only firmware references on success. |
+| `populate` | Allocate zeroed 4 KiB pages, copy the staged files and fill the private DTB. |
+| `release` | Release all held pages and staged references synchronously. |
+| `stop` or `linux stop` | Request cancellation of queued or running work. |
 
-The final status includes `rc`, `exit`, `arg0` and `consumed`. A consumed
-image must be loaded afresh. Progress survives TIME traffic that can rotate
-the 128-record ledger. The trace codes identify sites, so they can occur
-out of numerical order.
+`verified` counts files checked by the current or last operation. `staged=1`
+means the complete set is held. A failed or canceled stage drops partial
+references. A new `check` preserves staged files. Release them before another
+`stage` or `verify`. On unload the KO rejects new requests, drains sysfs
+callbacks and the private queue, then releases retained resources. The
+native control tests model these transitions in one process. Real workqueue
+concurrency and device loading still need validation.
 
-| Progress | Last site reached |
-|---|---|
-| `0xa1`, `0xa2` | Host and guest mapping probes |
-| `0x46` | Guest reports the final early root, check exit for rejection |
-| `6`, `7` | Before and after guest IRQ setup |
-| `8`, `9` | Before timekeeping and after time initialization |
-| `10` | Logical IRQs enabled |
-| `15` | About to enter rest_init |
-| `0x100` through `0x107` | Initcall levels from pure to late |
+Only `populate` allocates guest RAM. The read-only `ram_mib` module
+parameter defaults to 160 MiB and accepts 160 through 2048 MiB, including
+128 MiB for bootstrap data. The loader uses order-0 pages. Allocation or
+copy failure releases those pages and preserves the staged firmware.
+Status shows the allocated MiB, page count and software index size.
+The guest still needs support for mapping scattered pages before entry.
 
-See [ABI calls](docs/HOSTED-ABI-MATRIX.md), [ownership](docs/HOSTED-STATE-MATRIX.md)
-and the [switch contract](docs/SYSTEM-STATE-CONTRACT.md) for constraints.
+The KO rejects `dry`, `run`, `linux`, `linux dry` and `linux run` with
+`-EOPNOTSUPP`. The [hostcall ABI](docs/HOSTED-ABI-MATRIX.md),
+[ownership matrix](docs/HOSTED-STATE-MATRIX.md) and
+[switch contract](docs/SYSTEM-STATE-CONTRACT.md) describe the legacy
+execution model used as the migration reference.

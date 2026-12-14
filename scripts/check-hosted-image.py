@@ -24,7 +24,8 @@ require(header[56:60] == b"ARM\x64", "bad arm64 Image magic")
 offset, extent, flags = struct.unpack_from("<QQQ", header, 8)
 require(offset == 0 and flags & 7 == 2, "need little-endian 4K arm64, offset zero")
 require(0 < args.map.stat().st_size <= 24 << 20, "invalid System.map size")
-wanted = {"_text", "_end", "__hosted_entry", "swapper_pg_dir"}
+wanted = {"_text", "_end", "__hosted_entry", "swapper_pg_dir",
+          "__pi_init_pg_dir", "__pi_init_pg_end"}
 symbols = {}
 with args.map.open(encoding="utf-8") as f:
     for line in f:
@@ -41,5 +42,18 @@ require(base == 0xffffffc080000000, "unexpected KIMAGE_VADDR")
 require(extent == symbols["_end"] - base and 0 < extent <= limit,
         "Image extent disagrees with System.map or overlaps loader metadata")
 require(0 <= entry <= size - 4 and entry % 4 == 0, "bad hosted entry")
-require(0 <= root <= extent - 4096 and root % 4096 == 0, "bad swapper root")
-print(f"Image {size} bytes, extent {extent}, entry +{entry:#x}, root +{root:#x}")
+page = 4096
+require(0 <= root <= extent - page and root % page == 0, "bad swapper root")
+start = symbols["__pi_init_pg_dir"]
+end = symbols["__pi_init_pg_end"]
+require(start % page == end % page == 0, "early page tables must be 4 KiB aligned")
+require(base <= start < end <= symbols["_end"], "bad early page table range in Image extent")
+# Match patch 0017. The fixed, 2 MiB aligned image fits in one 1 GiB region.
+# Reserve the root, one PMD, seven segment pages and eight switch/FDT pages,
+# plus one PTE table per 2 MiB of image, including the final partial region.
+pmd = 2 << 20
+required = 17 + (extent + pmd - 1) // pmd
+pages = (end - start) // page
+require(pages >= required, f"early page table budget too small ({pages} pages, need {required})")
+print(f"Image {size} bytes, extent {extent}, entry +{entry:#x}, root +{root:#x}, "
+      f"early page tables {pages} pages (need {required})")

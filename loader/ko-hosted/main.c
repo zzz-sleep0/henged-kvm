@@ -1,0 +1,266 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Validate a paired guest build without mapping or executing guest code. */
+#include <crypto/hash.h>
+#include <crypto/sha2.h>
+#include <linux/cpu.h>
+#include <linux/device.h>
+#include <linux/firmware.h>
+#include <linux/mm.h>
+#include <linux/module.h>
+#include <linux/mutex.h>
+#include <linux/sizes.h>
+#include <linux/vmalloc.h>
+#include <linux/workqueue.h>
+#include <asm/pgtable-hwdef.h>
+#include <asm/ptrace.h>
+#include <asm/sysreg.h>
+
+#include "hosted-abi.h"
+
+static bool stopping(void);
+
+#include "ram.h"
+#include "control.h"
+#include "populate.h"
+
+static unsigned int ram_mib = GUEST_MIN_MIB;
+module_param(ram_mib, uint, 0400);
+MODULE_PARM_DESC(ram_mib, "Total guest MiB for populate, including 128 MiB of bootstrap space");
+static_assert(sizeof(struct hosted_ledger_rec) == 56);
+static_assert(sizeof(struct hosted_ledger_hdr) == 32);
+
+struct guest_file {
+	char name[32];
+	size_t size;
+	u8 digest[SHA256_DIGEST_SIZE];
+};
+
+/* Fixed layout lets the packaging step check the actual linked records. */
+static_assert(sizeof(struct guest_file) == 72);
+static const struct guest_file files[] __used __section(".hosted_files") = {
+#include "guest-files.h"
+};
+static_assert(ARRAY_SIZE(files) == GUEST_FILE_COUNT);
+
+static const char * const phases[] = { "idle", "queued", "running", "stopping", "done" };
+static struct device *host;
+static struct workqueue_struct *worker;
+static DEFINE_MUTEX(lock);
+static struct preflight_state state;
+
+/* Inspect the actual worker CPU without modifying host translation state. */
+static int check_host(void)
+{
+	const u64 mask = TCR_T0SZ_MASK | TCR_T1SZ_MASK | TCR_TG0_MASK |
+		TCR_TG1_MASK | TCR_EPD1_MASK | BIT_ULL(59); /* DS */
+	const u64 tcr = TCR_TxSZ(39) | TCR_TG0_4K | TCR_TG1_4K;
+	const u64 caches = SCTLR_ELx_M | SCTLR_ELx_C | SCTLR_ELx_I;
+	u64 freq;
+	int rc = -EOPNOTSUPP;
+
+	preempt_disable();
+	if (smp_processor_id() != 0 || read_sysreg(CurrentEL) != CurrentEL_EL1)
+		goto out;
+	freq = read_sysreg(cntfrq_el0);
+	if (PAGE_SIZE != SZ_4K || VA_BITS != 39 || !freq || freq > U32_MAX ||
+	    (read_sysreg(tcr_el1) & mask) != tcr ||
+	    (read_sysreg(mair_el1) & 0xff) != 0xff ||
+	    (read_sysreg(sctlr_el1) & (caches | SCTLR_ELx_WXN | SCTLR_ELx_EE)) != caches)
+		goto out;
+	rc = 0;
+out:
+	preempt_enable();
+	return rc;
+}
+
+static bool stopping(void)
+{
+	bool stop;
+
+	mutex_lock(&lock);
+	stop = cancelled(&state);
+	mutex_unlock(&lock);
+	return stop;
+}
+
+/* Only transfer ownership of bytes that passed the complete digest check. */
+static int verify_file(const struct guest_file *file, const struct firmware **keep)
+{
+	const struct firmware *fw;
+	struct crypto_shash *tfm;
+	SHASH_DESC_ON_STACK(desc, tfm);
+	u8 digest[SHA256_DIGEST_SIZE];
+	size_t pos, len;
+	int rc;
+
+	rc = request_firmware_direct(&fw, file->name, host);
+	if (rc)
+		return rc;
+	if (fw->size != file->size) {
+		rc = -EBADMSG;
+		goto out;
+	}
+	tfm = crypto_alloc_shash("sha256", 0, 0);
+	if (IS_ERR(tfm)) {
+		rc = PTR_ERR(tfm);
+		goto out;
+	}
+	desc->tfm = tfm;
+	rc = crypto_shash_init(desc);
+	if (rc)
+		goto free_hash;
+	for (pos = 0; pos < fw->size; pos += len) {
+		if (stopping()) {
+			rc = -ECANCELED;
+			goto free_hash;
+		}
+		len = min_t(size_t, SZ_64K, fw->size - pos);
+		rc = crypto_shash_update(desc, fw->data + pos, len);
+		if (rc)
+			goto free_hash;
+		cond_resched();
+	}
+	rc = crypto_shash_final(desc, digest);
+	if (!rc && memcmp(digest, file->digest, sizeof(digest)))
+		rc = -EBADMSG;
+free_hash:
+	crypto_free_shash(tfm);
+out:
+	if (!rc && keep)
+		*keep = fw;
+	else
+		release_firmware(fw);
+	return rc;
+}
+
+static void preflight(struct work_struct *work)
+{
+	unsigned int i;
+	struct guest_files pending = {};
+	enum operation op;
+	int rc = -ECANCELED;
+
+	mutex_lock(&lock);
+	if (cancelled(&state))
+		goto done;
+	state.phase = RUNNING;
+	op = state.op;
+	mutex_unlock(&lock);
+
+	rc = check_host();
+	if (!rc && op == OP_POPULATE) {
+		/* release is excluded until finish(), including during shutdown. */
+		rc = guest_populate(&pending.ram, &state.staged, ram_mib,
+				    HOSTED_DTB_REG_OFFSET);
+	}
+	for (i = 0; (op == OP_VERIFY || op == OP_STAGE) && !rc && i < ARRAY_SIZE(files); i++) {
+		if (stopping())
+			break;
+		rc = verify_file(&files[i], op == OP_STAGE ? &pending.refs[i] : NULL);
+		if (!rc) {
+			mutex_lock(&lock);
+			state.verified++;
+			mutex_unlock(&lock);
+		}
+	}
+	mutex_lock(&lock);
+done:
+	finish(&state, &pending, rc);
+	mutex_unlock(&lock);
+}
+static DECLARE_WORK(request, preflight);
+
+static ssize_t status_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	const struct hosted_map *ram = &state.staged.ram;
+	ssize_t n;
+
+	mutex_lock(&lock);
+	n = sysfs_emit(buf, "mode=preflight state=%s op=%s rc=%d verified=%u staged=%u "
+		       "ram_mib=%llu pages_4k=%u index_bytes=%zu\n",
+		       phases[state.phase], operations[state.op], state.rc, state.verified,
+		       !!state.staged.refs[0], ram->count * HOSTED_PAGE_SIZE >> 20,
+		       ram->count,
+		       ram->capacity * sizeof(*ram->g2h) + ram->slots * sizeof(*ram->h2g));
+	mutex_unlock(&lock);
+	return n;
+}
+static DEVICE_ATTR_ADMIN_RO(status);
+
+static int enqueue_preflight(void)
+{
+	int rc = 0;
+
+	cpus_read_lock();
+	if (!cpu_online(0))
+		rc = -ENODEV;
+	else if (!queue_work_on(0, worker, &request))
+		rc = -EBUSY;
+	cpus_read_unlock();
+	return rc;
+}
+
+static ssize_t control_store(struct device *dev, struct device_attribute *attr,
+			     const char *buf, size_t count)
+{
+	int rc;
+
+	mutex_lock(&lock);
+	rc = submit(&state, buf, count, enqueue_preflight);
+	mutex_unlock(&lock);
+	if (rc)
+		return rc;
+	return count;
+}
+static DEVICE_ATTR_WO(control);
+
+static struct attribute *hosted_attrs[] = {
+	&dev_attr_status.attr,
+	&dev_attr_control.attr,
+	NULL,
+};
+static const struct attribute_group hosted_group = { .attrs = hosted_attrs };
+
+static int __init hosted_init(void)
+{
+	int rc;
+
+	if (ram_mib < GUEST_MIN_MIB || ram_mib > GUEST_MAX_MIB)
+		return -EINVAL;
+	if (!IS_ENABLED(CONFIG_SYSFS) || !IS_ENABLED(CONFIG_FW_LOADER))
+		return -EOPNOTSUPP;
+	host = root_device_register(KBUILD_MODNAME);
+	if (IS_ERR(host))
+		return PTR_ERR(host);
+	worker = alloc_workqueue(KBUILD_MODNAME, 0, 1);
+	if (!worker) {
+		rc = -ENOMEM;
+		goto unregister;
+	}
+	rc = sysfs_create_group(&host->kobj, &hosted_group);
+	if (!rc)
+		return 0;
+	destroy_workqueue(worker);
+unregister:
+	root_device_unregister(host);
+	return rc;
+}
+
+static void __exit hosted_exit(void)
+{
+	mutex_lock(&lock);
+	state.closing = true;
+	mutex_unlock(&lock);
+	/* Drain sysfs callbacks before flushing the private queue. */
+	sysfs_remove_group(&host->kobj, &hosted_group);
+	destroy_workqueue(worker);
+	drop_files(&state.staged);
+	root_device_unregister(host);
+}
+module_init(hosted_init);
+module_exit(hosted_exit);
+MODULE_DESCRIPTION("Hosted Linux ARM64 guest preflight");
+MODULE_LICENSE("GPL");
+MODULE_FIRMWARE("hosted-linux-guest/Image");
+MODULE_FIRMWARE("hosted-linux-guest/System.map");
+MODULE_FIRMWARE("hosted-linux-guest/guest.dtb");

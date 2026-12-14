@@ -20,7 +20,7 @@ OBJS := gtest.o ledger.o switch.o vectors.o
 
 all: kpm-gtest.kpm guest.dtb
 
-guest.dtb: guest.dts
+guest.dtb: ../../config/guest.dts
 	dtc -I dts -O dtb -o $@ $<
 
 kpm-gtest.kpm: $(OBJS)

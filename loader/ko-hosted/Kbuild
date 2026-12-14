@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: GPL-2.0-only
+obj-m := hosted_guest.o
+hosted_guest-y := main.o
+ccflags-y += -I$(src)/../../abi -I$(obj)
+
+# Keep the checked input set tied to the object even on incremental builds.
+$(obj)/main.o: $(obj)/guest-files.h
+clean-files := guest-files.h guest.dtb

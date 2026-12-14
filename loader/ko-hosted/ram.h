@@ -1,0 +1,87 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+#ifndef HOSTED_RAM_H
+#define HOSTED_RAM_H
+
+#include "../../abi/hosted-memory.h"
+
+#define GUEST_BATCH 256U
+
+/* Leave headroom for the host and metadata. This estimate reserves nothing. */
+static bool guest_has_room(unsigned int pages)
+{
+	return si_mem_available() >= (long)pages + (256L << (20 - HOSTED_PAGE_SHIFT));
+}
+
+static void guest_index_release(struct hosted_map *map)
+{
+	vfree(map->h2g);
+	vfree(map->g2h);
+	*map = (struct hosted_map){};
+}
+
+static void guest_ram_release(struct hosted_map *map)
+{
+	while (map->count) {
+		unsigned int i = --map->count;
+
+		__free_pages(phys_to_page(map->g2h[i]), 0);
+		if (!(i % GUEST_BATCH))
+			cond_resched();
+	}
+	guest_index_release(map);
+}
+
+static int guest_ram_alloc(struct hosted_map *map, unsigned int pages)
+{
+	int rc;
+
+	if (!pages || pages > HOSTED_MAX_PAGES)
+		return -EINVAL;
+	if (map->g2h || map->h2g || map->count)
+		return -EBUSY;
+	if (stopping())
+		return -ECANCELED;
+	if (!guest_has_room(pages))
+		return -ENOMEM;
+	map->base = HOSTED_GPA_BASE;
+	map->capacity = pages;
+	map->slots = hosted_map_slots(pages);
+	map->g2h = vzalloc(pages * sizeof(*map->g2h));
+	if (map->g2h)
+		map->h2g = vzalloc(map->slots * sizeof(*map->h2g));
+	if (!map->h2g) {
+		guest_index_release(map);
+		return -ENOMEM;
+	}
+	while (map->count < pages) {
+		struct page *page;
+
+		if (!(map->count % GUEST_BATCH)) {
+			cond_resched();
+			if (stopping()) {
+				rc = -ECANCELED;
+				goto fail;
+			}
+			if (!guest_has_room(0)) {
+				rc = -ENOMEM;
+				goto fail;
+			}
+		}
+		page = alloc_pages(GFP_NOWAIT | __GFP_ZERO | __GFP_NOWARN | __GFP_NOMEMALLOC, 0);
+		if (!page) {
+			rc = -ENOMEM;
+			goto fail;
+		}
+		rc = hosted_map_add(map, page_to_phys(page));
+		if (rc) {
+			__free_pages(page, 0);
+			goto fail;
+		}
+	}
+	return 0;
+fail:
+	guest_ram_release(map);
+	return rc;
+}
+
+#endif /* HOSTED_RAM_H */
