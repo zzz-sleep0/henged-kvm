@@ -75,7 +75,16 @@
 #define HOSTED_CALL_RESET		24	/* arg0 = reason               */
 #define HOSTED_CALL_FAIL		25	/* arg0 = reason, never returns */
 #define HOSTED_CALL_HOST_IRQ		27	/* physical IRQ service trap    */
-#define HOSTED_CALL_LAST		28
+#define HOSTED_CALL_VHW			28	/* arg0 = virtual device id     */
+#define HOSTED_CALL_LAST		29
+
+/* Device ids for HOSTED_CALL_VHW.  The same numbering is the vhw status bit. */
+#define HOSTED_VHW_MEMORY		0
+#define HOSTED_VHW_TIME			1
+#define HOSTED_VHW_TIMER		2
+#define HOSTED_VHW_CONSOLE		3
+#define HOSTED_VHW_IRQ			4
+#define HOSTED_VHW_COUNT		5
 
 /* Status codes returned in x0.  Negative values mean the loader recorded the
  * request and refused it; the guest must treat the facility as unavailable
@@ -97,6 +106,8 @@
 #define HOSTED_EVENT_TIMER	1
 /* TRACE may return this event bit for a loader-requested no-hostcall spin. */
 #define HOSTED_EVENT_SPIN	2
+/* TRACE may return this event bit for the guest-visible vhw query test. */
+#define HOSTED_EVENT_VHW	4
 
 /* Reasons reported with HOSTED_CALL_RESET / HOSTED_CALL_FAIL.  They are
  * distinct from errno on purpose: the loader's ledger is the only record a
