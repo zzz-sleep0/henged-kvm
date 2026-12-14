@@ -41,10 +41,12 @@ deadline once and returns HOSTED_EVENT_TIMER. The host scheduler can wake
 late. The guest handles the event with its logical IRQ mask set and supplies
 a kernel-mode register frame for tick accounting. TIME reads cannot invoke
 callbacks. The guest's direct delay loops can still read the architectural
-counter. No code here provides hardware-enforced preemption.
+counter. HOST_IRQ is a physical host IRQ trap used by the guest after
+TRACE 1; it is not a guest-controlled virtual IRQ injection path.
 
-STOP is cooperative. At a hostcall a terminal guest reason takes precedence
-over a simultaneous host stop. Terminal paths clear the software deadline.
+STOP is checked at every hostcall and every host IRQ handoff. At a hostcall
+a terminal guest reason takes precedence over a simultaneous host stop.
+Terminal paths clear the software deadline.
 The diagnostic ring has one writer, keeps the latest 128 records and skips
 entries that change while a reader copies them. The separately retained
 progress field is a diagnostic snapshot and may advance between status reads.

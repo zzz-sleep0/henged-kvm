@@ -18,19 +18,19 @@
 vec_blob_start:
 	/* IRQ slots are preemption traps, not guest faults. */
 	hosted_vec 2
-	hosted_vec 0x1000
+	hosted_vec 27
 	hosted_vec 2
 	hosted_vec 2
 	hosted_vec 2
-	hosted_vec 0x1000
+	hosted_vec 27
 	hosted_vec 2
 	hosted_vec 2
 	hosted_vec 2
-	hosted_vec 0x1000
+	hosted_vec 27
 	hosted_vec 2
 	hosted_vec 2
 	hosted_vec 2
-	hosted_vec 0x1000
+	hosted_vec 27
 	hosted_vec 2
 	hosted_vec 2
 vec_blob_end:

@@ -233,9 +233,11 @@ and no forced preemption.
 
 The loader-owned vector now catches a real host timer IRQ while a generated
 spin probe is running (`irq run`) and returns control without a guest
-hostcall.  The full Linux guest still switches to its own VBAR and physical
-IRQ policy, so its stop path remains cooperative until the guest exception
-path is virtualized.
+hostcall.  The full Linux guest now arms physical host IRQ handoff at
+TRACE 1; its IRQ entry passes host IRQs to the loader, the loader services
+the pending host interrupt and resumes the guest, and `stop` is checked at
+each handoff. The guest still owns VBAR, so this is not yet a loader-owned
+physical exception vector.
 
 The 4K mode4 map area, full image/FDT mapping and `SET_TTBR` validation are
 implemented.  A real guest run reached `sched_init`, then, after forcing
@@ -247,7 +249,13 @@ the mode4 host pages are sparse; that corruption explained the crash in
 evidence is in the KO logs; checkpoints use the `checkpoint` module
 parameter and exit cooperatively.
 
-Still missing: loaded physical exception/interrupt routing, forced
-suspend/reset and device revocation, the loader-owned virtual-hardware
-state machine, and the final audit/CI gates.  CI builds only the guest; the
-KO is built locally against the DDK/KallRecon inputs.
+With host IRQ handoff active, a full boot again reached stage `0x107`
+(`calls=819`, `refused=0`); the loader logged its first serviced physical
+host IRQ. A `stop` request during that boot exited at the next guest
+hostcall (`call=18`), so stop-via-host-IRQ still needs a no-hostcall
+full-guest workload for direct validation.
+
+Still missing: a loader-owned physical exception vector for the full guest,
+forced suspend/reset and device revocation, the loader-owned
+virtual-hardware state machine, and the final audit/CI gates.  CI builds
+only the guest; the KO is built locally against the DDK/KallRecon inputs.

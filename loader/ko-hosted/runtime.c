@@ -14,6 +14,7 @@
 #include <linux/kernel.h>
 #include <linux/mm.h>
 #include <linux/firmware.h>
+#include <linux/irqflags.h>
 #include <linux/printk.h>
 #include <linux/string.h>
 #include <linux/types.h>
@@ -43,8 +44,6 @@
 #define PROBE_IMAGE_SLOT (94ULL << 20)
 
 extern unsigned int hosted_boot_checkpoint;
-
-#define HOSTED_CALL_HOST_IRQ 0x1000UL
 
 /* Keep in lockstep with switch.S. */
 struct sdata {
@@ -165,6 +164,7 @@ static struct linux_boot_ctx boot_ctx;
 static char probe_detail[32] = "unknown";
 static bool probe_ping_seen;
 static u64 probe_progress;
+static u64 host_irq_count;
 static u64 counter_hz, timer_deadline;
 static bool timer_armed;
 
@@ -241,6 +241,25 @@ static long hosted_idle_host(struct sdata *sd, u64 max_ns, bool poll_timer)
 deliver:
 	timer_armed = false;
 	return HOSTED_EVENT_TIMER;
+}
+
+static void hosted_serve_physical_irq(void)
+{
+	unsigned long flags;
+
+	/* Let the normal host IRQ vector acknowledge and service the pending
+	 * host interrupt, then return to the guest with interrupts masked for
+	 * the rest of the guest IRQ handoff.
+	 */
+	local_irq_save(flags);
+	local_irq_enable();
+	isb();
+	local_irq_restore(flags);
+	host_irq_count++;
+	if (host_irq_count == 1)
+		pr_info("hosted: first physical host IRQ serviced\n");
+	else if (!(host_irq_count & 0x3ff))
+		pr_info("hosted: serviced %llu host IRQs\n", host_irq_count);
 }
 
 static int probe_guest_read(struct sdata *sd, u64 va, void *buf, size_t len)
@@ -457,6 +476,7 @@ static void host_handler(struct sdata *sd)
 	u64 a0 = sd->arg0, a1 = sd->arg1, a2 = sd->arg2;
 
 	if (hosted_stopping()) {
+		pr_info("hosted: forced stop at call=%llu\n", sd->call_id);
 		sd->exit_reason = GUEST_EXIT_STOPPED;
 		sd->exit_flag = 1;
 		return;
@@ -474,6 +494,8 @@ static void host_handler(struct sdata *sd)
 	case HOSTED_CALL_TRACE:
 		probe_progress = a0;
 		pr_info("hosted: guest trace=%llu\n", a0);
+		if (boot_ctx.active && a0 == 1)
+			sd->guest_irq_enable = 1;
 		if (hosted_boot_checkpoint && a0 == hosted_boot_checkpoint)
 			sd->exit_reason = GUEST_EXIT_CHECKPOINT;
 		break;
@@ -518,9 +540,15 @@ static void host_handler(struct sdata *sd)
 		sd->exit_reason = GUEST_EXIT_FAILED;
 		break;
 	case HOSTED_CALL_HOST_IRQ:
-		pr_info("hosted: forced guest IRQ at elr=%#llx spsr=%#llx\n",
-			sd->guest_elr_el1, sd->guest_spsr_el1);
-		sd->exit_reason = GUEST_EXIT_PREEMPTED;
+		if (boot_ctx.active) {
+			hosted_serve_physical_irq();
+			if (hosted_stopping())
+				sd->exit_reason = GUEST_EXIT_STOPPED;
+		} else {
+			pr_info("hosted: forced guest IRQ at elr=%#llx spsr=%#llx\n",
+				sd->guest_elr_el1, sd->guest_spsr_el1);
+			sd->exit_reason = GUEST_EXIT_PREEMPTED;
+		}
 		break;
 	case HOSTED_CALL_SMP_CPU:
 	case HOSTED_CALL_MEMORY:

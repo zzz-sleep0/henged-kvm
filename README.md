@@ -113,17 +113,24 @@ and the shared stub at each `SET_TTBR`.
 The writable `checkpoint` module parameter stops a full boot cooperatively
 at a guest TRACE id (1 through 15) or an initcall stage (`0x100` through
 `0x107`); zero disables it. A checkpoint exit reports `rc=0`,
-and the progress in dmesg. `stop` remains cooperative:
-the full Linux guest has not yet been moved onto the loader-owned physical
-IRQ path, so a full guest that stops making hostcalls cannot be preempted.
+and the progress in dmesg.  A full Linux guest arms physical host IRQ
+handoff at TRACE 1. Its IRQ entry then hands host IRQs to the loader, which
+services the pending host interrupt and resumes the guest; the guest's
+logical mask stays separate. `stop` is checked on every hostcall and every
+host IRQ handoff, so a running guest has a forced-stop point between
+hostcalls. The guest still owns VBAR: this is a patched guest IRQ hook,
+not yet a loader-owned vector.
 
 `irq run` is a focused proof of forced preemption: the generated guest
 spins without calling the loader, but a real host timer IRQ enters the
 loader-owned vector, records the interrupted ELR, and completes with
-`rc=0`. It does not yet virtualize the full Linux guest's
-VBAR/DAIF or resume a guest after an interrupt.
+`rc=0`.  The full guest boot with host IRQ handoff reached initcall stage
+`0x107` with `calls=819`, `refused=0`. A full-guest stop request during
+boot exited at the next guest hostcall (`call=18`); a dedicated
+no-hostcall full-guest spin is still needed to exercise stop specifically
+at the host IRQ handoff.
 
 The [hostcall ABI](docs/HOSTED-ABI-MATRIX.md),
 [ownership matrix](docs/HOSTED-STATE-MATRIX.md) and
-[switch contract](docs/SYSTEM-STATE-CONTRACT.md) describe the legacy
-execution model used as the migration reference.
+[switch contract](docs/SYSTEM-STATE-CONTRACT.md) describe the current and
+legacy execution models.

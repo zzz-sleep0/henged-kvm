@@ -4,7 +4,7 @@ This contract covers the single-worker implementation. Device validation is pend
 
 ## Execution model
 
-The guest is a trusted EL1 peer running on one pinned host kthread. The KPM switch stub installs early guest roots and restores the host context. Linux takes over its VBAR in __primary_switched. The single worker stays on CPU0 across host calls.
+The guest is a trusted EL1 peer running on one pinned host kthread. The KPM switch stub installs early guest roots and restores the host context. Linux takes over its VBAR in __primary_switched. At TRACE 1 the guest arms physical host IRQ handoff; its IRQ entry then hands physical host IRQs to the loader, which services them and resumes the guest. The single worker stays on CPU0 across host calls.
 
 The guest owns private page tables, guest memory, guest scheduler state, guest TLS and guest exception state. The host owns its current task, host page tables, host exception vectors, host per-CPU state, real IRQ/timer state and KPM lifecycle.
 
@@ -18,7 +18,7 @@ The guest owns private page tables, guest memory, guest scheduler state, guest T
 | `TPIDR_EL0` / `TPIDRRO_EL0` | guest | save and restore around every hostcall |
 | `SP_EL0` | guest | save host, clear or install guest value deliberately, restore host |
 | `SP` | current execution context | host stack for host C; guest stack only for guest; probe callbacks must not overwrite guest SP |
-| `DAIF` | host/guest policy | logical IRQ mask in guest memory, host DAIF restored only for worker sleep and final return |
+| `DAIF` | host/guest policy | logical IRQ mask in guest memory; after TRACE 1 physical I is unmasked and host IRQs enter the guest handoff, where the loader services them |
 | TCR_EL1 | shared architecture | check 39-bit VA and 4 KiB granules on entry, preserve on switches |
 | MAIR_EL1 | shared architecture | require normal write-back memory at index 0, preserve on switches |
 | SCTLR_EL1 | shared architecture | require MMU and caches, little endian, WXN clear, preserve on switches |
@@ -67,9 +67,9 @@ See the [call matrix](HOSTED-ABI-MATRIX.md) for sleep and event semantics.
 A terminal call returns through the original host stack frame. The worker
 publishes the final result after unwinding, then parks. A Linux image that
 was entered stays consumed until unload. A queued request can be canceled
-before entry. A full Linux guest can stop only at the next hostcall; the
-loader-owned-vector probe can also be exited when a real host IRQ enters
-that vector.
+before entry. A full Linux guest accepts a stop at the next hostcall or
+host IRQ handoff; the loader-owned-vector probe exits when a real host IRQ
+enters that vector. The full guest still owns VBAR.
 
 On unload KernelPatch first unlinks the module. The loader closes admission,
 waits for preexisting control readers via synchronize_rcu, joins the worker

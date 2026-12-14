@@ -22,7 +22,7 @@ This matrix is the decision boundary for future guest patches and KPM loader cha
 | TPIDR_EL0/RO | SHARED_ARCH | switch save/restore | switch only | mandatory |
 | TPIDR_EL1 | SHARED_ARCH | switch save/restore | switch only | mandatory |
 | SP / SP_EL0 | SHARED_ARCH | explicit guest/host stack ownership | switch only | mandatory; probes cannot overwrite guest SP |
-| DAIF physical IRQ mask | HOST_GLOBAL/SHARED_ARCH | guest-private logical mask and switch policy | atomic-safe | guest must not raw-unmask host IRQs |
+| DAIF physical IRQ mask | HOST_GLOBAL/SHARED_ARCH | guest-private logical mask; loader arms physical I after TRACE 1; host IRQs handed to loader | atomic-safe | guest owns no physical host IRQ policy |
 | TCR_EL1 | SHARED_ARCH | entry checks and switch save/restore | switch only | switch explicitly |
 | SCTLR_EL1 | SHARED_ARCH | entry checks and switch save/restore | switch only | no direct guest host write |
 | MAIR_EL1 | SHARED_ARCH | entry checks and switch save/restore | switch only | check AttrIndx 0 and save/restore |
@@ -33,8 +33,8 @@ This matrix is the decision boundary for future guest patches and KPM loader cha
 | Real host timer arm/cancel | HOST_GLOBAL | worker sleep | process-only | no direct timer register access |
 | Counter/frequency read | HOST_GLOBAL | read-only hostcall | atomic-safe | return signed/range-checked result |
 | Guest IRQ pending bitmap | GUEST_PRIVATE | consumed at IDLE | atomic-safe | timer bit only |
-| Physical GIC/IRQ routing | HOST_GLOBAL | KPM/host service | IRQ-safe | no direct guest GIC access |
-| IRQ injection/EOI | HOST_GLOBAL + guest shadow | explicit future ABI | IRQ-safe | not complete in current series |
+| Physical GIC/IRQ routing | HOST_GLOBAL | guest IRQ entry hands host IRQ to loader; KPM/host service | IRQ-safe | no direct guest GIC access; guest VBAR hook is not loader-owned |
+| IRQ injection/EOI | HOST_GLOBAL + guest shadow | host IRQ handoff only; explicit virtual injection ABI future | IRQ-safe | not complete in current series |
 | Console output | HOST_GLOBAL | declared only | unavailable | returns HOSTED_ENOSYS |
 | Guest panic reason | HOST_GLOBAL | emergency hostcall/ledger | panic-safe | no normal console dependency |
 | Physical contiguous block | HOST_GLOBAL/HOST_LIFETIME | KPM allocation and release | process-only | versioned descriptor and refcount needed |

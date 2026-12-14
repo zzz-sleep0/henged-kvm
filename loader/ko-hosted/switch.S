@@ -99,6 +99,7 @@
 	.equ HOST_MAIR_EL1, 448
 	.equ GUEST_MAIR_EL1, 456
 	.equ GUEST_IRQ_ENABLE, 464
+	.equ HOSTED_CALL_HOST_IRQ, 27
 
 	/* x19-x30: six pairs; keep the host stack 16-byte aligned. */
 	.equ HOST_FRAME_SIZE, 96
@@ -271,6 +272,15 @@ switch_guest_call:
 	mov	sp, x10
 	ldr	x0, [x9, #RETVAL]
 	ldr	x30, [x9, #GUEST_LR]
+	ldr	x10, [x9, #GUEST_IRQ_ENABLE]
+	cbz	x10, .Lhosted_guest_call_keep_masked
+	ldr	x10, [x9, #IN_PROBE]
+	cbnz	x10, .Lhosted_guest_call_keep_masked
+	ldr	x10, [x9, #CALL_ID]
+	cmp	x10, #HOSTED_CALL_HOST_IRQ
+	b.eq	.Lhosted_guest_call_keep_masked
+	msr	daifclr, #2
+.Lhosted_guest_call_keep_masked:
 	dsb	sy
 	isb
 	ret
