@@ -25,7 +25,9 @@ offset, extent, flags = struct.unpack_from("<QQQ", header, 8)
 require(offset == 0 and flags & 7 == 2, "need little-endian 4K arm64, offset zero")
 require(0 < args.map.stat().st_size <= 24 << 20, "invalid System.map size")
 wanted = {"_text", "_end", "__hosted_entry", "swapper_pg_dir",
-          "__pi_init_pg_dir", "__pi_init_pg_end"}
+          "__pi_init_pg_dir", "__pi_init_pg_end",
+          "__hosted_phys_map_start", "__hosted_phys_map_end",
+          "hosted_phys_map_area"}
 symbols = {}
 with args.map.open(encoding="utf-8") as f:
     for line in f:
@@ -48,6 +50,15 @@ start = symbols["__pi_init_pg_dir"]
 end = symbols["__pi_init_pg_end"]
 require(start % page == end % page == 0, "early page tables must be 4 KiB aligned")
 require(base <= start < end <= symbols["_end"], "bad early page table range in Image extent")
+map_start = symbols["__hosted_phys_map_start"]
+map_end = symbols["__hosted_phys_map_end"]
+require(map_start == symbols["hosted_phys_map_area"],
+        "hosted physical map symbol disagrees with its linker section")
+require(map_start % page == 0 and map_start >= end and map_end <= symbols["_end"],
+        "hosted physical map is outside the image or inside cleared BSS")
+# 2 GiB of 4 KiB chunks (8-byte g2h) plus a two-slot-per-chunk reverse index.
+require(map_end - map_start >= (8 << 20),
+        "hosted physical map area is too small")
 # Match patch 0017. The fixed, 2 MiB aligned image fits in one 1 GiB region.
 # Reserve the root, one PMD, seven segment pages and eight switch/FDT pages,
 # plus one PTE table per 2 MiB of image, including the final partial region.

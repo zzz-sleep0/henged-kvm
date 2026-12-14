@@ -38,12 +38,13 @@ def check_offset(header, dtb):
 
 def test(guest, template, work):
     abi = work / 'include/linux/hosted-abi.h'
+    memory = work / 'include/linux/hosted-memory.h'
     image = work / 'arch/arm64/boot/Image'
     symbols = work / 'System.map'
     config = work / '.config'
     dtb = work / 'guest.dtb'
     header = work / 'guest-files.h'
-    sources = {p: guest / p.relative_to(work) for p in (abi, image, symbols, config)}
+    sources = {p: guest / p.relative_to(work) for p in (abi, memory, image, symbols, config)}
     sources[dtb] = template
     for dest, source in sources.items():
         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -87,7 +88,9 @@ def test(guest, template, work):
         shutil.copyfile(sources[path], path)
 
     abi.write_bytes(abi.read_bytes() + b'\n#define ABI_MISMATCH 1\n')
-    reject(abi, 'Guest ABI header differs')
+    reject(abi, 'Guest hosted-abi.h differs')
+    memory.write_bytes(memory.read_bytes() + b'\n/* MEMORY_MISMATCH */\n')
+    reject(memory, 'Guest hosted-memory.h differs')
     with image.open('r+b') as data:
         data.seek(56)
         data.write(b'BAD!')
@@ -130,7 +133,7 @@ def test(guest, template, work):
     prepare()
     if check_offset(header, dtb) == first_offset or snapshot(dtb) != padded:
         sys.exit('DTB layout change was missed or the template was modified')
-    print('Verified three firmware records, two DTB layouts, repeat generation and ten rejections')
+    print('Verified three firmware records, two DTB layouts, repeat generation and eleven rejections')
 
 
 if __name__ == '__main__':
