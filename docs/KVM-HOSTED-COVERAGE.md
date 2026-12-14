@@ -234,6 +234,6 @@ and no forced preemption.
 Still missing: full Linux image/RAM page-table construction under scattered
 GPA/HPA backing, SET_TTBR validation and guest GPA/HPA conversion, full IRQ
 delivery, dedicated runtime worker, and enforcing the config / Image audit
-gates in CI. CI now builds the KO in the Dere3046 DDK-min container without
-rebuilding GKI. The next safe work is the guest-side GPA/HPA and
+gates in CI. CI builds only the guest; the KO is built locally against the
+DDK/KallRecon inputs. The next safe work is the guest-side GPA/HPA and
 configuration convergence needed for a real Linux boot.

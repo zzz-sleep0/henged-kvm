@@ -17,12 +17,13 @@ trap and ownership coverage checklist is in
 ## Native arm64 build
 
 The manual [build workflow](.github/workflows/build.yml) uses an arm64
-runner, LLVM 18, Linux v7.4-rc5 and Android common `android14-6.1.157_r00`.
-It applies the numbered patches in order, checks the shared ABI, builds the
-guest and host separately, and packages the KO. The `guest-arm64-4k` artifact contains the verified Image, System.map and
-resolved `.config`. The `guest-kernel` artifact
-contains `bundle/` and `diag/`. Diagnostics include the resolved configs,
-commit IDs, tool versions and hashes. No build step loads a module.
+runner, LLVM 18 and Linux v7.4-rc5.
+It applies the numbered patches in order, checks the shared ABI and builds
+the guest kernel. The `guest-arm64-4k` artifact contains the verified Image,
+System.map and resolved `.config`. Failure diagnostics are uploaded as
+`guest-kernel-diagnostics`. The host module is built locally against a DDK
+tree as described in [docs/LOCAL-KO-BUILD.md](docs/LOCAL-KO-BUILD.md); no
+build step loads a module.
 
 To build locally, use native arm64 Clang/LLD and LLVM tools, Python 3.11+
 with the standard library, make, dtc, libfdt.so.1, fdtget, fdtput, sha256sum and pahole.
