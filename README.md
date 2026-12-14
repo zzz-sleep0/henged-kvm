@@ -86,6 +86,10 @@ command enters `queued`. Wait for `state=done` and check `rc` for the result.
 | `populate` | Allocate zeroed 4 KiB pages, copy the staged files and fill the private DTB. |
 | `release` | Release all held pages and staged references synchronously. |
 | `stop` or `linux stop` | Request cancellation of queued or running work. |
+| `dry` / `run` | Build and optionally enter the generated HELLO/EXIT probe. |
+| `linux dry` / `linux run` | Build an entry-page guest mapping and run the bounded Linux probe. |
+| `linux boot dry` | Fill the guest map area, validate the full image/FDT mappings and build tables without entering the guest. |
+| `linux boot` | Enter the full Linux guest using the loader-built initial tables. |
 
 `verified` counts files checked by the current or last operation. `staged=1`
 means the complete set is held. A failed or canceled stage drops partial
@@ -100,10 +104,19 @@ parameter defaults to 160 MiB and accepts 160 through 2048 MiB, including
 128 MiB for bootstrap data. The loader uses order-0 pages. Allocation or
 copy failure releases those pages and preserves the staged firmware.
 Status shows the allocated MiB, page count and software index size.
-The guest still needs support for mapping scattered pages before entry.
+The 4K guest owns a loader-filled mode4 map area after the early stack, so
+its page-table and physical-address conversions can resolve the scattered
+host backing. `linux boot` additionally verifies every image page, the FDT
+and the shared stub at each `SET_TTBR`.
 
-The KO rejects `dry`, `run`, `linux`, `linux dry` and `linux run` with
-`-EOPNOTSUPP`. The [hostcall ABI](docs/HOSTED-ABI-MATRIX.md),
+The writable `checkpoint` module parameter stops a full boot cooperatively
+at a guest TRACE id (1 through 15) or an initcall stage (`0x100` through
+`0x107`); zero disables it. A checkpoint exit reports `rc=0`,
+`detail=checkpoint`, and the progress in dmesg. `stop` remains cooperative:
+the loader has not yet installed physical exception routing, so a guest
+that stops making hostcalls cannot be preempted.
+
+The [hostcall ABI](docs/HOSTED-ABI-MATRIX.md),
 [ownership matrix](docs/HOSTED-STATE-MATRIX.md) and
 [switch contract](docs/SYSTEM-STATE-CONTRACT.md) describe the legacy
 execution model used as the migration reference.

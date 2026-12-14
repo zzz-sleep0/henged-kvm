@@ -309,6 +309,8 @@ int main(void)
 	assert(command("linux run") == -ENODATA);
 	assert(command("linux dry") == -ENODATA);
 	assert(command("linux") == -ENODATA);
+	assert(command("linux boot") == -ENODATA);
+	assert(command("linux boot dry") == -ENODATA);
 	assert(command("stop") == -EALREADY);
 	assert(command("release") == -EALREADY);
 	queue_rc = -ENODEV;

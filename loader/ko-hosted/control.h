@@ -7,10 +7,10 @@
 
 /* The caller serializes these transitions with the same mutex as the worker. */
 enum phase { IDLE, QUEUED, RUNNING, STOPPING, DONE, UPLOADING };
-enum operation { OP_NONE, OP_CHECK, OP_VERIFY, OP_STAGE, OP_POPULATE, OP_RELEASE, OP_UPLOAD, OP_DRY, OP_RUN, OP_LINUX_DRY, OP_LINUX_RUN };
+enum operation { OP_NONE, OP_CHECK, OP_VERIFY, OP_STAGE, OP_POPULATE, OP_RELEASE, OP_UPLOAD, OP_DRY, OP_RUN, OP_LINUX_DRY, OP_LINUX_RUN, OP_LINUX_BOOT_DRY, OP_LINUX_BOOT };
 static const char * const operations[] = {
 	"none", "check", "verify", "stage", "populate", "release", "upload",
-	"dry", "run", "linux-dry", "linux-run"
+	"dry", "run", "linux-dry", "linux-run", "linux-boot-dry", "linux-boot"
 };
 
 struct guest_files {
@@ -111,7 +111,11 @@ static inline int submit(struct preflight_state *s, const char *buf, size_t coun
 		s->phase = STOPPING;
 		return 0;
 	}
-	if (sysfs_streq(buf, "linux run")) {
+	if (sysfs_streq(buf, "linux boot dry")) {
+		op = OP_LINUX_BOOT_DRY;
+	} else if (sysfs_streq(buf, "linux boot")) {
+		op = OP_LINUX_BOOT;
+	} else if (sysfs_streq(buf, "linux run")) {
 		op = OP_LINUX_RUN;
 	} else if (sysfs_streq(buf, "linux dry") || sysfs_streq(buf, "linux")) {
 		op = OP_LINUX_DRY;
@@ -149,7 +153,8 @@ static inline int submit(struct preflight_state *s, const char *buf, size_t coun
 				return -ENODATA;
 			if (s->staged.ram.count)
 				return -EALREADY;
-		} else if (op == OP_LINUX_DRY || op == OP_LINUX_RUN) {
+		} else if (op == OP_LINUX_DRY || op == OP_LINUX_RUN ||
+			   op == OP_LINUX_BOOT_DRY || op == OP_LINUX_BOOT) {
 			if (!s->staged.refs[0] || !s->staged.ram.count)
 				return -ENODATA;
 		} else if (op != OP_CHECK && op != OP_DRY && op != OP_RUN &&

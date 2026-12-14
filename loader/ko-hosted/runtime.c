@@ -34,11 +34,15 @@
 
 #define PROBE_PAGE_SIZE 4096UL
 #define PROBE_SHARED_PAGES 4U
-#define PROBE_MAX_TABLES 8U
+#define PROBE_MAX_TABLES 32U
 #define PROBE_PA_MASK 0x0000fffffffff000ULL
 #define PROBE_PTE_TABLE 0x3ULL
 #define PROBE_PTE_TYPE_PAGE 0x3ULL
 #define PROBE_PTE_ATTR (PROBE_PTE_TYPE_PAGE | PTE_SHARED | PTE_AF | PTE_DBM | PTE_UXN)
+#define PROBE_FDT_VA 0xffffffc100000000ULL
+#define PROBE_IMAGE_SLOT (94ULL << 20)
+
+extern unsigned int hosted_boot_checkpoint;
 
 /* Keep in lockstep with switch.S. */
 struct sdata {
@@ -110,6 +114,7 @@ enum {
 	GUEST_EXIT_FAILED,
 	GUEST_EXIT_RESET,
 	GUEST_EXIT_STOPPED,
+	GUEST_EXIT_CHECKPOINT,
 };
 
 static_assert(__builtin_offsetof(struct sdata, handler) == 88, "sdata handler");
@@ -127,12 +132,30 @@ extern char switch_sdata[], switch_host_enter[], switch_guest_call[];
 extern char vec_blob_start[], vec_blob_end[];
 
 struct probe_alloc {
+	struct page *shared_block;
 	struct page *shared[PROBE_SHARED_PAGES];
 	struct page *tables[PROBE_MAX_TABLES];
 	unsigned int nr_tables;
 	void *map;
 	struct sdata *sd;
 };
+
+struct linux_boot_ctx {
+	bool active;
+	const struct hosted_map *ram;
+	u64 text_va;
+	u64 image_gpa;
+	u64 image_size;
+	u64 entry_va;
+	u64 map_va;
+	u64 fdt_va;
+	u64 fdt_gpa;
+	u64 fdt_size;
+	u64 hc_va;
+	u64 shared_hpa[PROBE_SHARED_PAGES];
+};
+
+static struct linux_boot_ctx boot_ctx;
 
 static char probe_detail[32] = "unknown";
 static bool probe_ping_seen;
@@ -264,16 +287,190 @@ static int probe_guest_read(struct sdata *sd, u64 va, void *buf, size_t len)
 	return 0;
 }
 
+static int probe_guest_write(const struct hosted_map *ram, u64 gpa,
+			     const void *src, size_t len)
+{
+	while (len) {
+		unsigned long page_off = gpa & (PROBE_PAGE_SIZE - 1);
+		size_t n = min_t(size_t, len, PROBE_PAGE_SIZE - page_off);
+		struct page *p;
+		u64 hpa;
+		int rc = hosted_gpa_to_hpa(ram, gpa, &hpa);
+
+		if (rc)
+			return rc;
+		p = phys_to_page(hpa & ~(PROBE_PAGE_SIZE - 1));
+		if (!p)
+			return -EINVAL;
+		memcpy((char *)page_address(p) + page_off, src, n);
+		src = (const char *)src + n;
+		gpa += n;
+		len -= n;
+	}
+	return 0;
+}
+
+static void probe_guest_cache(const struct hosted_map *ram, u64 gpa, u64 size)
+{
+	u64 off;
+
+	for (off = 0; off < size; off += PROBE_PAGE_SIZE) {
+		u64 hpa;
+		struct page *p;
+		u64 va;
+
+		if (hosted_gpa_to_hpa(ram, gpa + off, &hpa))
+			return;
+		p = phys_to_page(hpa & ~(PROBE_PAGE_SIZE - 1));
+		if (!p)
+			return;
+		va = (u64)page_address(p);
+		hosted_dcache_clean(va, va + PROBE_PAGE_SIZE);
+		hosted_icache_inval(va, va + PROBE_PAGE_SIZE);
+	}
+}
+
+static int probe_walk_guest_leaf(const struct hosted_map *ram, u64 root_hpa,
+				 u64 va, u64 *leaf)
+{
+	u64 table = root_hpa;
+	int level;
+
+	if (!ram || !root_hpa || (root_hpa & (PROBE_PAGE_SIZE - 1)))
+		return -EINVAL;
+	for (level = 1; level <= 3; level++) {
+		unsigned int shift = 12 + (3 - level) * 9;
+		u64 gpa, entry;
+		u64 *p;
+
+		if (table & (PROBE_PAGE_SIZE - 1))
+			return -EINVAL;
+		if (hosted_hpa_to_gpa(ram, table, &gpa))
+			return -EINVAL;
+		p = page_address(phys_to_page(table));
+		if (!p)
+			return -EINVAL;
+		entry = p[(va >> shift) & 0x1ff];
+		if (level < 3) {
+			if ((entry & 3) != PROBE_PTE_TABLE)
+				return -EINVAL;
+			table = entry & PROBE_PA_MASK;
+		} else {
+			if ((entry & 3) != PROBE_PTE_TYPE_PAGE)
+				return -EINVAL;
+			*leaf = entry & PROBE_PA_MASK;
+		}
+	}
+	return 0;
+}
+
+static int probe_check_guest_map(const struct hosted_map *ram, u64 root_hpa,
+				 u64 va, u64 expected_gpa)
+{
+	u64 expected_hpa, leaf;
+	int rc;
+
+	rc = hosted_gpa_to_hpa(ram, expected_gpa, &expected_hpa);
+	if (rc)
+		return rc;
+	rc = probe_walk_guest_leaf(ram, root_hpa, va, &leaf);
+	if (rc)
+		return rc;
+	return leaf == (expected_hpa & PROBE_PA_MASK) ? 0 : -EIO;
+}
+
+static int probe_validate_ttbr(u64 root_gpa, u64 *root_hpa)
+{
+	const struct linux_boot_ctx *ctx = &boot_ctx;
+	u64 root;
+	u64 off;
+	unsigned int i;
+	int rc;
+
+	if (!ctx->active || !ctx->ram)
+		return -ENOSYS;
+	if (!root_gpa || (root_gpa & (PROBE_PAGE_SIZE - 1)))
+		return -EINVAL;
+	rc = hosted_gpa_to_hpa(ctx->ram, root_gpa, &root);
+	if (rc)
+		return rc;
+	if (!root || (root & (PROBE_PAGE_SIZE - 1)))
+		return -EINVAL;
+
+	for (i = 0; i < PROBE_SHARED_PAGES; i++) {
+		u64 leaf;
+
+		rc = probe_walk_guest_leaf(ctx->ram, root,
+					   ctx->hc_va + i * PROBE_PAGE_SIZE,
+					   &leaf);
+		if (rc || leaf != ctx->shared_hpa[i])
+			return -EINVAL;
+	}
+	/*
+	 * The image, its BSS and the map area must remain one contiguous,
+	 * owned mapping.  Walking every page catches a table entry that
+	 * resolves to an unowned or aliased HPA before the guest relies on it.
+	 */
+	for (off = 0; off < ctx->image_size; off += PROBE_PAGE_SIZE) {
+		if (probe_check_guest_map(ctx->ram, root,
+					  ctx->text_va + off,
+					  ctx->image_gpa + off))
+			return -EINVAL;
+	}
+	for (off = 0; off < ALIGN(ctx->fdt_size, PROBE_PAGE_SIZE);
+	     off += PROBE_PAGE_SIZE) {
+		rc = probe_check_guest_map(ctx->ram, root,
+					   ctx->fdt_va + off,
+					   ctx->fdt_gpa + off);
+		if (rc)
+			return -EINVAL;
+	}
+	*root_hpa = root;
+	return 0;
+}
+
+static long hosted_linux_set_ttbr(struct sdata *sd, u64 root_gpa)
+{
+	u64 root_hpa;
+	int rc;
+
+	if (!boot_ctx.active)
+		return HOSTED_ENOSYS;
+	rc = probe_validate_ttbr(root_gpa, &root_hpa);
+	if (rc) {
+		pr_err("hosted: guest TTBR %#llx rejected rc=%d\n", root_gpa, rc);
+		sd->exit_reason = GUEST_EXIT_REJECTED;
+		return HOSTED_ERANGE;
+	}
+	sd->guest_ttbr = root_hpa;
+	pr_info("hosted: verified guest TTBR=%#llx\n", root_hpa);
+	return HOSTED_TTBR_ACK;
+}
+
 static void host_handler(struct sdata *sd)
 {
 	u64 a0 = sd->arg0, a1 = sd->arg1, a2 = sd->arg2;
 
+	if (hosted_stopping()) {
+		sd->exit_reason = GUEST_EXIT_STOPPED;
+		sd->exit_flag = 1;
+		return;
+	}
 	sd->retval = HOSTED_OK;
 	switch (sd->call_id) {
 	case HOSTED_CALL_STAGE_OLD:
 	case HOSTED_CALL_STAGE:
+		probe_progress = a0;
+		pr_info("hosted: guest stage=%#llx\n", a0);
+		if (hosted_boot_checkpoint && a0 >= 0x100 &&
+		    a0 == hosted_boot_checkpoint)
+			sd->exit_reason = GUEST_EXIT_CHECKPOINT;
+		break;
 	case HOSTED_CALL_TRACE:
 		probe_progress = a0;
+		pr_info("hosted: guest trace=%llu\n", a0);
+		if (hosted_boot_checkpoint && a0 == hosted_boot_checkpoint)
+			sd->exit_reason = GUEST_EXIT_CHECKPOINT;
 		break;
 	case HOSTED_CALL_HELLO:
 		if (a0 == 0x4243 || a0 == 0x45)
@@ -284,8 +481,7 @@ static void host_handler(struct sdata *sd)
 		sd->exit_reason = GUEST_EXIT_FAULT;
 		break;
 	case HOSTED_CALL_SET_TTBR:
-		/* The probe does not own a persistent Linux table yet. */
-		sd->retval = HOSTED_ENOSYS;
+		sd->retval = hosted_linux_set_ttbr(sd, a0);
 		break;
 	case HOSTED_CALL_IDLE:
 		sd->retval = hosted_idle_host(sd, a0, true);
@@ -370,12 +566,12 @@ static void probe_release(struct probe_alloc *a)
 		vunmap(a->map);
 		a->map = NULL;
 	}
-	for (i = 0; i < PROBE_SHARED_PAGES; i++) {
-		if (a->shared[i]) {
-			__free_pages(a->shared[i], 0);
-			a->shared[i] = NULL;
-		}
+	if (a->shared_block) {
+		__free_pages(a->shared_block,
+			     get_order(PROBE_SHARED_PAGES * PROBE_PAGE_SIZE));
+		a->shared_block = NULL;
 	}
+	memset(a->shared, 0, sizeof(a->shared));
 	for (i = 0; i < a->nr_tables; i++) {
 		if (a->tables[i]) {
 			__free_pages(a->tables[i], 0);
@@ -541,11 +737,12 @@ static int probe_setup(struct probe_alloc *a, u64 extra_va, u64 extra_pa,
 	if (blob_size > 0x800 || vec_size != 0x800)
 		return -EINVAL;
 
-	for (i = 0; i < PROBE_SHARED_PAGES; i++) {
-		a->shared[i] = probe_alloc_page();
-		if (!a->shared[i])
-			return -ENOMEM;
-	}
+	a->shared_block = alloc_pages(GFP_KERNEL | __GFP_ZERO,
+				      get_order(PROBE_SHARED_PAGES * PROBE_PAGE_SIZE));
+	if (!a->shared_block)
+		return -ENOMEM;
+	for (i = 0; i < PROBE_SHARED_PAGES; i++)
+		a->shared[i] = nth_page(a->shared_block, i);
 
 	a->map = vmap(a->shared, PROBE_SHARED_PAGES, VM_MAP | VM_ALLOC,
 		      __pgprot(PROBE_PTE_ATTR | PTE_PXN));
@@ -609,6 +806,60 @@ static int probe_setup(struct probe_alloc *a, u64 extra_va, u64 extra_pa,
 	return 0;
 }
 
+static int probe_map_guest_range(struct probe_alloc *a,
+				 const struct hosted_map *ram, u64 gpa, u64 va,
+				 u64 size, u64 attr)
+{
+	u64 off;
+
+	if (!size || !a->sd)
+		return -EINVAL;
+	size = ALIGN(size, PROBE_PAGE_SIZE);
+	for (off = 0; off < size; off += PROBE_PAGE_SIZE) {
+		u64 hpa;
+		int rc = hosted_gpa_to_hpa(ram, gpa + off, &hpa);
+
+		if (rc)
+			return rc;
+		if (hpa & (PROBE_PAGE_SIZE - 1))
+			return -EINVAL;
+		rc = probe_map_page(a, a->sd->guest_ttbr, va + off, hpa, attr);
+		if (rc)
+			return rc;
+	}
+	return 0;
+}
+
+static int probe_publish_map(const struct hosted_map *ram, u64 text,
+			     u64 image_gpa, u64 map_va)
+{
+	u64 map_gpa = image_gpa + (map_va - text);
+	u64 g2h_off = __builtin_offsetof(struct hosted_phys_map_area, g2h);
+	u64 h2g_off = __builtin_offsetof(struct hosted_phys_map_area, h2g);
+	struct hosted_map guest = {};
+	int rc;
+
+	if (!ram || (map_va & (PROBE_PAGE_SIZE - 1)))
+		return -EINVAL;
+	if (!ram->count || ram->count > HOSTED_MAX_PAGES ||
+	    ram->slots > HOSTED_MAX_MAP_SLOTS)
+		return -EINVAL;
+	guest.base = ram->base;
+	guest.capacity = ram->capacity;
+	guest.slots = ram->slots;
+	guest.count = ram->count;
+	guest.g2h = (unsigned long long *)(map_va + g2h_off);
+	guest.h2g = (unsigned int *)(map_va + h2g_off);
+	rc = probe_guest_write(ram, map_gpa, &guest, sizeof(guest));
+	if (!rc)
+		rc = probe_guest_write(ram, map_gpa + g2h_off, ram->g2h,
+				       ram->count * sizeof(*ram->g2h));
+	if (!rc)
+		rc = probe_guest_write(ram, map_gpa + h2g_off, ram->h2g,
+				       ram->slots * sizeof(*ram->h2g));
+	return rc;
+}
+
 static int probe_prepare(void)
 {
 	set_probe_detail("in-progress");
@@ -639,10 +890,8 @@ static int probe_prepare(void)
 	return 0;
 }
 
-static int probe_flush_and_enter(struct probe_alloc *a, bool dry)
+static int probe_flush_and_enter(struct probe_alloc *a, bool dry, bool boot)
 {
-	int rc;
-
 	hosted_dcache_clean((u64)a->map,
 			    (u64)a->map + PROBE_SHARED_PAGES * PROBE_PAGE_SIZE);
 	hosted_icache_inval((u64)a->map,
@@ -662,6 +911,34 @@ static int probe_flush_and_enter(struct probe_alloc *a, bool dry)
 	hosted_migrate_enable();
 	if (a->sd->exit_flag != 1) {
 		set_probe_detail("no-exit");
+		return -EIO;
+	}
+	if (boot) {
+		if (a->sd->exit_reason == GUEST_EXIT_REJECTED) {
+			set_probe_detail("ttbr-rejected");
+			return -EACCES;
+		}
+		if (a->sd->exit_reason == GUEST_EXIT_FAILED) {
+			set_probe_detail("guest-failed");
+			return -ENOENT;
+		}
+		if (a->sd->exit_reason == GUEST_EXIT_STOPPED) {
+			set_probe_detail("stopped");
+			return -ECANCELED;
+		}
+		if (a->sd->exit_reason == GUEST_EXIT_CHECKPOINT) {
+			set_probe_detail("checkpoint");
+			return 0;
+		}
+		if (a->sd->exit_reason == GUEST_EXIT_FAULT) {
+			set_probe_detail("fault");
+			return -EFAULT;
+		}
+		if (a->sd->exit_reason == GUEST_EXIT_REQUESTED) {
+			set_probe_detail("boot-exit");
+			return 0;
+		}
+		set_probe_detail("boot-no-exit");
 		return -EIO;
 	}
 	if (a->sd->exit_reason == GUEST_EXIT_REQUESTED && probe_ping_seen) {
@@ -694,7 +971,7 @@ int hosted_probe(bool dry)
 	call_va = va + (u64)(switch_guest_call - switch_blob_start);
 	probe_emit_program(a.map, call_va);
 	a.sd->guest_entry = va + PROBE_PAGE_SIZE;
-	rc = probe_flush_and_enter(&a, dry);
+	rc = probe_flush_and_enter(&a, dry, false);
 out:
 	probe_release(&a);
 	if (rc) {
@@ -752,27 +1029,50 @@ static int probe_find_sym(const char *buf, size_t size, const char *name,
 	return -ENOENT;
 }
 
-int hosted_linux_probe(bool dry, const struct hosted_map *ram,
+int hosted_linux_probe(bool dry, bool boot, const struct hosted_map *ram,
 		       const struct firmware *image,
-		       const struct firmware *symbols)
+		       const struct firmware *symbols,
+		       const struct firmware *dtb)
 {
 	struct probe_alloc a = {};
-	u64 text, entry, entry_pa, gpa, image_hpa, va;
+	struct linux_boot_ctx ctx = {};
+	u64 text, end, entry, entry_pa, gpa, image_hpa, va;
+	u64 image_gpa, map_va = 0, map_gpa = 0;
+	u64 fdt_gpa = 0, fdt_size = 0;
+	u64 extra_va;
 	const struct page *dummy;
 	int rc;
 
 	if (!ram || !image || !symbols || !image->data || !symbols->data ||
 	    !image->size || !symbols->size || !hosted_map_valid(ram))
 		return -EINVAL;
+	if (boot && (!dtb || !dtb->data || !dtb->size))
+		return -EINVAL;
 	if (probe_find_sym((const char *)symbols->data, symbols->size, "_text", &text) ||
 	    probe_find_sym((const char *)symbols->data, symbols->size,
 			   "__hosted_entry", &entry))
 		return -ENODATA;
+	if (boot) {
+		if (probe_find_sym((const char *)symbols->data, symbols->size,
+				   "_end", &end) ||
+		    probe_find_sym((const char *)symbols->data, symbols->size,
+				   "hosted_phys_map_area", &map_va))
+			return -ENODATA;
+		if (!end || end <= text || end - text > PROBE_IMAGE_SLOT)
+			return -EINVAL;
+		if ((map_va & (PROBE_PAGE_SIZE - 1)) || map_va < text ||
+		    map_va + sizeof(struct hosted_phys_map_area) > end)
+			return -EINVAL;
+		if (ALIGN(dtb->size, PROBE_PAGE_SIZE) >
+		    PROBE_GUEST_IMAGE_OFF - PROBE_GUEST_DTB_OFF)
+			return -EINVAL;
+	}
 	if (!text || entry < text || (entry & (PROBE_PAGE_SIZE - 1)) ||
 	    entry - text > image->size - PROBE_PAGE_SIZE)
 		return -EINVAL;
 
-	gpa = ram->base + PROBE_GUEST_IMAGE_OFF + (entry - text);
+	image_gpa = ram->base + PROBE_GUEST_IMAGE_OFF;
+	gpa = image_gpa + (entry - text);
 	rc = hosted_gpa_to_hpa(ram, gpa, &image_hpa);
 	if (rc)
 		return rc;
@@ -780,41 +1080,108 @@ int hosted_linux_probe(bool dry, const struct hosted_map *ram,
 	entry_pa = image_hpa;
 	if (!entry_pa || entry_pa >= HOSTED_PA_LIMIT)
 		return -EINVAL;
+	if (boot) {
+		map_gpa = image_gpa + (map_va - text);
+		fdt_gpa = ram->base + PROBE_GUEST_DTB_OFF;
+		fdt_size = dtb->size;
+	}
 
 	rc = probe_prepare();
 	if (rc)
 		return rc;
-	rc = probe_setup(&a, entry, entry_pa, &va);
+	extra_va = boot ? 0 : entry;
+	rc = probe_setup(&a, extra_va, entry_pa, &va);
 	if (rc) {
 		if (!strcmp(probe_detail, "in-progress"))
 			set_probe_detail("setup-failed");
 		goto out;
 	}
-	a.sd->guest_entry = entry;
-	a.sd->guest_arg0 = ram->base + PROBE_GUEST_DTB_OFF;
-	a.sd->guest_arg1 = (1ULL << 63) | 0xe11ULL;
-	a.sd->guest_arg2 = va;
-	a.sd->guest_arg3 = page_to_phys(a.shared[0]);
-	a.sd->guest_arg4 = ram->base + PROBE_GUEST_IMAGE_OFF;
-	a.sd->guest_arg5 = 0x4b4f;
-	/* The image page was copied by populate; make it visible before entry. */
-	dummy = phys_to_page(entry_pa);
-	if (dummy) {
-		hosted_dcache_clean((u64)page_address(dummy),
-				    (u64)page_address(dummy) + PROBE_PAGE_SIZE);
-		hosted_icache_inval((u64)page_address(dummy),
-				    (u64)page_address(dummy) + PROBE_PAGE_SIZE);
+	if (boot) {
+		u64 expected;
+		unsigned int i;
+
+		rc = probe_map_guest_range(&a, ram, image_gpa, text,
+					   end - text, PROBE_PTE_ATTR);
+		if (rc) {
+			set_probe_detail("image-map-failed");
+			goto out;
+		}
+		rc = probe_map_guest_range(&a, ram, fdt_gpa, PROBE_FDT_VA,
+					   fdt_size, PROBE_PTE_ATTR);
+		if (rc) {
+			set_probe_detail("fdt-map-failed");
+			goto out;
+		}
+		rc = probe_publish_map(ram, text, image_gpa, map_va);
+		if (rc) {
+			set_probe_detail("map-publish-failed");
+			goto out;
+		}
+		if ((probe_walk_leaf(a.sd->guest_ttbr, entry) & PROBE_PA_MASK) !=
+		    entry_pa) {
+			set_probe_detail("entry-map-failed");
+			rc = -EIO;
+			goto out;
+		}
+		if (hosted_gpa_to_hpa(ram, map_gpa, &expected) ||
+		    (probe_walk_leaf(a.sd->guest_ttbr, map_va) & PROBE_PA_MASK) !=
+		    (expected & PROBE_PA_MASK)) {
+			set_probe_detail("map-map-failed");
+			rc = -EIO;
+			goto out;
+		}
+		ctx.active = true;
+		ctx.ram = ram;
+		ctx.text_va = text;
+		ctx.image_gpa = image_gpa;
+		ctx.image_size = end - text;
+		ctx.entry_va = entry;
+		ctx.map_va = map_va;
+		ctx.fdt_va = PROBE_FDT_VA;
+		ctx.fdt_gpa = fdt_gpa;
+		ctx.fdt_size = fdt_size;
+		ctx.hc_va = va;
+		for (i = 0; i < PROBE_SHARED_PAGES; i++)
+			ctx.shared_hpa[i] = page_to_phys(a.shared[i]);
+		boot_ctx = ctx;
+		probe_guest_cache(ram, image_gpa, end - text);
+		a.sd->guest_entry = entry;
+		a.sd->guest_arg0 = ram->base + PROBE_GUEST_DTB_OFF;
+		a.sd->guest_arg1 = (1ULL << 63) | 0xe11ULL;
+		a.sd->guest_arg2 = va;
+		a.sd->guest_arg3 = page_to_phys(a.shared[0]);
+		a.sd->guest_arg4 = image_gpa;
+		a.sd->guest_arg5 = 1;
+	} else {
+		a.sd->guest_entry = entry;
+		a.sd->guest_arg0 = ram->base + PROBE_GUEST_DTB_OFF;
+		a.sd->guest_arg1 = (1ULL << 63) | 0xe11ULL;
+		a.sd->guest_arg2 = va;
+		a.sd->guest_arg3 = page_to_phys(a.shared[0]);
+		a.sd->guest_arg4 = image_gpa;
+		a.sd->guest_arg5 = 0x4b4f;
+		/* The image page was copied by populate; make it visible before entry. */
+		dummy = phys_to_page(entry_pa);
+		if (dummy) {
+			hosted_dcache_clean((u64)page_address(dummy),
+					    (u64)page_address(dummy) + PROBE_PAGE_SIZE);
+			hosted_icache_inval((u64)page_address(dummy),
+					    (u64)page_address(dummy) + PROBE_PAGE_SIZE);
+		}
 	}
-	rc = probe_flush_and_enter(&a, dry);
+	rc = probe_flush_and_enter(&a, dry, boot);
 out:
+	memset(&boot_ctx, 0, sizeof(boot_ctx));
 	probe_release(&a);
 	if (rc) {
-		pr_err("hosted: linux probe failed rc=%d detail=%s\n", rc, probe_detail);
+		pr_err("hosted: linux %s failed rc=%d detail=%s\n",
+		       boot ? "boot" : "probe", rc, probe_detail);
 		hosted_ledger_dump(16);
 	} else {
-		pr_info("hosted: linux probe %s complete calls=%llu refused=%llu\n",
-			dry ? "dry" : "run", hosted_ledger_calls(),
-			hosted_ledger_refusals());
+		pr_info("hosted: linux %s %s complete calls=%llu refused=%llu progress=%#llx\n",
+			boot ? "boot" : "probe", dry ? "dry" : "run",
+			hosted_ledger_calls(), hosted_ledger_refusals(),
+			probe_progress);
 	}
 	return rc;
 }

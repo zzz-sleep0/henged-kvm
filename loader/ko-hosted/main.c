@@ -32,6 +32,9 @@ static void set_diagnostic(const char *stage, const char *file, const char *deta
 static unsigned int ram_mib = GUEST_MIN_MIB;
 module_param(ram_mib, uint, 0400);
 MODULE_PARM_DESC(ram_mib, "Total guest MiB for populate, including 128 MiB of bootstrap space");
+unsigned int hosted_boot_checkpoint;
+module_param_named(checkpoint, hosted_boot_checkpoint, uint, 0644);
+MODULE_PARM_DESC(checkpoint, "Stop at this guest trace id or initcall stage (0 disables)");
 static_assert(sizeof(struct hosted_ledger_rec) == 56);
 static_assert(sizeof(struct hosted_ledger_hdr) == 32);
 
@@ -226,11 +229,15 @@ static void preflight(struct work_struct *work)
 		if (rc)
 			set_diagnostic("probe", NULL, hosted_probe_detail());
 	}
-	if (!rc && (op == OP_LINUX_DRY || op == OP_LINUX_RUN)) {
+	if (!rc && (op == OP_LINUX_DRY || op == OP_LINUX_RUN ||
+		    op == OP_LINUX_BOOT_DRY || op == OP_LINUX_BOOT)) {
 		set_diagnostic("linux-probe", NULL, "in-progress");
-		rc = hosted_linux_probe(op == OP_LINUX_DRY, &state.staged.ram,
+		rc = hosted_linux_probe(op == OP_LINUX_DRY || op == OP_LINUX_BOOT_DRY,
+					op == OP_LINUX_BOOT_DRY || op == OP_LINUX_BOOT,
+					&state.staged.ram,
 					state.staged.refs[GUEST_IMAGE],
-					state.staged.refs[GUEST_SYMBOLS]);
+					state.staged.refs[GUEST_SYMBOLS],
+					state.staged.refs[GUEST_DTB]);
 		if (rc)
 			set_diagnostic("linux-probe", NULL, hosted_probe_detail());
 	}

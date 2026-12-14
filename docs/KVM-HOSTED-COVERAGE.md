@@ -231,9 +231,17 @@ and no forced preemption.
   against the 49217508305 artifacts, repeated `run`, and module unload all
   succeed.
 
-Still missing: full Linux image/RAM page-table construction under scattered
-GPA/HPA backing, SET_TTBR validation and guest GPA/HPA conversion, full IRQ
-delivery, dedicated runtime worker, and enforcing the config / Image audit
-gates in CI. CI builds only the guest; the KO is built locally against the
-DDK/KallRecon inputs. The next safe work is the guest-side GPA/HPA and
-configuration convergence needed for a real Linux boot.
+The 4K mode4 map area, full image/FDT mapping and `SET_TTBR` validation are
+implemented.  A real guest run reached `sched_init`, then, after forcing
+vmemmap to base pages, reached TRACE 15 (`rest_init`) and initcall stages
+`0x100` through `0x107` with 1231 calls and no refusals.  A vmemmap PMD block
+had mapped 2 MiB of guest physical addresses to one host block even though
+the mode4 host pages are sparse; that corruption explained the crash in
+`sched_init` and was fixed by the base-page vmemmap path.  Full checkpoint
+evidence is in the KO logs; checkpoints use the `checkpoint` module
+parameter and exit cooperatively.
+
+Still missing: loaded physical exception/interrupt routing, forced
+suspend/reset and device revocation, the loader-owned virtual-hardware
+state machine, and the final audit/CI gates.  CI builds only the guest; the
+KO is built locally against the DDK/KallRecon inputs.

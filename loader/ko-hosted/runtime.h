@@ -15,9 +15,10 @@ bool hosted_stopping(void);
 #include "../../abi/hosted-memory.h"
 
 int hosted_probe(bool dry);
-int hosted_linux_probe(bool dry, const struct hosted_map *ram,
+int hosted_linux_probe(bool dry, bool boot, const struct hosted_map *ram,
 		       const struct firmware *image,
-		       const struct firmware *symbols);
+		       const struct firmware *symbols,
+		       const struct firmware *dtb);
 const char *hosted_probe_detail(void);
 
 #endif /* HOSTED_RUNTIME_H */
