@@ -13,23 +13,24 @@ The control interface submits work separately under RCU.
 | 3 | SET_TTBR | Root PA | Boot only, validate image, FDT and four shared pages, acknowledge with 0x47545442 or exit rejected |
 | 4 | IDLE | Requested maximum ns, 0 selects 20 ms | Sleep capped by one deadline and a 20 ms request limit, return event bits |
 | 5 | YIELD | None | Request a 1 ms sleep, pending timer preserved |
-| 6 | TRACE | Boot checkpoint | Update progress; may return HOSTED_EVENT_SPIN for a loader-requested no-hostcall spin |
+| 6 | TRACE | Boot checkpoint | Update progress; may return HOSTED_EVENT_SPIN for a no-hostcall spin or HOSTED_EVENT_VHW for the guest vhw query test |
 | 16 | STAGE | Boot stage | Update progress |
 | 17 | EXIT | Reason | Finish the guest |
 | 18 | TIME | 0 counter, 1 realtime, 2 frequency | Virtual counter ticks, optional Unix ns, or ticks per second |
 | 19 | IRQ_SET | 0 or 1 | Legacy notification, no physical mask change |
-| 20 | CONSOLE | Guest VA and length | ENOSYS, pointer never dereferenced |
+| 20 | CONSOLE | Guest VA and length | Bounded copy of guest console bytes; invalid length or unreadable VA returns EINVAL |
 | 21 | SMP_CPU | CPU and entry | EPERM |
 | 22 | TIMER | Relative ns, zero cancels | Replace the single software deadline, no physical timer programming |
 | 23 | MEMORY | Bytes and flags | EPERM |
 | 24 | RESET | Reboot or poweroff | End the guest, leave the phone running |
 | 25 | FAIL | Fatal reason | Unwind to the worker without resuming the guest |
 | 27 | HOST_IRQ | Physical IRQ trap | Guest IRQ entry hands a host IRQ to the loader; the loader services it and may stop the guest |
+| 28 | VHW | Device id (memory=0, time=1, timer=2, console=3, irq=4) | 0 while present, EPERM while denied/revoked, EINVAL outside 0..4 |
 | 0xffff | EXIT_OLD | Legacy reason | Terminal probe exit |
 
 ## Return values and timing
 
-IDs 0 through 6 and 0xffff are stable. LAST is 28. Unknown calls return
+IDs 0 through 6 and 0xffff are stable. LAST is 29. Unknown calls return
 HOSTED_ENOSYS. The negative codes in the ABI are distinct from Linux errno.
 Each call records its signed return value once. Positive payloads count as
 success. A failure report accepted by the worker can have a zero ABI result
@@ -46,6 +47,12 @@ TRACE 1; it is not a guest-controlled virtual IRQ injection path.
 When module parameter `guest_spin` is set, TRACE 1 returns
 `HOSTED_EVENT_SPIN` and the guest loops without another hostcall; the next
 host IRQ can then force a stop.
+When module parameter `guest_vhw` is set, TRACE 1 returns
+`HOSTED_EVENT_VHW`; the guest test loop checks raw TIME access and the VHW
+query for every other device, reports a denied device through TRACE
+(`0x200` for TIME, `0x100 + dev` for a query), and fails. `deny` sets the
+same presence bit as `revoke` but does not force a guest exit; subsequent
+hostcalls for that device return EPERM.
 
 STOP is checked at every hostcall and every host IRQ handoff. At a hostcall
 a terminal guest reason takes precedence over a simultaneous host stop.

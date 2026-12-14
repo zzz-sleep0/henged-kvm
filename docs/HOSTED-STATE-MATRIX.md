@@ -43,7 +43,8 @@ This matrix is the decision boundary for future guest patches and KPM loader cha
 | CPU_ON/OFF/SMP | HOST_GLOBAL | future hostcall | process-only | disabled phase 1 |
 | Guest thread stop/reap | HOST_LIFETIME | KPM lifecycle | process-only | mandatory before reload/run |
 | Panic notifier/work/timer cleanup | HOST_LIFETIME | KPM lifecycle | process-only | no notifier or async timer registered |
-| Virtual hardware presence ledger | HOST_GLOBAL | loader control/status; guest sees only hostcalls | process-only | memory/time/timer/console/irq bits; populate/reset restore, revoke is terminal |
+| Virtual hardware presence ledger | HOST_GLOBAL | loader control/status; guest queries via HOSTED_CALL_VHW | process-only | memory/time/timer/console/irq bits; populate/reset restore, deny controls access, revoke is terminal |
+| Virtual device access control | HOST_GLOBAL | hostcall-to-device mapping; denied calls return EPERM | atomic-safe | deny marks without exit, guest query observes the bit |
 | Forced reset/revoke exit | HOST_LIFETIME | force flag checked at hostcall or host IRQ handoff | process-only | no guest cooperation; reset repopulates and re-enters, revoke is terminal |
 | Guest vector forwarding stubs | GUEST_PRIVATE | loader vector saves x16/x17, branches to 16 stubs; stubs restore and enter original vectors | exception entry | fixed 16-byte stride; loader resolves hosted_vec_stubs |
 

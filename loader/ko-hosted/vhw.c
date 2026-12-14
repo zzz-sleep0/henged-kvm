@@ -70,6 +70,17 @@ int hosted_vhw_revoke(const char *name)
 	return rc;
 }
 
+bool hosted_vhw_is_revoked(unsigned int dev)
+{
+	unsigned long flags;
+	bool revoked;
+
+	spin_lock_irqsave(&vhw_lock, flags);
+	revoked = dev < HOSTED_VHW_COUNT && (revoked_mask & (1U << dev));
+	spin_unlock_irqrestore(&vhw_lock, flags);
+	return revoked;
+}
+
 u32 hosted_vhw_revoked_mask(void)
 {
 	unsigned long flags;

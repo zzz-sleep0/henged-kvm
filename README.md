@@ -87,6 +87,7 @@ command enters `queued`. Wait for `state=done` and check `rc` for the result.
 | `release` | Release all held pages and staged references synchronously. |
 | `stop` or `linux stop` | Request cancellation of queued or running work. |
 | `reset` | With `linux boot` running, reset the virtual-hardware ledger, force an exit at the next hostcall or host IRQ handoff, reload the staged guest into fresh RAM, and re-enter within the same operation. |
+| `deny <memory\|time\|timer\|console\|irq>` | With `linux boot` running, mark one virtual facility unavailable without terminating the guest; matching hostcalls and the guest VHW query return EPERM. |
 | `revoke <memory\|time\|timer\|console\|irq>` | With `linux boot` running, revoke one virtual facility and force an exit at the next hostcall or host IRQ handoff. |
 | `dry` / `run` | Build and optionally enter the generated HELLO/EXIT probe. |
 | `linux dry` / `linux run` | Build an entry-page guest mapping and run the bounded Linux probe. |
@@ -149,12 +150,20 @@ every facility present. `reset` during a running full guest resets the
 ledger, forces an exit, then reloads the same staged image into fresh guest
 RAM and re-enters while the `linux boot` operation stays running.
 `revoke <name>` marks one facility revoked and forces a terminal exit.
+`deny <name>` marks the same availability bit without terminating the guest;
+the guest can query it with `HOSTED_CALL_VHW`, and matching hostcalls return
+`HOSTED_EPERM`.
 With the spin guest, `revoke console` ended `rc=-1` with
 `detail=revoked` and `vhw_revoked=0x8`. A `reset` logged
 `forced reset at call=27`, the operation remained running, a second
 `guest spin requested` and loader-owned VBAR appeared, and `vhw_resets`
 increased; a following `stop` ended at `call=27`. Device backends beyond the
-presence ledger are not implemented yet.
+hostcall-backed facilities are not implemented yet.
+
+The guest `guest_vhw=1` test mode checks the new ABI. With `deny time`, the
+guest loop reported `guest trace=512` (raw TIME access denied) and ended
+`rc=-2`, `detail=guest-failed`, `vhw_revoked=0x2`. With `deny console`, it
+reported `guest trace=259` (VHW query denied) and `vhw_revoked=0x8`.
 
 The [hostcall ABI](docs/HOSTED-ABI-MATRIX.md),
 [ownership matrix](docs/HOSTED-STATE-MATRIX.md) and

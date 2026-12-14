@@ -39,6 +39,9 @@ MODULE_PARM_DESC(checkpoint, "Stop at this guest trace id or initcall stage (0 d
 unsigned int hosted_guest_spin;
 module_param_named(guest_spin, hosted_guest_spin, uint, 0644);
 MODULE_PARM_DESC(guest_spin, "Return HOSTED_EVENT_SPIN from TRACE 1 for a no-hostcall stop test");
+unsigned int hosted_guest_vhw;
+module_param_named(guest_vhw, hosted_guest_vhw, uint, 0644);
+MODULE_PARM_DESC(guest_vhw, "Return HOSTED_EVENT_VHW from TRACE 1 for the guest-visible vhw query test");
 static_assert(sizeof(struct hosted_ledger_rec) == 56);
 static_assert(sizeof(struct hosted_ledger_hdr) == 32);
 
@@ -157,11 +160,27 @@ static bool full_guest_op(enum operation op)
 	return op == OP_LINUX_BOOT;
 }
 
+static int parse_vhw_name(const char *buf, size_t count, size_t prefix,
+			  char *name, size_t name_len)
+{
+	size_t len = count - prefix;
+
+	if (!len)
+		return -EINVAL;
+	if (buf[count - 1] == '\n')
+		len--;
+	if (!len || len >= name_len ||
+	    memchr(buf + prefix, '\0', len) || memchr(buf + prefix, '\n', len))
+		return -EINVAL;
+	memcpy(name, buf + prefix, len);
+	name[len] = '\0';
+	return 0;
+}
+
 /* Called with lock held, before the generic submit parser. */
 static int force_command(const char *buf, size_t count)
 {
 	char name[24];
-	size_t len;
 	int rc;
 
 	if (sysfs_streq(buf, "reset")) {
@@ -180,22 +199,33 @@ static int force_command(const char *buf, size_t count)
 		if (state.phase != RUNNING || !full_guest_op(state.op) ||
 		    state.force_reason != HOSTED_FORCE_NONE)
 			return -EALREADY;
-		len = count - 7;
-		if (len && buf[count - 1] == '\n')
-			len--;
-		if (!len || len >= sizeof(name) ||
-		    memchr(buf + 7, '\0', len) || memchr(buf + 7, '\n', len))
-			return -EINVAL;
-		memcpy(name, buf + 7, len);
-		name[len] = '\0';
-		rc = hosted_vhw_revoke(name);
+		rc = parse_vhw_name(buf, count, 7, name, sizeof(name));
 		if (rc)
+			return rc;
+		rc = hosted_vhw_revoke(name);
+		if (rc && rc != -EALREADY)
 			return rc;
 		state.force_reason = HOSTED_FORCE_REVOKE;
 		strscpy(state.stage, "revoke", sizeof(state.stage));
 		strscpy(state.file, "-", sizeof(state.file));
 		strscpy(state.detail, "revoke-requested", sizeof(state.detail));
 		pr_info("hosted: force revoke of %s requested\n", name);
+		return 0;
+	}
+	if (count > 5 && !strncmp(buf, "deny ", 5)) {
+		if (state.phase != RUNNING || !full_guest_op(state.op) ||
+		    state.force_reason != HOSTED_FORCE_NONE)
+			return -EALREADY;
+		rc = parse_vhw_name(buf, count, 5, name, sizeof(name));
+		if (rc)
+			return rc;
+		rc = hosted_vhw_revoke(name);
+		if (rc)
+			return rc;
+		strscpy(state.stage, "deny", sizeof(state.stage));
+		strscpy(state.file, "-", sizeof(state.file));
+		strscpy(state.detail, "device-denied", sizeof(state.detail));
+		pr_info("hosted: deny %s requested\n", name);
 		return 0;
 	}
 	return -ENOENT;

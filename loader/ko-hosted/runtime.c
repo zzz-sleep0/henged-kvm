@@ -47,6 +47,7 @@
 
 extern unsigned int hosted_boot_checkpoint;
 extern unsigned int hosted_guest_spin;
+extern unsigned int hosted_guest_vhw;
 
 /* Keep in lockstep with switch.S. */
 struct sdata {
@@ -496,6 +497,35 @@ static void hosted_force_exit(struct sdata *sd)
 	sd->exit_flag = 1;
 }
 
+static bool hosted_vhw_call_denied(u64 call_id)
+{
+	unsigned int dev;
+
+	switch (call_id) {
+	case HOSTED_CALL_TIME:
+		dev = HOSTED_VHW_TIME;
+		break;
+	case HOSTED_CALL_TIMER:
+	case HOSTED_CALL_IDLE:
+	case HOSTED_CALL_YIELD:
+		dev = HOSTED_VHW_TIMER;
+		break;
+	case HOSTED_CALL_CONSOLE:
+		dev = HOSTED_VHW_CONSOLE;
+		break;
+	case HOSTED_CALL_IRQ_SET:
+		dev = HOSTED_VHW_IRQ;
+		break;
+	case HOSTED_CALL_SET_TTBR:
+	case HOSTED_CALL_MEMORY:
+		dev = HOSTED_VHW_MEMORY;
+		break;
+	default:
+		return false;
+	}
+	return hosted_vhw_is_revoked(dev);
+}
+
 static void host_handler(struct sdata *sd)
 {
 	u64 a0 = sd->arg0, a1 = sd->arg1, a2 = sd->arg2;
@@ -511,6 +541,10 @@ static void host_handler(struct sdata *sd)
 		sd->exit_reason = GUEST_EXIT_VBAR;
 		sd->exit_flag = 1;
 		return;
+	}
+	if (hosted_vhw_call_denied(sd->call_id)) {
+		sd->retval = HOSTED_EPERM;
+		goto after_switch;
 	}
 	sd->retval = HOSTED_OK;
 	switch (sd->call_id) {
@@ -536,6 +570,11 @@ static void host_handler(struct sdata *sd)
 		if (boot_ctx.active && a0 == 1 && hosted_guest_spin) {
 			sd->retval = HOSTED_EVENT_SPIN;
 			pr_info("hosted: guest spin requested at trace=1\n");
+		}
+		if (boot_ctx.active && a0 == 1 && hosted_guest_vhw &&
+		    !hosted_guest_spin) {
+			sd->retval = HOSTED_EVENT_VHW;
+			pr_info("hosted: guest vhw test requested at trace=1\n");
 		}
 		if (hosted_boot_checkpoint && a0 == hosted_boot_checkpoint)
 			sd->exit_reason = GUEST_EXIT_CHECKPOINT;
@@ -592,6 +631,14 @@ static void host_handler(struct sdata *sd)
 			sd->exit_reason = GUEST_EXIT_PREEMPTED;
 		}
 		break;
+	case HOSTED_CALL_VHW:
+		if (a0 >= HOSTED_VHW_COUNT)
+			sd->retval = HOSTED_EINVAL;
+		else if (hosted_vhw_is_revoked(a0))
+			sd->retval = HOSTED_EPERM;
+		else
+			sd->retval = HOSTED_OK;
+		break;
 	case HOSTED_CALL_SMP_CPU:
 	case HOSTED_CALL_MEMORY:
 		sd->retval = HOSTED_EPERM;
@@ -616,6 +663,7 @@ static void host_handler(struct sdata *sd)
 		sd->retval = HOSTED_ENOSYS;
 		break;
 	}
+after_switch:
 	if (sd->exit_reason != GUEST_EXIT_NONE) {
 		timer_armed = false;
 		sd->exit_flag = 1;

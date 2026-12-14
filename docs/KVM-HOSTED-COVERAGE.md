@@ -284,8 +284,16 @@ followed by rebuilt guest RAM and a second `guest spin requested` while the
 `revoke` remains terminal, while `reset` now restarts the staged guest in
 place within the running operation.
 
+The loader now exposes the virtual-hardware presence bits to the guest via
+`HOSTED_CALL_VHW` and denies access for a `deny`-marked device. A
+`guest_vhw=1` full-guest run denied TIME (`guest trace=512`, raw TIME access
+returned EPERM, `vhw_revoked=0x2`) and console (`guest trace=259`, VHW query
+returned EPERM, `vhw_revoked=0x8`); both ended `guest-failed` while the
+guest's own test loop reported the state. A normal full boot still reached
+stage `0x107` with `calls=806`, `refused=0`.
+
 Still missing: loader-side exception emulation beyond forwarding, handling
 of EL1t/EL0 stack assumptions and KPTI/BHB vector-write configurations,
-virtual-device backends and guest-visible device access after revocation,
-and the final audit/CI gates.  CI builds only the guest; the KO is built
-locally against the DDK/KallRecon inputs.
+MMIO-style virtual-device backends beyond the hostcall facilities, and the
+final audit/CI gates.  CI builds only the guest; the KO is built locally
+against the DDK/KallRecon inputs.

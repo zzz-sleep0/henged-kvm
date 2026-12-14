@@ -23,11 +23,13 @@ The guest owns private page tables, guest memory, guest scheduler state, guest T
 
 The loader also owns a virtual-hardware presence ledger for memory, time,
 timer, console and irq. A populated guest starts with every facility present.
-The guest cannot access the ledger directly; it observes facilities only
-through hostcalls. A revocation is terminal for the current guest: the
-loader marks the facility and forces the next hostcall or host IRQ handoff
-to exit. A reset restores the presence ledger, forces the same exit, rebuilds
-guest RAM from the staged image, and re-enters within the same operation.
+The guest reads the ledger through HOSTED_CALL_VHW and uses facilities through
+hostcalls. A `deny` marks a facility absent without forcing an exit; matching
+hostcalls and the VHW query return EPERM while the guest keeps running. A
+`revoke` marks the same presence bit and forces the next hostcall or host IRQ
+handoff to exit. A reset restores the presence ledger, forces the same exit,
+rebuilds guest RAM from the staged image, and re-enters within the same
+operation.
 
 ## State classes
 
