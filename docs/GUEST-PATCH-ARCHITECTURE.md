@@ -16,9 +16,10 @@ The guest runs as a cooperative single vCPU at EL1 beside the Android/GKI
 host. It owns its Linux execution state and private memory. The host owns real
 interrupts, timers, CPU lifecycle, and device hardware. A guest operation that
 would affect those host resources becomes an explicit hostcall. There is no
-EL2 isolation, so this design is for a trusted guest. Forced stop/reset/revoke
-rely on the guest's patched host IRQ handoff; the guest still owns VBAR, so
-they are not an EL2-style guarantee.
+EL2 isolation, so this design is for a trusted guest. The loader now owns
+physical VBAR and forwards exceptions through fixed guest stubs; forced
+stop/reset/revoke still rely on the guest's patched host IRQ handoff, so this
+is not an EL2-style guarantee.
 
 The closest source-tree model is the existing arch/arm64/machine layer, which
 already contains hosted IRQ and time implementations. The Kconfig help
@@ -94,10 +95,11 @@ Existing foundation is 0004-hosted-abi.patch, extended by
 ### 4. Exception state and logical interrupts
 
 Keep Linux guest-local exception handling where the exception is valid for
-the guest. Give the guest its own VBAR and exception state. The loader must
-restore host vectors and host state before it runs host C code. Fatal guest
-exceptions must terminate through the call gate with ESR/FAR/ELR or an
-unambiguous failure reason.
+the guest. The loader owns physical VBAR and installs a forwarding vector;
+the guest's original vector entries are entered through fixed stubs that
+preserve x16/x17 and flags. The loader must restore host vectors and host
+state before it runs host C code. Fatal guest exceptions must terminate
+through the call gate with ESR/FAR/ELR or an unambiguous failure reason.
 
 The guest logical IRQ mask is separate from the CPU physical DAIF mask.
 Linux local_irq_* and saved pt_regs semantics must continue to work for

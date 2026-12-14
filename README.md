@@ -120,8 +120,12 @@ handoff at TRACE 1. Its IRQ entry then hands host IRQs to the loader, which
 services the pending host interrupt and resumes the guest; the guest's
 logical mask stays separate. `stop` is checked on every hostcall and every
 host IRQ handoff, so a running guest has a forced-stop point between
-hostcalls. The guest still owns VBAR: this is a patched guest IRQ hook,
-not yet a loader-owned vector.
+hostcalls. Physical `VBAR` is now loader-owned: the loader's forwarding
+vector saves `x16/x17` on the active guest stack and branches to 16 fixed
+guest stubs; each stub restores that pair and enters the original guest
+vector entry. The guest build skips its `__primary_switched` and
+`__secondary_switched` VBAR writes under `CONFIG_HOSTED`. At every guest
+hostcall the loader rejects a saved VBAR that is not its own.
 
 `irq run` is a focused proof of forced preemption: the generated guest
 spins without calling the loader, but a real host timer IRQ enters the
@@ -133,6 +137,8 @@ no-hostcall loop. With `checkpoint=0`, the device run logged `guest spin
 requested at trace=1`, a serviced physical host IRQ, and `forced stop at
 call=27`; the operation ended `rc=-125`. This validates that stop is
 delivered from the host IRQ handoff without further guest hostcalls.
+The loader-owned VBAR run also logged `guest VBAR remains loader-owned`;
+`linux run` and `irq run` regressions passed.
 
 The loader also owns a virtual-hardware presence ledger. Bits are
 `memory=0x1`, `time=0x2`, `timer=0x4`, `console=0x8`, `irq=0x10`; status

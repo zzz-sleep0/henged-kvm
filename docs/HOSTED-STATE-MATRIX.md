@@ -17,7 +17,7 @@ This matrix is the decision boundary for future guest patches and KPM loader cha
 | Guest image/FDT/RAM mappings | GUEST_PRIVATE | direct guest code | early boot | keep, with fixed 39-bit/4K contract |
 | Install guest TTBR1 root | SHARED_ARCH | hostcall id 3, KPM validates range/identity | atomic-safe | boot roots only |
 | Host TTBR1 | SHARED_ARCH | switch save/restore | switch only | mandatory |
-| Guest VBAR | SHARED_ARCH | switch install/restore | switch only | mandatory |
+| Guest VBAR | SHARED_ARCH | loader-forwarding vector; original guest vector entries reached through fixed stubs | switch/exception entry | loader-owned; saved VBAR checked at hostcalls |
 | Host VBAR | SHARED_ARCH | switch save/restore | switch only | mandatory |
 | TPIDR_EL0/RO | SHARED_ARCH | switch save/restore | switch only | mandatory |
 | TPIDR_EL1 | SHARED_ARCH | switch save/restore | switch only | mandatory |
@@ -33,7 +33,7 @@ This matrix is the decision boundary for future guest patches and KPM loader cha
 | Real host timer arm/cancel | HOST_GLOBAL | worker sleep | process-only | no direct timer register access |
 | Counter/frequency read | HOST_GLOBAL | read-only hostcall | atomic-safe | return signed/range-checked result |
 | Guest IRQ pending bitmap | GUEST_PRIVATE | consumed at IDLE | atomic-safe | timer bit only |
-| Physical GIC/IRQ routing | HOST_GLOBAL | guest IRQ entry hands host IRQ to loader; KPM/host service | IRQ-safe | no direct guest GIC access; guest VBAR hook is not loader-owned |
+| Physical GIC/IRQ routing | HOST_GLOBAL | loader-owned VBAR forwards to the guest IRQ entry, which hands host IRQ to loader; KPM/host service | IRQ-safe | no direct guest GIC access |
 | IRQ injection/EOI | HOST_GLOBAL + guest shadow | host IRQ handoff only; explicit virtual injection ABI future | IRQ-safe | not complete in current series |
 | Console output | HOST_GLOBAL | declared only | unavailable | returns HOSTED_ENOSYS |
 | Guest panic reason | HOST_GLOBAL | emergency hostcall/ledger | panic-safe | no normal console dependency |
@@ -45,6 +45,7 @@ This matrix is the decision boundary for future guest patches and KPM loader cha
 | Panic notifier/work/timer cleanup | HOST_LIFETIME | KPM lifecycle | process-only | no notifier or async timer registered |
 | Virtual hardware presence ledger | HOST_GLOBAL | loader control/status; guest sees only hostcalls | process-only | memory/time/timer/console/irq bits; populate resets, revoke is terminal |
 | Forced reset/revoke exit | HOST_LIFETIME | force flag checked at hostcall or host IRQ handoff | process-only | no guest cooperation; image consumed; no in-place restart |
+| Guest vector forwarding stubs | GUEST_PRIVATE | loader vector saves x16/x17, branches to 16 stubs; stubs restore and enter original vectors | exception entry | fixed 16-byte stride; loader resolves hosted_vec_stubs |
 
 ## Delivery rule
 

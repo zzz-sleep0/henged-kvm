@@ -50,7 +50,7 @@ complete until the proof exists.
 | 3 | Architected timer registers (`CNTP_*`, `CNTV_*`, `CNTKCTL`, timer frequency) | `sys_regs.c:1720` `access_arch_timer`; `arch_timer.c` | REDIRECT | `TIME`, `TIMER`, `IDLE` hostcalls; software one-shot clockevent; host owns the real timer | Patches 0006, 0008, 0010 replace `time_init` and provide hosted time; TIME/TIMER in ABI | Audit that guest never writes `CNTP_*`/`CNTV_*`/`CNTKCTL`; test counter, deadline, expiry and late tick |
 | 4 | Physical IRQ / FIQ / GIC / vGIC sysregs | `handle_exit.c:225+`; `vgic-sys-reg-v3.c`; `sys_regs.c` `ICC_*` descriptors | REDIRECT + VALIDATE | Guest keeps a private logical IRQ mask; loader owns GIC and real DAIF; timer events delivered through the normal tick path | Patches 0005, 0007, 0011, 0012, 0014, 0016; `hosted_irqchip()` avoids native GIC init; ABI IRQ_SET | Disable GIC configs in guest; audit no `ICC_*`/`ICH_*` accesses; verify tick delivery without physical IRQ forwarding |
 | 5 | Memory aborts: instruction/data fault, stage-2 permission and translation faults, MMIO emulation | `handle_exit.c:214` `kvm_handle_guest_abort`; `mmu.c:1680`; `mmio.c` | REDIRECT for host/device windows; PRIVATE for guest RAM | No stage-2 and no MMIO trap. Guest RAM is private and backed by owned host pages; host/device MMIO must not be described in DT or mapped. Fatal faults terminate through `FAIL` | Patches 0001/0002/0013 implement early guest mappings and contiguous boot memory; ABI has `FAIL`; sparse GPA/HPA conversion is not implemented | DT/config audit against device MMIO; page-table walk before guest TTBR install; fatal fault tests; sparse GPA/HPA contract |
-| 6 | Generic VM system registers (`SCTLR_EL1`, `TTBR0/1_EL1`, `TCR_EL1`, `MAIR_EL1`, `VBAR_EL1`, `TPIDR*`, `CONTEXTIDR_EL1`, `CPACR_EL1`, `MDSCR_EL1`) | `sys_regs.c:1385` table; `access_vm_reg`; `debug.c` | VALIDATE (shared arch state) | Switch stub saves/restores host and guest state; guest owns only its private tables/vectors. Loader validates TTBR root and shared stub mapping | `SYSTEM-STATE-CONTRACT.md` and `HOSTED-STATE-MATRIX.md` define the contract; legacy KPM switch exists; port to KO is pending | Machine-checked C/asm offsets; audit every system-register read/write; repeated entry/exit restores host state |
+| 6 | Generic VM system registers (`SCTLR_EL1`, `TTBR0/1_EL1`, `TCR_EL1`, `MAIR_EL1`, `VBAR_EL1`, `TPIDR*`, `CONTEXTIDR_EL1`, `CPACR_EL1`, `MDSCR_EL1`) | `sys_regs.c:1385` table; `access_vm_reg`; `debug.c` | VALIDATE (shared arch state) | Switch stub saves/restores host and guest state; loader owns physical VBAR and forwards exceptions through fixed guest stubs; guest owns its private tables. Loader validates TTBR root and shared stub mapping | KO switch/contract implemented; `VBAR` ownership checked at every guest hostcall | Machine-checked C/asm offsets; audit every system-register read/write; repeated entry/exit restores host state |
 | 7 | ID and discovery registers (`ID_AA64*`, `CCSIDR`, `CLIDR`, `CSSELR`, cache/PMU ID, `MIDR`, `MPIDR`) | `sys_regs.c` `access_id_reg`, `access_ccsidr`, `access_clidr`, `reset_mpidr` | VALIDATE / REDIRECT if feature-visible | Hosted profile must not let the guest enable features that are absent from the contract. Preserve only the fixed 4 KiB / 39-bit / single-vCPU profile; larger policy is still open | `KVM` and many feature configs are disabled, but guest reads host registers directly and has no sanitising layer | Decide which ID reads are allowed as read-only host facts; audit feature-dependent code paths; add sanitised values if needed |
 | 8 | Debug registers, breakpoints, watchpoints, single-step, `BRK` | `handle_exit.c:145` `kvm_handle_guest_debug`; `debug.c`; `sys_regs.c` debug descriptors | PRIVATE for guest bugs; REDIRECT for fatal/uncontrolled | Guest owns normal kernel debug exceptions; `BUG`/panic must terminate through `FAIL`. No host debug resource may be programmed | Patch 0009 handles panic/fault reason; debug config is mostly off, but `CONFIG_CORESIGHT=y` and PMU/debug surface is not fully disabled | Audit debug register accesses; ensure guest BUG/panic always reaches `FAIL` before console dependence |
 | 9 | Performance monitors and self-hosted trace | `debug.c` `MDCR_EL2` trap policy; `pmu.c`, `pmu-emul.c`; `sys_regs.c` PMU/trace descriptors | REDIRECT / disable | Not available to the guest. Guest must not program host PMU, SPE or CoreSight; unsupported accesses must be impossible or fail | Current guest `.config` still has `CONFIG_PERF_EVENTS=y`, `CONFIG_ARM_PMU=y`, `CONFIG_ARM_PMUV3=y`, `CONFIG_ARM_SPE_PMU=y`, `CONFIG_CORESIGHT=y`; `check-hosted-config.py` does not reject them | Extend config checker and guest configuration; audit Image for `PM*`/`TRC*`/`MDCR` accesses |
@@ -236,8 +236,16 @@ spin probe is running (`irq run`) and returns control without a guest
 hostcall.  The full Linux guest now arms physical host IRQ handoff at
 TRACE 1; its IRQ entry passes host IRQs to the loader, the loader services
 the pending host interrupt and resumes the guest, and `stop` is checked at
-each handoff. The guest still owns VBAR, so this is not yet a loader-owned
-physical exception vector.
+each handoff. Physical VBAR is loader-owned for the full guest: its
+forwarding vector saves x16/x17 on the guest stack, branches to 16 fixed
+guest stubs, and each stub restores the pair and enters the original guest
+vector entry. The guest build skips its own VBAR writes under
+CONFIG_HOSTED; the loader rejects a saved guest VBAR that differs from the
+installed one.
+
+The guest profile disables KPTI, SDEI, Spectre-BHB hardening, suspend,
+hibernation and CPU PM, and `check-hosted-config.py` requires those
+settings; otherwise guest code could replace VBAR behind the loader.
 
 The 4K mode4 map area, full image/FDT mapping and `SET_TTBR` validation are
 implemented.  A real guest run reached `sched_init`, then, after forcing
@@ -258,6 +266,13 @@ logged `forced stop at call=27` at the host IRQ handoff (`rc=-125`). A
 later full-boot regression on the spin-event guest reached `0x107` with
 `calls=994`, `refused=0`.
 
+With loader-owned VBAR forwarding, a full boot reached `0x107` with
+`calls=819`, `refused=0`; the trace-one log recorded `guest VBAR remains
+loader-owned`. The `guest_spin` stop again fired at `call=27`, and the
+`linux run` and `irq run` regressions passed. The forwarding table is
+searched by the guest symbol `hosted_vec_stubs`; the loader validates its
+image range and fixed 16-byte stride.
+
 The loader now keeps a virtual-hardware presence ledger
 (`memory/time/timer/console/irq`) and reports `vhw_revoked` and
 `vhw_resets`. With the spin guest, `revoke console` produced
@@ -267,7 +282,8 @@ The loader now keeps a virtual-hardware presence ledger
 facilities present. These actions are terminal for the current guest: they
 do not restart it in place or emulate a per-device access protocol yet.
 
-Still missing: a loader-owned physical exception vector for the full guest,
+Still missing: loader-side exception emulation beyond forwarding, handling
+of EL1t/EL0 stack assumptions and KPTI/BHB vector-write configurations,
 virtual-device backends and guest-visible device access after revocation,
 in-place reset/re-entry, and the final audit/CI gates.  CI builds only the
 guest; the KO is built locally against the DDK/KallRecon inputs.

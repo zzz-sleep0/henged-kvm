@@ -19,6 +19,12 @@ required = {
     "CONFIG_CPU_IDLE": "n",
     "CONFIG_ARM64_CNP": "n",
     "CONFIG_UNMAP_KERNEL_AT_EL0": "n",
+    # These paths save, restore or replace VBAR behind the loader's back.
+    "CONFIG_ARM_SDE_INTERFACE": "n",
+    "CONFIG_MITIGATE_SPECTRE_BRANCH_HISTORY": "n",
+    "CONFIG_SUSPEND": "n",
+    "CONFIG_HIBERNATION": "n",
+    "CONFIG_CPU_PM": "n",
     "CONFIG_ARM64_MTE": "n",
     "CONFIG_ARM64_SVE": "n",
     "CONFIG_ARM64_SME": "n",

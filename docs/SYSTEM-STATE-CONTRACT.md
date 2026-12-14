@@ -4,7 +4,20 @@ This contract covers the single-worker implementation. Device validation is pend
 
 ## Execution model
 
-The guest is a trusted EL1 peer running on one pinned host kthread. The KPM switch stub installs early guest roots and restores the host context. Linux takes over its VBAR in __primary_switched. At TRACE 1 the guest arms physical host IRQ handoff; its IRQ entry then hands physical host IRQs to the loader, which services them and resumes the guest. The single worker stays on CPU0 across host calls.
+The guest is a trusted EL1 peer running on one pinned host kthread. The KPM
+switch stub installs early guest roots and restores the host context. The
+loader owns physical VBAR for the whole guest entry: its forwarding vector
+saves x16/x17 on the active guest stack and branches to fixed guest stubs,
+which restore the pair and enter the original guest vector entries. The
+guest build skips its own VBAR writes under CONFIG_HOSTED, and the loader
+rejects a saved guest VBAR that differs from the installed one. At TRACE 1
+the guest arms physical host IRQ handoff; its IRQ entry then hands physical
+host IRQs to the loader, which services them and resumes the guest. The
+single worker stays on CPU0 across host calls.
+
+The guest profile keeps KPTI, SDEI, Spectre-BHB hardening, suspend,
+hibernation and CPU PM disabled; `check-hosted-config.py` requires those
+settings so no compiled path replaces the loader-owned VBAR.
 
 The guest owns private page tables, guest memory, guest scheduler state, guest TLS and guest exception state. The host owns its current task, host page tables, host exception vectors, host per-CPU state, real IRQ/timer state and KPM lifecycle.
 
@@ -20,7 +33,7 @@ to exit. A reset restores the presence ledger and forces the same exit.
 | State | Owner while guest runs | Required handling |
 |---|---|---|
 | `TTBR1_EL1` | guest | save host, install validated guest root, restore host on every exit |
-| `VBAR_EL1` | guest | save host, install guest vector, restore host before host C or host return |
+| `VBAR_EL1` | loader | install the loader forwarding vector; guest vector entries run behind fixed stubs; verify the saved guest VBAR at hostcalls |
 | `TPIDR_EL1` | guest | save host and restore guest/host around every hostcall |
 | `TPIDR_EL0` / `TPIDRRO_EL0` | guest | save and restore around every hostcall |
 | `SP_EL0` | guest | save host, clear or install guest value deliberately, restore host |
@@ -77,7 +90,8 @@ was entered stays consumed until unload. A queued request can be canceled
 before entry. A full Linux guest accepts a stop at the next hostcall or
 host IRQ handoff, and accepts a forced reset or revoke at the same points;
 the loader-owned-vector probe exits when a real host IRQ enters that
-vector. The full guest still owns VBAR. The `guest_spin`
+vector. The full guest's physical VBAR remains loader-owned; its original
+vector entries execute behind the forwarding stubs. The `guest_spin`
 parameter exercises the no-hostcall case: a TRACE return event loops in
 the guest until the next host IRQ handoff delivers the stop.
 

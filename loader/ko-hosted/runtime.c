@@ -123,6 +123,7 @@ enum {
 	GUEST_EXIT_PREEMPTED,
 	GUEST_EXIT_FORCED_RESET,
 	GUEST_EXIT_REVOKED,
+	GUEST_EXIT_VBAR,
 };
 
 static_assert(__builtin_offsetof(struct sdata, handler) == 88, "sdata handler");
@@ -139,6 +140,7 @@ static_assert(sizeof(struct sdata) == 472, "sdata size");
 extern char switch_blob_start[], switch_blob_end[];
 extern char switch_sdata[], switch_host_enter[], switch_guest_call[];
 extern char vec_blob_start[], vec_blob_end[];
+extern char fwd_vec_blob_start[], fwd_vec_blob_end[];
 
 struct probe_alloc {
 	struct page *shared_block;
@@ -162,6 +164,7 @@ struct linux_boot_ctx {
 	u64 fdt_size;
 	u64 hc_va;
 	u64 shared_hpa[PROBE_SHARED_PAGES];
+	bool vbar_seen;
 };
 
 static struct linux_boot_ctx boot_ctx;
@@ -501,6 +504,14 @@ static void host_handler(struct sdata *sd)
 		hosted_force_exit(sd);
 		return;
 	}
+	if (!sd->in_probe && sd->guest_vbar &&
+	    sd->guest_vbar_save != sd->guest_vbar) {
+		pr_err("hosted: guest VBAR changed from %#llx to %#llx\n",
+		       sd->guest_vbar, sd->guest_vbar_save);
+		sd->exit_reason = GUEST_EXIT_VBAR;
+		sd->exit_flag = 1;
+		return;
+	}
 	sd->retval = HOSTED_OK;
 	switch (sd->call_id) {
 	case HOSTED_CALL_STAGE_OLD:
@@ -515,6 +526,11 @@ static void host_handler(struct sdata *sd)
 		probe_progress = a0;
 		pr_info("hosted: guest trace=%llu\n", a0);
 		sd->retval = 0;
+		if (boot_ctx.active && a0 == 1 && !boot_ctx.vbar_seen) {
+			boot_ctx.vbar_seen = true;
+			pr_info("hosted: guest VBAR remains loader-owned at %#llx\n",
+				sd->guest_vbar);
+		}
 		if (boot_ctx.active && a0 == 1)
 			sd->guest_irq_enable = 1;
 		if (boot_ctx.active && a0 == 1 && hosted_guest_spin) {
@@ -806,15 +822,16 @@ static void probe_emit_spin_program(void *map, u64 call_va)
 }
 
 static int probe_setup(struct probe_alloc *a, u64 extra_va, u64 extra_pa,
-			u64 *va_out)
+			u64 *va_out, u64 fwd_stub)
 {
 	u64 blob_size = switch_blob_end - switch_blob_start;
 	u64 vec_size = vec_blob_end - vec_blob_start;
+	u64 fwd_vec_size = fwd_vec_blob_end - fwd_vec_blob_start;
 	u64 va, root_pa, empty_pa, call_va;
 	unsigned int i;
 	int rc;
 
-	if (blob_size > 0x800 || vec_size != 0x800)
+	if (blob_size > 0x800 || vec_size != 0x800 || fwd_vec_size != 0x800)
 		return -EINVAL;
 
 	a->shared_block = alloc_pages(GFP_KERNEL | __GFP_ZERO,
@@ -835,10 +852,17 @@ static int probe_setup(struct probe_alloc *a, u64 extra_va, u64 extra_pa,
 
 	memcpy(a->map, switch_blob_start, blob_size);
 	memset((char *)a->map + blob_size, 0, PROBE_PAGE_SIZE - blob_size);
-	memcpy((char *)a->map + 0x800, vec_blob_start, vec_size);
 	call_va = va + (u64)(switch_guest_call - switch_blob_start);
-	for (i = 0; i < 16; i++)
-		*(u64 *)((char *)a->map + 0x800 + i * 0x80 + 24) = call_va;
+	if (fwd_stub) {
+		memcpy((char *)a->map + 0x800, fwd_vec_blob_start, fwd_vec_size);
+		for (i = 0; i < 16; i++)
+			*(u64 *)((char *)a->map + 0x800 + i * 0x80 + 16) =
+				fwd_stub + i * 16;
+	} else {
+		memcpy((char *)a->map + 0x800, vec_blob_start, vec_size);
+		for (i = 0; i < 16; i++)
+			*(u64 *)((char *)a->map + 0x800 + i * 0x80 + 24) = call_va;
+	}
 
 	/* Root TTBR1 page and private empty TTBR0 root. */
 	{
@@ -1003,6 +1027,10 @@ static int probe_flush_and_enter(struct probe_alloc *a, bool dry, bool boot,
 			set_probe_detail("stopped");
 			return 0;
 		}
+		if (a->sd->exit_reason == GUEST_EXIT_VBAR) {
+			set_probe_detail("vbar-changed");
+			return -EACCES;
+		}
 		if (a->sd->exit_reason == GUEST_EXIT_FAULT) {
 			set_probe_detail("fault");
 			return -EFAULT;
@@ -1035,6 +1063,10 @@ static int probe_flush_and_enter(struct probe_alloc *a, bool dry, bool boot,
 			set_probe_detail("revoked");
 			return -EPERM;
 		}
+		if (a->sd->exit_reason == GUEST_EXIT_VBAR) {
+			set_probe_detail("vbar-changed");
+			return -EACCES;
+		}
 		if (a->sd->exit_reason == GUEST_EXIT_CHECKPOINT) {
 			set_probe_detail("checkpoint");
 			return 0;
@@ -1058,6 +1090,10 @@ static int probe_flush_and_enter(struct probe_alloc *a, bool dry, bool boot,
 		set_probe_detail("ok");
 		return 0;
 	}
+	if (a->sd->exit_reason == GUEST_EXIT_VBAR) {
+		set_probe_detail("vbar-changed");
+		return -EACCES;
+	}
 	if (a->sd->exit_reason == GUEST_EXIT_FAULT) {
 		set_probe_detail("fault");
 		return -EFAULT;
@@ -1075,7 +1111,7 @@ int hosted_probe(bool dry)
 	rc = probe_prepare();
 	if (rc)
 		return rc;
-	rc = probe_setup(&a, 0, 0, &va);
+	rc = probe_setup(&a, 0, 0, &va, 0);
 	if (rc) {
 		if (!strcmp(probe_detail, "in-progress"))
 			set_probe_detail("setup-failed");
@@ -1107,7 +1143,7 @@ int hosted_irq_probe(void)
 	rc = probe_prepare();
 	if (rc)
 		return rc;
-	rc = probe_setup(&a, 0, 0, &va);
+	rc = probe_setup(&a, 0, 0, &va, 0);
 	if (rc) {
 		if (!strcmp(probe_detail, "in-progress"))
 			set_probe_detail("setup-failed");
@@ -1181,7 +1217,7 @@ int hosted_linux_probe(bool dry, bool boot, const struct hosted_map *ram,
 {
 	struct probe_alloc a = {};
 	struct linux_boot_ctx ctx = {};
-	u64 text, end, entry, entry_pa, gpa, image_hpa, va;
+	u64 text, end, entry, entry_pa, gpa, image_hpa, va, vec_stub;
 	u64 image_gpa, map_va = 0, map_gpa = 0;
 	u64 fdt_gpa = 0, fdt_size = 0;
 	u64 extra_va;
@@ -1195,16 +1231,21 @@ int hosted_linux_probe(bool dry, bool boot, const struct hosted_map *ram,
 		return -EINVAL;
 	if (probe_find_sym((const char *)symbols->data, symbols->size, "_text", &text) ||
 	    probe_find_sym((const char *)symbols->data, symbols->size,
-			   "__hosted_entry", &entry))
+			   "__hosted_entry", &entry) ||
+	    probe_find_sym((const char *)symbols->data, symbols->size,
+			   "hosted_vec_stubs", &vec_stub) ||
+	    probe_find_sym((const char *)symbols->data, symbols->size,
+			   "_end", &end))
 		return -ENODATA;
+	if (!text || !end || end <= text || end - text > PROBE_IMAGE_SLOT)
+		return -EINVAL;
+	if (!vec_stub || (vec_stub & 0xf) || vec_stub < text ||
+	    vec_stub + 0x100 > end)
+		return -EINVAL;
 	if (boot) {
 		if (probe_find_sym((const char *)symbols->data, symbols->size,
-				   "_end", &end) ||
-		    probe_find_sym((const char *)symbols->data, symbols->size,
 				   "hosted_phys_map_area", &map_va))
 			return -ENODATA;
-		if (!end || end <= text || end - text > PROBE_IMAGE_SLOT)
-			return -EINVAL;
 		if ((map_va & (PROBE_PAGE_SIZE - 1)) || map_va < text ||
 		    map_va + sizeof(struct hosted_phys_map_area) > end)
 			return -EINVAL;
@@ -1235,7 +1276,7 @@ int hosted_linux_probe(bool dry, bool boot, const struct hosted_map *ram,
 	if (rc)
 		return rc;
 	extra_va = boot ? 0 : entry;
-	rc = probe_setup(&a, extra_va, entry_pa, &va);
+	rc = probe_setup(&a, extra_va, entry_pa, &va, vec_stub);
 	if (rc) {
 		if (!strcmp(probe_detail, "in-progress"))
 			set_probe_detail("setup-failed");
