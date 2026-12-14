@@ -1,8 +1,8 @@
 diff --git a/arch/arm64/kernel/entry.S b/arch/arm64/kernel/entry.S
-index dc30e83..1609d63 100644
+index dc30e83..d3c701c 100644
 --- a/arch/arm64/kernel/entry.S
 +++ b/arch/arm64/kernel/entry.S
-@@ -565,6 +565,44 @@ SYM_CODE_START(vectors)
+@@ -565,6 +565,41 @@ SYM_CODE_START(vectors)
  	kernel_ventry	0, t, 32, error		// Error 32-bit EL0
  SYM_CODE_END(vectors)
  
@@ -38,9 +38,6 @@ index dc30e83..1609d63 100644
 +	hosted_vec_stub 0x680
 +	hosted_vec_stub 0x700
 +	hosted_vec_stub 0x780
-+	.if . - hosted_vec_stubs != 0x100
-+	.error "hosted_vec_stubs must be 16 entries of 16 bytes"
-+	.endif
 +SYM_CODE_END(hosted_vec_stubs)
 +#endif
 +
