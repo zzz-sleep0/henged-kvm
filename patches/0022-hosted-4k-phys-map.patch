@@ -97,10 +97,10 @@ index a474c9f..cde93e8 100644
  }
  #endif
 diff --git a/arch/arm64/kernel/hosted.c b/arch/arm64/kernel/hosted.c
-index eacb0a7..8661ddd 100644
+index eacb0a7..bf542db 100644
 --- a/arch/arm64/kernel/hosted.c
 +++ b/arch/arm64/kernel/hosted.c
-@@ -33,9 +33,22 @@
+@@ -33,9 +33,29 @@
  #include <asm/page.h>
  
  #include <linux/hosted-abi.h>
@@ -118,6 +118,13 @@ index eacb0a7..8661ddd 100644
 + */
 +struct hosted_phys_map_area hosted_phys_map_area
 +	__aligned(PAGE_SIZE) __section(".hosted_phys_map");
++
++/*
++ * The PI mapping code is built with a __pi_ symbol prefix.  It needs the
++ * same map area so that early page-table entries can be translated.
++ */
++extern struct hosted_phys_map_area __pi_hosted_phys_map_area
++	__alias(hosted_phys_map_area);
 +#endif
 +
  typedef u64 (*hosted_hc_fn)(u64 id, u64 a0, u64 a1, u64 a2);
