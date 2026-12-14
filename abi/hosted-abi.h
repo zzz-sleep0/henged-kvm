@@ -95,6 +95,8 @@
 /* TIMER replaces the single deadline. IDLE consumes a due event once. */
 #define HOSTED_TIMER_MAX_NS	0x7fffffffUL
 #define HOSTED_EVENT_TIMER	1
+/* TRACE may return this event bit for a loader-requested no-hostcall spin. */
+#define HOSTED_EVENT_SPIN	2
 
 /* Reasons reported with HOSTED_CALL_RESET / HOSTED_CALL_FAIL.  They are
  * distinct from errno on purpose: the loader's ledger is the only record a
