@@ -1,0 +1,88 @@
+diff --git a/drivers/tty/hvc/Kconfig b/drivers/tty/hvc/Kconfig
+index 5866195..7b72638 100644
+--- a/drivers/tty/hvc/Kconfig
++++ b/drivers/tty/hvc/Kconfig
+@@ -1,5 +1,14 @@
+ # SPDX-License-Identifier: GPL-2.0
+ 
++config HVC_HOSTED
++	bool "Hosted guest virtual console"
++	depends on HOSTED
++	select HVC_DRIVER
++	help
++	  A console/tty front-end backed by the hosted loader's console
++	  hostcall.  It provides /dev/hvc0 and the HVC console for the
++	  guest userland.
++
+ config HVC_DRIVER
+ 	bool
+ 	help
+diff --git a/drivers/tty/hvc/Makefile b/drivers/tty/hvc/Makefile
+index 98880e3..715993d 100644
+--- a/drivers/tty/hvc/Makefile
++++ b/drivers/tty/hvc/Makefile
+@@ -1,4 +1,5 @@
+ # SPDX-License-Identifier: GPL-2.0
++obj-$(CONFIG_HVC_HOSTED)	+= hvc_hosted.o
+ obj-$(CONFIG_HVC_CONSOLE)	+= hvc_vio.o hvsi_lib.o
+ obj-$(CONFIG_HVC_OPAL)		+= hvc_opal.o hvsi_lib.o
+ obj-$(CONFIG_HVC_OLD_HVSI)	+= hvsi.o
+diff --git a/drivers/tty/hvc/hvc_hosted.c b/drivers/tty/hvc/hvc_hosted.c
+new file mode 100644
+index 0000000..7809608
+--- /dev/null
++++ b/drivers/tty/hvc/hvc_hosted.c
+@@ -0,0 +1,53 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Hosted guest console/tty front-end.
++ *
++ * Input is not wired yet; the tty exists so the kernel and a standard
++ * initramfs can use /dev/console and /dev/hvc0.  Every output byte goes
++ * through the loader console hostcall; the loader owns the actual sink.
++ */
++#include <linux/console.h>
++#include <linux/err.h>
++#include <linux/init.h>
++#include <linux/minmax.h>
++#include <linux/types.h>
++
++#include <asm/hosted.h>
++
++#include "hvc_console.h"
++
++static ssize_t hosted_hvc_put(uint32_t vtermno, const u8 *buf, size_t count)
++{
++	size_t done = 0;
++
++	while (done < count) {
++		unsigned int n = min_t(size_t, count - done, 128);
++
++		if (hosted_console((const char *)(buf + done), n))
++			break;
++		done += n;
++	}
++	return done;
++}
++
++static ssize_t hosted_hvc_get(uint32_t vtermno, u8 *buf, size_t count)
++{
++	return 0;
++}
++
++static const struct hv_ops hosted_hvc_ops = {
++	.get_chars = hosted_hvc_get,
++	.put_chars = hosted_hvc_put,
++};
++
++static int __init hosted_hvc_init(void)
++{
++	struct hvc_struct *hp;
++
++	hp = hvc_alloc(0, 0, &hosted_hvc_ops, 256);
++	if (IS_ERR(hp))
++		return PTR_ERR(hp);
++	hvc_instantiate(0, 0, &hosted_hvc_ops);
++	return 0;
++}
++device_initcall(hosted_hvc_init);
