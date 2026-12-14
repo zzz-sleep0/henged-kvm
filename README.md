@@ -86,7 +86,7 @@ command enters `queued`. Wait for `state=done` and check `rc` for the result.
 | `populate` | Allocate zeroed 4 KiB pages, copy the staged files and fill the private DTB. |
 | `release` | Release all held pages and staged references synchronously. |
 | `stop` or `linux stop` | Request cancellation of queued or running work. |
-| `reset` | With `linux boot` running, reset the virtual-hardware ledger and force an exit at the next hostcall or host IRQ handoff. |
+| `reset` | With `linux boot` running, reset the virtual-hardware ledger, force an exit at the next hostcall or host IRQ handoff, reload the staged guest into fresh RAM, and re-enter within the same operation. |
 | `revoke <memory\|time\|timer\|console\|irq>` | With `linux boot` running, revoke one virtual facility and force an exit at the next hostcall or host IRQ handoff. |
 | `dry` / `run` | Build and optionally enter the generated HELLO/EXIT probe. |
 | `linux dry` / `linux run` | Build an entry-page guest mapping and run the bounded Linux probe. |
@@ -102,10 +102,12 @@ callbacks and the private queue, then releases retained resources. The
 native control tests model these transitions in one process. Real workqueue
 concurrency and device loading still need validation.
 
-Only `populate` allocates guest RAM. The read-only `ram_mib` module
-parameter defaults to 160 MiB and accepts 160 through 2048 MiB, including
-128 MiB for bootstrap data. The loader uses order-0 pages. Allocation or
-copy failure releases those pages and preserves the staged firmware.
+`populate` allocates guest RAM; an explicit `reset` frees and repopulates the
+same staged guest inside its running `linux boot` operation. The read-only
+`ram_mib` module parameter defaults to 160 MiB and accepts 160 through 2048
+MiB, including 128 MiB for bootstrap data. The loader uses order-0 pages.
+Allocation or copy failure releases those pages and preserves the staged
+firmware.
 Status shows the allocated MiB, page count and software index size.
 The 4K guest owns a loader-filled mode4 map area after the early stack, so
 its page-table and physical-address conversions can resolve the scattered
@@ -144,13 +146,15 @@ The loader also owns a virtual-hardware presence ledger. Bits are
 `memory=0x1`, `time=0x2`, `timer=0x4`, `console=0x8`, `irq=0x10`; status
 reports `vhw_revoked` and `vhw_resets`. A new `populate` starts a guest with
 every facility present. `reset` during a running full guest resets the
-ledger and forces exit; `revoke <name>` marks one facility revoked and forces
-exit. With the spin guest, `revoke console` ended `rc=-1` with
-`detail=revoked` and `vhw_revoked=0x8`; `reset` ended `rc=-4` with
-`detail=forced-reset`; both logged the forced action at `call=27`. These are
-terminal lifecycle actions for the current guest: the image is consumed,
-the guest is not restarted in place, and device backends beyond the presence
-ledger are not implemented yet.
+ledger, forces an exit, then reloads the same staged image into fresh guest
+RAM and re-enters while the `linux boot` operation stays running.
+`revoke <name>` marks one facility revoked and forces a terminal exit.
+With the spin guest, `revoke console` ended `rc=-1` with
+`detail=revoked` and `vhw_revoked=0x8`. A `reset` logged
+`forced reset at call=27`, the operation remained running, a second
+`guest spin requested` and loader-owned VBAR appeared, and `vhw_resets`
+increased; a following `stop` ended at `call=27`. Device backends beyond the
+presence ledger are not implemented yet.
 
 The [hostcall ABI](docs/HOSTED-ABI-MATRIX.md),
 [ownership matrix](docs/HOSTED-STATE-MATRIX.md) and

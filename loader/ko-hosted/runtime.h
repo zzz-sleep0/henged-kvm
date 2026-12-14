@@ -12,6 +12,7 @@
  */
 bool hosted_stopping(void);
 unsigned int hosted_force_reason(void);
+void hosted_force_clear(void);
 #include <linux/firmware.h>
 #include "../../abi/hosted-memory.h"
 

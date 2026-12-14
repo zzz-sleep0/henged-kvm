@@ -278,12 +278,14 @@ The loader now keeps a virtual-hardware presence ledger
 `vhw_resets`. With the spin guest, `revoke console` produced
 `forced revoke at call=27`, `rc=-1`, `detail=revoked` and
 `vhw_revoked=0x8`; `reset` produced `forced reset at call=27`,
-`rc=-4` and `detail=forced-reset`. `populate` starts a new guest with all
-facilities present. These actions are terminal for the current guest: they
-do not restart it in place or emulate a per-device access protocol yet.
+followed by rebuilt guest RAM and a second `guest spin requested` while the
+`linux boot` operation stayed running; a subsequent stop ended at
+`call=27`. `populate` starts a new guest with all facilities present.
+`revoke` remains terminal, while `reset` now restarts the staged guest in
+place within the running operation.
 
 Still missing: loader-side exception emulation beyond forwarding, handling
 of EL1t/EL0 stack assumptions and KPTI/BHB vector-write configurations,
 virtual-device backends and guest-visible device access after revocation,
-in-place reset/re-entry, and the final audit/CI gates.  CI builds only the
-guest; the KO is built locally against the DDK/KallRecon inputs.
+and the final audit/CI gates.  CI builds only the guest; the KO is built
+locally against the DDK/KallRecon inputs.

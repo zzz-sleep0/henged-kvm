@@ -26,7 +26,8 @@ timer, console and irq. A populated guest starts with every facility present.
 The guest cannot access the ledger directly; it observes facilities only
 through hostcalls. A revocation is terminal for the current guest: the
 loader marks the facility and forces the next hostcall or host IRQ handoff
-to exit. A reset restores the presence ledger and forces the same exit.
+to exit. A reset restores the presence ledger, forces the same exit, rebuilds
+guest RAM from the staged image, and re-enters within the same operation.
 
 ## State classes
 
@@ -86,8 +87,9 @@ See the [call matrix](HOSTED-ABI-MATRIX.md) for sleep and event semantics.
 
 A terminal call returns through the original host stack frame. The worker
 publishes the final result after unwinding, then parks. A Linux image that
-was entered stays consumed until unload. A queued request can be canceled
-before entry. A full Linux guest accepts a stop at the next hostcall or
+was entered normally stays consumed until unload. An explicit loader reset
+discards guest RAM and rebuilds it from the staged image before re-entering.
+A queued request can be canceled before entry. A full Linux guest accepts a stop at the next hostcall or
 host IRQ handoff, and accepts a forced reset or revoke at the same points;
 the loader-owned-vector probe exits when a real host IRQ enters that
 vector. The full guest's physical VBAR remains loader-owned; its original

@@ -145,6 +145,13 @@ unsigned int hosted_force_reason(void)
 	return reason;
 }
 
+void hosted_force_clear(void)
+{
+	mutex_lock(&lock);
+	state.force_reason = HOSTED_FORCE_NONE;
+	mutex_unlock(&lock);
+}
+
 static bool full_guest_op(enum operation op)
 {
 	return op == OP_LINUX_BOOT;
@@ -192,6 +199,29 @@ static int force_command(const char *buf, size_t count)
 		return 0;
 	}
 	return -ENOENT;
+}
+
+/* Refresh the same guest allocation for an in-place reset. */
+static int reset_guest_ram(void)
+{
+	struct hosted_map fresh = {};
+	struct hosted_map old;
+	int rc;
+
+	mutex_lock(&lock);
+	old = state.staged.ram;
+	state.staged.ram = (struct hosted_map){};
+	mutex_unlock(&lock);
+	guest_ram_release(&old);
+	if (stopping())
+		return -ECANCELED;
+	rc = guest_populate(&fresh, &state.staged, ram_mib, HOSTED_DTB_REG_OFFSET);
+	if (rc)
+		return rc;
+	mutex_lock(&lock);
+	state.staged.ram = fresh;
+	mutex_unlock(&lock);
+	return 0;
 }
 
 /* Only transfer ownership of bytes that passed the complete digest check. */
@@ -303,14 +333,36 @@ static void preflight(struct work_struct *work)
 	}
 	if (!rc && (op == OP_LINUX_DRY || op == OP_LINUX_RUN ||
 		    op == OP_LINUX_BOOT_DRY || op == OP_LINUX_BOOT)) {
-		set_diagnostic("linux-probe", NULL, "in-progress");
-		rc = hosted_linux_probe(op == OP_LINUX_DRY || op == OP_LINUX_BOOT_DRY,
-					op == OP_LINUX_BOOT_DRY || op == OP_LINUX_BOOT,
-					&state.staged.ram,
-					state.staged.refs[GUEST_IMAGE],
-					state.staged.refs[GUEST_SYMBOLS],
-					state.staged.refs[GUEST_DTB]);
-		if (rc)
+		bool boot = op == OP_LINUX_BOOT;
+		bool probe_report = false;
+
+		for (;;) {
+			set_diagnostic("linux-probe", NULL, "in-progress");
+			rc = hosted_linux_probe(op == OP_LINUX_DRY || op == OP_LINUX_BOOT_DRY,
+						op == OP_LINUX_BOOT_DRY || op == OP_LINUX_BOOT,
+						&state.staged.ram,
+						state.staged.refs[GUEST_IMAGE],
+						state.staged.refs[GUEST_SYMBOLS],
+						state.staged.refs[GUEST_DTB]);
+			if (!rc || !boot ||
+			    rc != -EINTR ||
+			    strcmp(hosted_probe_detail(), "forced-reset")) {
+				probe_report = rc != 0;
+				break;
+			}
+			hosted_force_clear();
+			if (stopping()) {
+				rc = -ECANCELED;
+				break;
+			}
+			set_diagnostic("reset", NULL, "repopulating");
+			rc = reset_guest_ram();
+			if (rc) {
+				set_diagnostic("reset", NULL, "repopulate-failed");
+				break;
+			}
+		}
+		if (rc && probe_report)
 			set_diagnostic("linux-probe", NULL, hosted_probe_detail());
 	}
 	for (i = 0; (op == OP_VERIFY || op == OP_STAGE) && !rc && i < ARRAY_SIZE(files); i++) {
