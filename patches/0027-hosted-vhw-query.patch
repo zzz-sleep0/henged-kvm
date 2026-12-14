@@ -12,7 +12,7 @@ index 0f38794..d777ad6 100644
  long hosted_console(const char *buf, unsigned int len);
  long hosted_smp_start(u64 cpu, u64 entry);
 diff --git a/arch/arm64/kernel/hosted.c b/arch/arm64/kernel/hosted.c
-index fb4a4fb..efd01f3 100644
+index fb4a4fb..5def74a 100644
 --- a/arch/arm64/kernel/hosted.c
 +++ b/arch/arm64/kernel/hosted.c
 @@ -98,6 +98,11 @@ static long hosted_status(u64 rc)
@@ -27,7 +27,7 @@ index fb4a4fb..efd01f3 100644
  /* ------------------------------------------------------------------ */
  /* Flow control: stages, traces, giving the CPU back.                  */
  /* ------------------------------------------------------------------ */
-@@ -107,6 +112,25 @@ void hosted_stage(u64 stage)
+@@ -107,6 +112,28 @@ void hosted_stage(u64 stage)
  	hosted_call(HOSTED_CALL_STAGE, stage, 0, 0);
  }
  
@@ -42,6 +42,9 @@ index fb4a4fb..efd01f3 100644
 +			hosted_fail(HOSTED_STOP_FAULT);
 +		}
 +		for (dev = 0; dev < HOSTED_VHW_COUNT; dev++) {
++			/* TIME is exercised through the raw access path above. */
++			if (dev == HOSTED_VHW_TIME)
++				continue;
 +			if (hosted_vhw_query(dev) < 0) {
 +				hosted_trace(0x100 + dev);
 +				hosted_fail(HOSTED_STOP_FAULT);
@@ -53,7 +56,7 @@ index fb4a4fb..efd01f3 100644
  void hosted_trace(u64 id)
  {
  	u64 events = hosted_call(HOSTED_CALL_TRACE, id, 0, 0);
-@@ -120,6 +144,8 @@ void hosted_trace(u64 id)
+@@ -120,6 +147,8 @@ void hosted_trace(u64 id)
  		for (;;)
  			cpu_relax();
  	}
