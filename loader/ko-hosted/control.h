@@ -3,6 +3,7 @@
 #define HOSTED_CONTROL_H
 
 #include "../../abi/hosted-memory.h"
+#include "force.h"
 #include "upload.h"
 
 /* The caller serializes these transitions with the same mutex as the worker. */
@@ -29,6 +30,7 @@ struct preflight_state {
 	char file[32];
 	char detail[32];
 	bool closing;
+	unsigned int force_reason;
 	struct guest_upload *incoming;
 	struct guest_files staged;
 };
@@ -102,6 +104,8 @@ static inline int submit(struct preflight_state *s, const char *buf, size_t coun
 	if (sysfs_streq(buf, "stop") || sysfs_streq(buf, "linux stop")) {
 		if (!busy)
 			return -EALREADY;
+		if (s->force_reason != HOSTED_FORCE_NONE)
+			return -EALREADY;
 		if (s->phase == UPLOADING) {
 			discard_upload(s->incoming);
 			s->incoming = NULL;
@@ -110,6 +114,7 @@ static inline int submit(struct preflight_state *s, const char *buf, size_t coun
 			return 0;
 		}
 		s->phase = STOPPING;
+		s->force_reason = HOSTED_FORCE_STOP;
 		return 0;
 	}
 	if (sysfs_streq(buf, "irq run")) {
@@ -205,6 +210,7 @@ static inline void finish(struct preflight_state *s, struct guest_files *pending
 	}
 	s->rc = rc;
 	s->phase = DONE;
+	s->force_reason = HOSTED_FORCE_NONE;
 }
 
 #endif

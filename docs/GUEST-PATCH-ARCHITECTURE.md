@@ -16,8 +16,9 @@ The guest runs as a cooperative single vCPU at EL1 beside the Android/GKI
 host. It owns its Linux execution state and private memory. The host owns real
 interrupts, timers, CPU lifecycle, and device hardware. A guest operation that
 would affect those host resources becomes an explicit hostcall. There is no
-EL2 isolation, so this design is for a trusted guest and does not promise
-hardware-enforced preemption.
+EL2 isolation, so this design is for a trusted guest. Forced stop/reset/revoke
+rely on the guest's patched host IRQ handoff; the guest still owns VBAR, so
+they are not an EL2-style guarantee.
 
 The closest source-tree model is the existing arch/arm64/machine layer, which
 already contains hosted IRQ and time implementations. The Kconfig help
@@ -202,4 +203,3 @@ its loader, especially the places where guest physical addresses and host
 physical addresses are translated. Use Linux arm64 platform and hosted
 machine-layer conventions to place the guest changes. The mode4 page size and
 its XNU VM internals are properties of that XNU design.
-

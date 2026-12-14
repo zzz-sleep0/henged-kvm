@@ -56,7 +56,7 @@ complete until the proof exists.
 | 9 | Performance monitors and self-hosted trace | `debug.c` `MDCR_EL2` trap policy; `pmu.c`, `pmu-emul.c`; `sys_regs.c` PMU/trace descriptors | REDIRECT / disable | Not available to the guest. Guest must not program host PMU, SPE or CoreSight; unsupported accesses must be impossible or fail | Current guest `.config` still has `CONFIG_PERF_EVENTS=y`, `CONFIG_ARM_PMU=y`, `CONFIG_ARM_PMUV3=y`, `CONFIG_ARM_SPE_PMU=y`, `CONFIG_CORESIGHT=y`; `check-hosted-config.py` does not reject them | Extend config checker and guest configuration; audit Image for `PM*`/`TRC*`/`MDCR` accesses |
 | 10 | FP/SIMD, SVE, SME, PAC, BTI, shadow call stack | `handle_exit.c:221` `handle_no_fpsimd`; `fpsimd.c`; `handle_sve`; `kvm_handle_ptrauth` | PRIVATE only if guest owns state; otherwise disabled | Supported profile currently has no FP/SIMD context in the switch contract; SVE/SME/PAC/BTI/SCS are disabled in guest config. Kernel-mode NEON remains enabled | `check-hosted-config.py` requires SVE/SME/PAC/BTI/SCS off; it does not reject `CONFIG_KERNEL_MODE_NEON=y`; FP/SIMD switch state is not in the contract | Decide whether kernel-mode FP/SIMD is allowed; if yes add explicit save/restore; if no reject it and audit Image for FP/SIMD instructions |
 | 11 | `SError` / RAS | `handle_exit.c:30` `kvm_handle_guest_serror`; `handle_exit_early` | REDIRECT to terminal failure | Host-owned asynchronous error must not be ignored or turned into an endless guest loop; guest fatal path must report `FAIL` and unwind | ABI has `FAIL`; no dedicated SError/RAS test or policy is documented | Define SError ownership in system-state contract; force a test path and confirm loader survives guest error |
-| 12 | Console | KVM uses host UART/console outside EL2 trap path | REDIRECT through ABI if available | `CONSOLE` hostcall with bounded shared buffer; loader copies synchronously and refuses safely; pre-console failures use ledger/progress | Patch 0018 wires `hosted_console_init`; ABI defines CONSOLE; KPM currently returns `ENOSYS` for CONSOLE | Implement CONSOLE in loader; verify pre/post-`console_init` failures are distinguishable |
+| 12 | Console | KVM uses host UART/console outside EL2 trap path | REDIRECT through ABI if available | `CONSOLE` hostcall with bounded shared buffer; loader copies synchronously and refuses safely; pre-console failures use ledger/progress | Patch 0018 wires `hosted_console_init`; ABI defines CONSOLE; KO implements it through guest page-table walking with bounded copies | Verify pre/post-`console_init` failures are distinguishable; base probe exercises CONSOLE |
 | 13 | Guest RAM allocation and ownership | KVM allocates host pages for guest memory outside the guest | VALIDATE (loader owns lifetime) | Loader allocates and retains host pages for the whole guest lifetime; `populate` fills them; guest never calls host allocator directly (`MEMORY` is fail-closed) | `ram.h`, `populate.h`, `hosted-memory.h`; KO control/upload path and 4 KiB tests pass offline/device preflight | Verify page ownership across run/cancel/unload; sparse vs contiguous contract; no release while guest active |
 | 14 | SMP / CPU hotplug | KVM handles `PSCI CPU_ON/OFF` and `SMP_CPU` | REDIRECT (unsupported) | Single vCPU only; `SMP_CPU` returns `EPERM`/`NOSYS`; guest must not bring up CPUs | ABI `SMP_CPU`; guest config still has `SMP=y` and `NR_CPUS=512`; DT has one CPU | Confirm kernel runs single-CPU without CPU bring-up; audit `cpu_ops`/PSCI paths; reject or fail closed |
 | 15 | Memory mapping width and early boot | KVM stage-2 maps arbitrary guest pages and handles faults lazily | PRIVATE + VALIDATE | Guest builds its own tables; loader validates root and mapping range. Current boot requires a single contiguous mappable image/RAM region; sparse support is planned later | Patches 0001–0002/0013/0017; `KO-RUNTIME-ARCHITECTURE.md` documents the gap | Prove image/RAM mapping address math and checkpoint `0x46`; then implement audited GPA/HPA conversion |
@@ -176,8 +176,8 @@ conduit, and Cortex-A520 is listed as Spectre-BHB safe while Cortex-A720 is
 handled by the loop mitigation rather than the firmware callback. That is a
 runtime argument, not yet a proof: the guest still executes arm64 cpufeature
 and errata callbacks, and any remaining HVC/SMC from EL1 can escape the
-hosted boundary. WFE in spinlocks is especially risky with host IRQs masked
-and no forced preemption.
+hosted boundary. WFE in spinlocks remains risky before TRACE 1 arms physical
+host IRQs, or on any path that masks the physical IRQ policy.
 
 ### Legacy KPM findings (reference only, not the KO path)
 
@@ -258,7 +258,16 @@ logged `forced stop at call=27` at the host IRQ handoff (`rc=-125`). A
 later full-boot regression on the spin-event guest reached `0x107` with
 `calls=994`, `refused=0`.
 
+The loader now keeps a virtual-hardware presence ledger
+(`memory/time/timer/console/irq`) and reports `vhw_revoked` and
+`vhw_resets`. With the spin guest, `revoke console` produced
+`forced revoke at call=27`, `rc=-1`, `detail=revoked` and
+`vhw_revoked=0x8`; `reset` produced `forced reset at call=27`,
+`rc=-4` and `detail=forced-reset`. `populate` starts a new guest with all
+facilities present. These actions are terminal for the current guest: they
+do not restart it in place or emulate a per-device access protocol yet.
+
 Still missing: a loader-owned physical exception vector for the full guest,
-forced suspend/reset and device revocation, the loader-owned
-virtual-hardware state machine, and the final audit/CI gates.  CI builds
-only the guest; the KO is built locally against the DDK/KallRecon inputs.
+virtual-device backends and guest-visible device access after revocation,
+in-place reset/re-entry, and the final audit/CI gates.  CI builds only the
+guest; the KO is built locally against the DDK/KallRecon inputs.

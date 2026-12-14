@@ -11,6 +11,7 @@
  * not consume the Linux image yet.
  */
 bool hosted_stopping(void);
+unsigned int hosted_force_reason(void);
 #include <linux/firmware.h>
 #include "../../abi/hosted-memory.h"
 

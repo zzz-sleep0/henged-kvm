@@ -86,6 +86,8 @@ command enters `queued`. Wait for `state=done` and check `rc` for the result.
 | `populate` | Allocate zeroed 4 KiB pages, copy the staged files and fill the private DTB. |
 | `release` | Release all held pages and staged references synchronously. |
 | `stop` or `linux stop` | Request cancellation of queued or running work. |
+| `reset` | With `linux boot` running, reset the virtual-hardware ledger and force an exit at the next hostcall or host IRQ handoff. |
+| `revoke <memory\|time\|timer\|console\|irq>` | With `linux boot` running, revoke one virtual facility and force an exit at the next hostcall or host IRQ handoff. |
 | `dry` / `run` | Build and optionally enter the generated HELLO/EXIT probe. |
 | `linux dry` / `linux run` | Build an entry-page guest mapping and run the bounded Linux probe. |
 | `linux boot dry` | Fill the guest map area, validate the full image/FDT mappings and build tables without entering the guest. |
@@ -131,6 +133,18 @@ no-hostcall loop. With `checkpoint=0`, the device run logged `guest spin
 requested at trace=1`, a serviced physical host IRQ, and `forced stop at
 call=27`; the operation ended `rc=-125`. This validates that stop is
 delivered from the host IRQ handoff without further guest hostcalls.
+
+The loader also owns a virtual-hardware presence ledger. Bits are
+`memory=0x1`, `time=0x2`, `timer=0x4`, `console=0x8`, `irq=0x10`; status
+reports `vhw_revoked` and `vhw_resets`. A new `populate` starts a guest with
+every facility present. `reset` during a running full guest resets the
+ledger and forces exit; `revoke <name>` marks one facility revoked and forces
+exit. With the spin guest, `revoke console` ended `rc=-1` with
+`detail=revoked` and `vhw_revoked=0x8`; `reset` ended `rc=-4` with
+`detail=forced-reset`; both logged the forced action at `call=27`. These are
+terminal lifecycle actions for the current guest: the image is consumed,
+the guest is not restarted in place, and device backends beyond the presence
+ledger are not implemented yet.
 
 The [hostcall ABI](docs/HOSTED-ABI-MATRIX.md),
 [ownership matrix](docs/HOSTED-STATE-MATRIX.md) and

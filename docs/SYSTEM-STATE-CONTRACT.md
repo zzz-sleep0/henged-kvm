@@ -8,6 +8,13 @@ The guest is a trusted EL1 peer running on one pinned host kthread. The KPM swit
 
 The guest owns private page tables, guest memory, guest scheduler state, guest TLS and guest exception state. The host owns its current task, host page tables, host exception vectors, host per-CPU state, real IRQ/timer state and KPM lifecycle.
 
+The loader also owns a virtual-hardware presence ledger for memory, time,
+timer, console and irq. A populated guest starts with every facility present.
+The guest cannot access the ledger directly; it observes facilities only
+through hostcalls. A revocation is terminal for the current guest: the
+loader marks the facility and forces the next hostcall or host IRQ handoff
+to exit. A reset restores the presence ledger and forces the same exit.
+
 ## State classes
 
 | State | Owner while guest runs | Required handling |
@@ -68,8 +75,9 @@ A terminal call returns through the original host stack frame. The worker
 publishes the final result after unwinding, then parks. A Linux image that
 was entered stays consumed until unload. A queued request can be canceled
 before entry. A full Linux guest accepts a stop at the next hostcall or
-host IRQ handoff; the loader-owned-vector probe exits when a real host IRQ
-enters that vector. The full guest still owns VBAR. The `guest_spin`
+host IRQ handoff, and accepts a forced reset or revoke at the same points;
+the loader-owned-vector probe exits when a real host IRQ enters that
+vector. The full guest still owns VBAR. The `guest_spin`
 parameter exercises the no-hostcall case: a TRACE return event loops in
 the guest until the next host IRQ handoff delivers the stop.
 

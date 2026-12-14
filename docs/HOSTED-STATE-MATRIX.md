@@ -43,6 +43,8 @@ This matrix is the decision boundary for future guest patches and KPM loader cha
 | CPU_ON/OFF/SMP | HOST_GLOBAL | future hostcall | process-only | disabled phase 1 |
 | Guest thread stop/reap | HOST_LIFETIME | KPM lifecycle | process-only | mandatory before reload/run |
 | Panic notifier/work/timer cleanup | HOST_LIFETIME | KPM lifecycle | process-only | no notifier or async timer registered |
+| Virtual hardware presence ledger | HOST_GLOBAL | loader control/status; guest sees only hostcalls | process-only | memory/time/timer/console/irq bits; populate resets, revoke is terminal |
+| Forced reset/revoke exit | HOST_LIFETIME | force flag checked at hostcall or host IRQ handoff | process-only | no guest cooperation; image consumed; no in-place restart |
 
 ## Delivery rule
 

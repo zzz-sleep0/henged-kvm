@@ -25,9 +25,11 @@
 #include <asm/sysreg.h>
 
 #include "hosted-abi.h"
+#include "force.h"
 #include "ledger.h"
 #include "runtime.h"
 #include "symbols.h"
+#include "vhw.h"
 #include "../../abi/hosted-memory.h"
 
 #define PROBE_GUEST_DTB_OFF (1ULL << 20)
@@ -119,6 +121,8 @@ enum {
 	GUEST_EXIT_STOPPED,
 	GUEST_EXIT_CHECKPOINT,
 	GUEST_EXIT_PREEMPTED,
+	GUEST_EXIT_FORCED_RESET,
+	GUEST_EXIT_REVOKED,
 };
 
 static_assert(__builtin_offsetof(struct sdata, handler) == 88, "sdata handler");
@@ -472,14 +476,29 @@ static long hosted_linux_set_ttbr(struct sdata *sd, u64 root_gpa)
 	return HOSTED_TTBR_ACK;
 }
 
+static void hosted_force_exit(struct sdata *sd)
+{
+	unsigned int reason = hosted_force_reason();
+
+	if (reason == HOSTED_FORCE_RESET) {
+		pr_info("hosted: forced reset at call=%llu\n", sd->call_id);
+		sd->exit_reason = GUEST_EXIT_FORCED_RESET;
+	} else if (reason == HOSTED_FORCE_REVOKE) {
+		pr_info("hosted: forced revoke at call=%llu\n", sd->call_id);
+		sd->exit_reason = GUEST_EXIT_REVOKED;
+	} else {
+		pr_info("hosted: forced stop at call=%llu\n", sd->call_id);
+		sd->exit_reason = GUEST_EXIT_STOPPED;
+	}
+	sd->exit_flag = 1;
+}
+
 static void host_handler(struct sdata *sd)
 {
 	u64 a0 = sd->arg0, a1 = sd->arg1, a2 = sd->arg2;
 
 	if (hosted_stopping()) {
-		pr_info("hosted: forced stop at call=%llu\n", sd->call_id);
-		sd->exit_reason = GUEST_EXIT_STOPPED;
-		sd->exit_flag = 1;
+		hosted_force_exit(sd);
 		return;
 	}
 	sd->retval = HOSTED_OK;
@@ -540,6 +559,7 @@ static void host_handler(struct sdata *sd)
 		sd->retval = hosted_arm_timer(a0);
 		break;
 	case HOSTED_CALL_RESET:
+		hosted_vhw_reset();
 		sd->exit_reason = GUEST_EXIT_RESET;
 		break;
 	case HOSTED_CALL_FAIL:
@@ -549,7 +569,7 @@ static void host_handler(struct sdata *sd)
 		if (boot_ctx.active) {
 			hosted_serve_physical_irq();
 			if (hosted_stopping())
-				sd->exit_reason = GUEST_EXIT_STOPPED;
+				hosted_force_exit(sd);
 		} else {
 			pr_info("hosted: forced guest IRQ at elr=%#llx spsr=%#llx\n",
 				sd->guest_elr_el1, sd->guest_spsr_el1);
@@ -1006,6 +1026,14 @@ static int probe_flush_and_enter(struct probe_alloc *a, bool dry, bool boot,
 		if (a->sd->exit_reason == GUEST_EXIT_STOPPED) {
 			set_probe_detail("stopped");
 			return -ECANCELED;
+		}
+		if (a->sd->exit_reason == GUEST_EXIT_FORCED_RESET) {
+			set_probe_detail("forced-reset");
+			return -EINTR;
+		}
+		if (a->sd->exit_reason == GUEST_EXIT_REVOKED) {
+			set_probe_detail("revoked");
+			return -EPERM;
 		}
 		if (a->sd->exit_reason == GUEST_EXIT_CHECKPOINT) {
 			set_probe_detail("checkpoint");

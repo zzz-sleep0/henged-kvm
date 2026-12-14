@@ -21,6 +21,7 @@
 #include "ledger.h"
 #include "runtime.h"
 #include "symbols.h"
+#include "vhw.h"
 
 static bool stopping(void);
 static void set_diagnostic(const char *stage, const char *file, const char *detail);
@@ -123,7 +124,8 @@ static bool stopping(void)
 	bool stop;
 
 	mutex_lock(&lock);
-	stop = cancelled(&state);
+	stop = cancelled(&state) ||
+	       state.force_reason != HOSTED_FORCE_NONE;
 	mutex_unlock(&lock);
 	return stop;
 }
@@ -131,6 +133,65 @@ static bool stopping(void)
 bool hosted_stopping(void)
 {
 	return stopping();
+}
+
+unsigned int hosted_force_reason(void)
+{
+	unsigned int reason;
+
+	mutex_lock(&lock);
+	reason = state.force_reason;
+	mutex_unlock(&lock);
+	return reason;
+}
+
+static bool full_guest_op(enum operation op)
+{
+	return op == OP_LINUX_BOOT;
+}
+
+/* Called with lock held, before the generic submit parser. */
+static int force_command(const char *buf, size_t count)
+{
+	char name[24];
+	size_t len;
+	int rc;
+
+	if (sysfs_streq(buf, "reset")) {
+		if (state.phase != RUNNING || !full_guest_op(state.op) ||
+		    state.force_reason != HOSTED_FORCE_NONE)
+			return -EALREADY;
+		hosted_vhw_reset();
+		state.force_reason = HOSTED_FORCE_RESET;
+		strscpy(state.stage, "reset", sizeof(state.stage));
+		strscpy(state.file, "-", sizeof(state.file));
+		strscpy(state.detail, "reset-requested", sizeof(state.detail));
+		pr_info("hosted: force reset requested\n");
+		return 0;
+	}
+	if (count > 7 && !strncmp(buf, "revoke ", 7)) {
+		if (state.phase != RUNNING || !full_guest_op(state.op) ||
+		    state.force_reason != HOSTED_FORCE_NONE)
+			return -EALREADY;
+		len = count - 7;
+		if (len && buf[count - 1] == '\n')
+			len--;
+		if (!len || len >= sizeof(name) ||
+		    memchr(buf + 7, '\0', len) || memchr(buf + 7, '\n', len))
+			return -EINVAL;
+		memcpy(name, buf + 7, len);
+		name[len] = '\0';
+		rc = hosted_vhw_revoke(name);
+		if (rc)
+			return rc;
+		state.force_reason = HOSTED_FORCE_REVOKE;
+		strscpy(state.stage, "revoke", sizeof(state.stage));
+		strscpy(state.file, "-", sizeof(state.file));
+		strscpy(state.detail, "revoke-requested", sizeof(state.detail));
+		pr_info("hosted: force revoke of %s requested\n", name);
+		return 0;
+	}
+	return -ENOENT;
 }
 
 /* Only transfer ownership of bytes that passed the complete digest check. */
@@ -225,6 +286,8 @@ static void preflight(struct work_struct *work)
 		set_diagnostic("populate", NULL, "in-progress");
 		rc = guest_populate(&pending.ram, &state.staged, ram_mib,
 				    HOSTED_DTB_REG_OFFSET);
+		if (!rc)
+			hosted_vhw_reset();
 	}
 	if (!rc && (op == OP_DRY || op == OP_RUN)) {
 		set_diagnostic("probe", NULL, "in-progress");
@@ -299,7 +362,7 @@ static ssize_t status_show(struct device *dev, struct device_attribute *attr, ch
 			       "ram_mib=%llu pages_4k=%u index_bytes=%zu "
 			       "received=%zu expected=%zu stage=%s file=%s detail=%s "
 			       "sym_ready=%u sym_layout=%d sym_count=%u sym_fail=%d "
-			       "calls=%llu refused=%llu\n",
+			       "calls=%llu refused=%llu vhw_revoked=%#x vhw_resets=%llu\n",
 			       phases[state.phase], operations[state.op], state.rc, state.verified,
 			       !!state.staged.refs[0], ram->count * HOSTED_PAGE_SIZE >> 20,
 			       ram->count,
@@ -310,7 +373,9 @@ static ssize_t status_show(struct device *dev, struct device_attribute *attr, ch
 			       state.detail[0] ? state.detail : "-",
 			       syms->ready, syms->layout, syms->count, syms->fail,
 			       (unsigned long long)hosted_ledger_calls(),
-			       (unsigned long long)hosted_ledger_refusals());
+			       (unsigned long long)hosted_ledger_refusals(),
+			       hosted_vhw_revoked_mask(),
+			       (unsigned long long)hosted_vhw_reset_count());
 	}
 	mutex_unlock(&lock);
 	return n;
@@ -336,7 +401,9 @@ static ssize_t control_store(struct device *dev, struct device_attribute *attr,
 	int rc;
 
 	mutex_lock(&lock);
-	rc = submit(&state, buf, count, enqueue_preflight);
+	rc = force_command(buf, count);
+	if (rc == -ENOENT)
+		rc = submit(&state, buf, count, enqueue_preflight);
 	if (rc) {
 		dev_err(host, "control rejected rc=%d bytes=%zu\n", rc, count);
 	} else if (state.phase == QUEUED) {
@@ -415,6 +482,7 @@ static int __init hosted_init(void)
 		return -EOPNOTSUPP;
 	hosted_symbols_init();
 	hosted_ledger_reset();
+	hosted_vhw_init();
 	host = root_device_register(KBUILD_MODNAME);
 	if (IS_ERR(host))
 		return PTR_ERR(host);

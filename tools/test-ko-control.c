@@ -177,8 +177,10 @@ static void test_populate(bool unload)
 	state.phase = RUNNING;
 	acquire_ram(&pending.ram, true);
 	assert(!command("stop") && state.phase == STOPPING);
+	assert(state.force_reason == HOSTED_FORCE_STOP);
 	finish(&state, &pending, 0);
 	assert(state.rc == -ECANCELED && !ram_held && held == 7);
+	assert(state.force_reason == HOSTED_FORCE_NONE);
 	assert(ram_releases == releases + 3 && !state.staged.ram.g2h);
 
 	assert(!command("populate\n"));
@@ -324,8 +326,10 @@ int main(void)
 	assert(state.phase == QUEUED && state.rc == -EINPROGRESS);
 	assert(command("stage") == -EBUSY);
 	assert(!command("linux stop") && cancelled(&state));
+	assert(state.force_reason == HOSTED_FORCE_STOP);
 	finish(&state, &pending, 0);
 	assert(state.phase == DONE && state.rc == -ECANCELED);
+	assert(state.force_reason == HOSTED_FORCE_NONE);
 
 	for (i = 0; i <= GUEST_FILE_COUNT; i++) {
 		assert(!command("stage") && state.op == OP_STAGE);

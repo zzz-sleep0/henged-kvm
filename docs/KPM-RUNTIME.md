@@ -14,8 +14,9 @@ keeps its local IRQ mask in memory. The host retains the physical IRQs.
 A pinned worker services synchronous calls, holds one timer deadline and
 sleeps with host state restored. The guest polls for expired events in the
 idle loop and between normal initcalls. A busy loop that never calls back can
-block host IRQs, stall ticks and prevent stop or unload. This milestone has
-no forced preemption, physical IRQ forwarding, guest SMP or userspace image.
+block host IRQs, stall ticks and prevent stop or unload. This legacy KPM
+milestone has no forced preemption, physical IRQ forwarding, guest SMP or
+userspace image; the KO path now has the guest-hosted IRQ handoff.
 
 The split between switch state and event delivery draws on the design in
 [AFK-surf/xnulinux](https://github.com/AFK-surf/xnulinux/tree/88decfe85160f39afa5c5f612212808c865b4c05/xnu-ko).
