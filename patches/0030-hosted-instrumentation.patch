@@ -8,11 +8,12 @@
  
  	argv_init[0] = init_filename;
  	pr_info("Run %s as init process\n", init_filename);
-@@ -1581,7 +1582,11 @@
+@@ -1581,7 +1582,12 @@
  	pr_debug("  with environment:\n");
  	for (p = envp_init; *p; p++)
  		pr_debug("    %s\n", *p);
 -	return kernel_execve(init_filename, argv_init, envp_init);
++	hosted_trace(0x208);
 +	ret = kernel_execve(init_filename, argv_init, envp_init);
 +#ifdef CONFIG_HOSTED
 +	hosted_trace(ret ? 0x211 : 0x210);

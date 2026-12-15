@@ -569,7 +569,7 @@ static void host_handler(struct sdata *sd)
 	case HOSTED_CALL_TRACE:
 		probe_progress = a0;
 		pr_info("hosted: guest trace=%llu\n", a0);
-		if (a0 == 0x210)
+		if (a0 == 0x208 || a0 == 0x210)
 			host_after_exec = true;
 		sd->retval = 0;
 		if (boot_ctx.active && a0 == 1 && !boot_ctx.vbar_seen) {
