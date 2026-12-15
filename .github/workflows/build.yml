@@ -5,6 +5,7 @@ on:
     paths:
       - 'patches/**'
       - 'config/**'
+      - 'initramfs/**'
       - 'abi/**'
       - 'scripts/**'
       - 'tools/**'
@@ -56,7 +57,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ${{ env.CCACHE_DIR }}
-          key: ccache-guest-${{ runner.arch }}-${{ env.GUEST_COMMIT }}-${{ hashFiles('config/guest_defconfig', 'patches/*.patch') }}
+          key: ccache-guest-${{ runner.arch }}-${{ env.GUEST_COMMIT }}-${{ hashFiles('config/guest_defconfig', 'patches/*.patch', 'initramfs/**') }}
           restore-keys: |
             ccache-guest-${{ runner.arch }}-${{ env.GUEST_COMMIT }}-
 
