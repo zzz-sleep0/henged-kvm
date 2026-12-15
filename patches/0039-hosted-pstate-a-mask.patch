@@ -1,0 +1,18 @@
+diff --git a/arch/arm64/kernel/entry.S b/arch/arm64/kernel/entry.S
+--- a/arch/arm64/kernel/entry.S
++++ b/arch/arm64/kernel/entry.S
+@@ -293,8 +293,12 @@
+ 	mrs	x22, elr_el1
+ 	mrs	x23, spsr_el1
+ #ifdef CONFIG_HOSTED
+-	/* Expose the interrupted logical mask to regs_irqs_disabled(). */
+-	bic	x23, x23, #(PSR_I_BIT | PSR_F_BIT)
++	/*
++	 * Expose the interrupted logical mask to regs_irqs_disabled().
++	 * Physical A/F belong to the host and must not leak into
++	 * guest-visible signal frames.
++	 */
++	bic	x23, x23, #(PSR_I_BIT | PSR_F_BIT | PSR_A_BIT)
+ 	ldr_l	x0, hosted_irq_mask
+ 	cbz	x0, .Lhosted_irq_enabled\@
+ 	orr	x23, x23, #(PSR_I_BIT | PSR_F_BIT)
