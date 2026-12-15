@@ -28,19 +28,22 @@ This matrix is the decision boundary for future guest patches and KO loader chan
 | MAIR_EL1 | SHARED_ARCH | entry checks and switch save/restore | switch only | check AttrIndx 0 and save/restore |
 | CPACR_EL1 | SHARED_ARCH | explicit FP/SIMD policy | switch only | guest FP/SIMD disabled until owned |
 | TTBR0_EL1 | SHARED_ARCH | explicit contract | switch only | switch explicitly |
-| FP/SIMD registers | SHARED_ARCH | Linux FPSIMD protocol or save/restore | process-only | no userspace or guest SIMD workload supported |
+| FP/SIMD registers | SHARED_ARCH | host+guest Q0-Q31/FPCR/FPSR save/restore; guest initial state zeroed | switch only | guest userspace SIMD supported; guest SVE/SME and kernel-mode NEON disabled |
+| PSTATE.PAN | SHARED_ARCH | switch save/restore via the PAN register; guest initial state cleared | switch only | host/guest privileged-access policy isolated |
+| PSTATE.DIT and SSBS | SHARED_ARCH | switch save/restore via the DIT/SSBS registers; guest initial state cleared | switch only | guest timing/speculation controls do not leak to host |
+| ICC_SRE_EL1 | SHARED_ARCH | switch save/restore; guest GICv3 CPUIF capability disabled | switch only | host GIC CPU interface state preserved even if guest code regresses |
 | Guest logical timer/deadline | GUEST_PRIVATE | guest clockevent and worker deadline | atomic-safe | one pending event per image |
 | Real host timer arm/cancel | HOST_GLOBAL | worker sleep | process-only | no direct timer register access |
 | Counter/frequency read | HOST_GLOBAL | read-only hostcall | atomic-safe | return signed/range-checked result |
 | Guest IRQ pending bitmap | GUEST_PRIVATE | consumed at IDLE | atomic-safe | timer bit only |
-| Physical GIC/IRQ routing | HOST_GLOBAL | loader-owned VBAR forwards to the guest IRQ entry, which hands host IRQ to loader; loader/host service | IRQ-safe | no direct guest GIC access |
+| Physical GIC/IRQ routing | HOST_GLOBAL | loader-owned VBAR forwards to the guest IRQ entry, which hands host IRQ to loader; GICv3 CPUIF capability disabled; loader/host service | IRQ-safe | no direct guest GIC access |
 | IRQ injection/EOI | HOST_GLOBAL + guest shadow | host IRQ handoff only; explicit virtual injection ABI future | IRQ-safe | not complete in current series |
 | Console output | HOST_GLOBAL | hostcall to loader console | process-only | implemented; loader owns the sink |
 | Guest panic reason | HOST_GLOBAL | emergency hostcall/ledger | panic-safe | no normal console dependency |
 | Physical contiguous block | HOST_GLOBAL/HOST_LIFETIME | loader allocation and release | process-only | versioned descriptor and refcount needed |
 | Guest slab/mm/scheduler/locks | GUEST_PRIVATE | direct guest code | guest context | keep native |
 | CPU pinning | HOST_LIFETIME | loader CPU0 workqueue (`queue_work_on(0)`) | init before wake | phase 1 CPU0 only |
-| CPU_ON/OFF/SMP | HOST_GLOBAL | future hostcall | process-only | disabled phase 1 |
+| CPU_ON/OFF/SMP | HOST_GLOBAL | single vCPU only; no IPI controller; any guest IPI request fails closed | process-only | disabled phase 1 |
 | Guest thread stop/reap | HOST_LIFETIME | loader lifecycle | process-only | mandatory before reload/run |
 | Panic notifier/work/timer cleanup | HOST_LIFETIME | loader lifecycle | process-only | no notifier or async timer registered |
 | Virtual hardware presence ledger | HOST_GLOBAL | loader control/status; guest queries via HOSTED_CALL_VHW | process-only | memory/time/timer/console/irq bits; populate/reset restore, deny controls access, revoke is terminal |

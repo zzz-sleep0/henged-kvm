@@ -101,6 +101,19 @@
 	.equ HOST_MAIR_EL1, 448
 	.equ GUEST_MAIR_EL1, 456
 	.equ GUEST_IRQ_ENABLE, 464
+	.equ FPSIMD_SAVE_PTR, 472
+	.equ FPSIMD_SAVED, 480
+	.equ GUEST_DAIF, 488
+	.equ HOST_FPSIMD_SAVE_PTR, 496
+	.equ HOST_FPSIMD_SAVED, 504
+	.equ HOST_PAN, 512
+	.equ GUEST_PAN, 520
+	.equ HOST_ICC_SRE, 528
+	.equ GUEST_ICC_SRE, 536
+	.equ HOST_DIT, 544
+	.equ GUEST_DIT, 552
+	.equ HOST_SSBS, 560
+	.equ GUEST_SSBS, 568
 	.equ HOSTED_CALL_HOST_IRQ, 27
 
 	/* x19-x30: six pairs; keep the host stack 16-byte aligned. */
@@ -109,9 +122,18 @@
 	.section .text
 	.global switch_blob_start
 	.global switch_blob_end
-	.global switch_sdata
 	.global switch_host_enter
 	.global switch_guest_call
+	.global switch_sdata_ptr
+
+	/* The save area lives outside this code page so the switch code has
+	 * enough room for the full host+guest FPSIMD protocol.  The loader
+	 * writes the runtime VA of the save area into this pointer before
+	 * flushing the shared pages to the guest. */
+	.macro load_sdata
+	adr	x9, switch_sdata_ptr
+	ldr	x9, [x9]
+	.endm
 
 	/* x9 points at the shared save area. x10 and x11 are scratch.
 	 * TCR, SCTLR and MAIR start compatible. Avoid redundant writes. Preserve exception state even
@@ -137,6 +159,14 @@
 	str	x10, [x9, #\world\()_SCTLR_EL1]
 	mrs	x10, mair_el1
 	str	x10, [x9, #\world\()_MAIR_EL1]
+	mrs	x10, S3_0_C4_C2_3
+	str	x10, [x9, #\world\()_PAN]
+	mrs	x10, S3_0_C12_C12_5
+	str	x10, [x9, #\world\()_ICC_SRE]
+	mrs	x10, S3_3_C4_C2_5
+	str	x10, [x9, #\world\()_DIT]
+	mrs	x10, S3_3_C4_C2_6
+	str	x10, [x9, #\world\()_SSBS]
 	.endm
 
 	.macro load_el1 world
@@ -172,13 +202,26 @@
 	b.eq	9f
 	msr	mair_el1, x10
 9:
+	ldr	x10, [x9, #\world\()_PAN]
+	msr	S3_0_C4_C2_3, x10
+	ldr	x10, [x9, #\world\()_ICC_SRE]
+	msr	S3_0_C12_C12_5, x10
+	ldr	x10, [x9, #\world\()_DIT]
+	msr	S3_3_C4_C2_5, x10
+	ldr	x10, [x9, #\world\()_SSBS]
+	msr	S3_3_C4_C2_6, x10
 	.endm
 
 switch_blob_start:
 /* callable from the guest kernel at hc_va: x0 = call id, x1 = argument */
 switch_guest_call:
+	/* Sample the guest's physical exception mask before masking it.  A
+	 * normal call from an armed guest must show I=0; HOST_IRQ is the only
+	 * expected I=1 handoff. */
+	mrs	x11, daif
 	msr	daifset, #0xf
-	adr	x9, switch_sdata
+	load_sdata
+	str	x11, [x9, #GUEST_DAIF]
 	str	x30, [x9, #GUEST_LR]
 	str	x0, [x9, #CALL_ID]
 	str	x1, [x9, #ARG0]
@@ -210,6 +253,23 @@ switch_guest_call:
 	mrs	x10, sp_el0
 	str	x10, [x9, #GUEST_SP_EL0]
 	save_el1 GUEST
+	/* FPSIMD registers are shared hardware state. The host may use
+	 * kernel_neon while the guest is suspended, so preserve the
+	 * interrupted guest state before entering the host world. Skip this
+	 * during host probes and while the guest has FP/SIMD trapped. */
+	str	xzr, [x9, #FPSIMD_SAVED]
+	ldr	x10, [x9, #IN_PROBE]
+	cbnz	x10, .Lguest_fpsimd_save_done
+	mrs	x10, cpacr_el1
+	and	x10, x10, #0x300000
+	cmp	x10, #0x300000
+	b.ne	.Lguest_fpsimd_save_done
+	ldr	x12, [x9, #FPSIMD_SAVE_PTR]
+	cbz	x12, .Lguest_fpsimd_save_done
+	bl	.Lhosted_fpsimd_save
+	mov	x10, #1
+	str	x10, [x9, #FPSIMD_SAVED]
+.Lguest_fpsimd_save_done:
 	/* save the guest's current table; it may be swapper_pg_dir by now */
 	mrs	x10, ttbr1_el1
 	str	x10, [x9, #GUEST_TTBR]
@@ -240,6 +300,20 @@ switch_guest_call:
 	msr	sp_el0, x10
 	ldr	x10, [x9, #HOST_SP]
 	mov	sp, x10
+	/* Give the host handler the host FPSIMD context.  Probes run with
+	 * the host's live context and must not load a stale snapshot. */
+	ldr	x10, [x9, #IN_PROBE]
+	cbnz	x10, .Lhosted_host_fpsimd_load_done
+	mrs	x10, cpacr_el1
+	and	x10, x10, #0x300000
+	cmp	x10, #0x300000
+	b.ne	.Lhosted_host_fpsimd_load_done
+	ldr	x12, [x9, #HOST_FPSIMD_SAVE_PTR]
+	cbz	x12, .Lhosted_host_fpsimd_load_done
+	ldr	x10, [x9, #HOST_FPSIMD_SAVED]
+	cbz	x10, .Lhosted_host_fpsimd_load_done
+	bl	.Lhosted_fpsimd_load
+.Lhosted_host_fpsimd_load_done:
 	/* Enter the host handler with the host's original IRQ state. */
 	ldr	x10, [x9, #HOST_DAIF]
 	msr	daif, x10
@@ -247,7 +321,7 @@ switch_guest_call:
 	mov	x0, x9
 	blr	x10
 	msr	daifset, #0xf
-	adr	x9, switch_sdata
+	load_sdata
 	ldr	x10, [x9, #EXIT_FLAG]
 	cbnz	x10, 2f
 	/* back to the guest: its TTBR, vectors, platform/TLS state and SP */
@@ -256,6 +330,19 @@ switch_guest_call:
 	mrs	x10, ttbr1_el1
 	str	x10, [x9, #HOST_TTBR]
 	dsb	sy
+	/* Preserve the host FPSIMD state before loading the guest's. */
+	ldr	x10, [x9, #IN_PROBE]
+	cbnz	x10, .Lhosted_host_fpsimd_save_done
+	mrs	x10, cpacr_el1
+	and	x10, x10, #0x300000
+	cmp	x10, #0x300000
+	b.ne	.Lhosted_host_fpsimd_save_done
+	ldr	x12, [x9, #HOST_FPSIMD_SAVE_PTR]
+	cbz	x12, .Lhosted_host_fpsimd_save_done
+	bl	.Lhosted_fpsimd_save
+	mov	x10, #1
+	str	x10, [x9, #HOST_FPSIMD_SAVED]
+.Lhosted_host_fpsimd_save_done:
 	load_el1 GUEST
 	ldr	x10, [x9, #GUEST_TTBR]
 	msr	ttbr1_el1, x10
@@ -265,6 +352,9 @@ switch_guest_call:
 	isb
 	ldr	x10, [x9, #GUEST_VBAR_SAVE]
 	msr	vbar_el1, x10
+	/* Restore the guest's stack and platform state before any operation
+	 * that can fault.  A fault in the FPSIMD restore must reach the guest
+	 * vectors with the guest VBAR and stack already installed. */
 	ldr	x10, [x9, #GUEST_TPIDR1]
 	msr	tpidr_el1, x10
 	ldr	x10, [x9, #GUEST_SP_EL0]
@@ -276,6 +366,14 @@ switch_guest_call:
 	ldr	x18, [x9, #GUEST_X18]
 	ldr	x10, [x9, #GUEST_SP]
 	mov	sp, x10
+	/* Restore guest FPSIMD only after the guest owns VBAR and SP.  The
+	 * helper uses x30 for its return, so load the guest LR afterwards. */
+	ldr	x10, [x9, #FPSIMD_SAVED]
+	cbz	x10, .Lguest_fpsimd_restore_done
+	ldr	x12, [x9, #FPSIMD_SAVE_PTR]
+	cbz	x12, .Lguest_fpsimd_restore_done
+	bl	.Lhosted_fpsimd_load
+.Lguest_fpsimd_restore_done:
 	ldr	x0, [x9, #RETVAL]
 	ldr	x30, [x9, #GUEST_LR]
 	ldr	x10, [x9, #GUEST_IRQ_ENABLE]
@@ -324,7 +422,7 @@ switch_host_enter:
 	stp	x23, x24, [sp, #48]
 	stp	x25, x26, [sp, #64]
 	stp	x27, x28, [sp, #80]
-	adr	x9, switch_sdata
+	load_sdata
 	mrs	x10, daif
 	msr	daifset, #0xf
 	str	x10, [x9, #HOST_DAIF]
@@ -360,7 +458,7 @@ switch_host_enter:
 	str	x10, [x9, #IN_PROBE]
 	adr	x10, switch_guest_call
 	blr	x10
-	adr	x9, switch_sdata
+	load_sdata
 	str	xzr, [x9, #IN_PROBE]
 	mov	x0, x19
 	mov	x1, x20
@@ -397,10 +495,52 @@ switch_host_enter:
 	str	x10, [x9, #IN_PROBE]
 	adr	x10, switch_guest_call
 	blr	x10
-	adr	x9, switch_sdata
+	load_sdata
 	str	xzr, [x9, #IN_PROBE]
 	/* probe A2 clobbers x0-x4 and x9, and the guest is already running on
 	 * its own tables here, so reload everything from the shared page. */
+	/* Save the host FPSIMD state that was live during the probes.  The
+	 * guest starts with FP/SIMD disabled, so this snapshot is loaded only
+	 * when the first real host call enters the host world. */
+	ldr	x10, [x9, #HOST_CPACR_EL1]
+	msr	cpacr_el1, x10
+	isb
+	and	x11, x10, #0x300000
+	cmp	x11, #0x300000
+	b.ne	.Lhosted_initial_fpsimd_save_done
+	ldr	x12, [x9, #HOST_FPSIMD_SAVE_PTR]
+	cbz	x12, .Lhosted_initial_fpsimd_save_done
+	bl	.Lhosted_fpsimd_save
+	mov	x10, #1
+	str	x10, [x9, #HOST_FPSIMD_SAVED]
+.Lhosted_initial_fpsimd_save_done:
+	/* The guest has never owned FPSIMD yet.  Install a defined zero
+	 * context from its zeroed save area instead of letting the host's
+	 * live Q0-Q31/FPCR/FPSR leak into the guest. */
+	mov	x10, #0x300000
+	msr	cpacr_el1, x10
+	isb
+	ldr	x12, [x9, #FPSIMD_SAVE_PTR]
+	cbz	x12, .Lhosted_initial_guest_fpsimd_done
+	bl	.Lhosted_fpsimd_load
+.Lhosted_initial_guest_fpsimd_done:
+	ldr	x10, [x9, #GUEST_CPACR_EL1]
+	msr	cpacr_el1, x10
+	isb
+	/* Initial guest PSTATE: no privileged user access override. */
+	str	xzr, [x9, #GUEST_PAN]
+	msr	S3_0_C4_C2_3, xzr
+	/* Do not let the probe's host GIC SRE value become an uninitialised
+	 * guest world value.  The guest never owns a GIC, but the switch state
+	 * still carries ICC_SRE_EL1 explicitly. */
+	ldr	x10, [x9, #HOST_ICC_SRE]
+	str	x10, [x9, #GUEST_ICC_SRE]
+	msr	S3_0_C12_C12_5, x10
+	/* Initial guest speculation/timing controls: do not inherit host policy. */
+	str	xzr, [x9, #GUEST_DIT]
+	str	xzr, [x9, #GUEST_SSBS]
+	msr	S3_3_C4_C2_5, xzr
+	msr	S3_3_C4_C2_6, xzr
 	ldr	x5, [x9, #GUEST_ARG5]
 	ldr	x4, [x9, #GUEST_ARG4]
 	ldr	x3, [x9, #GUEST_ARG3]
@@ -418,7 +558,55 @@ switch_host_enter:
 	isb
 	br	x10
 
+/* Generic FPSIMD save/load helpers.  x12 points at the 0x210-byte
+ * save area; x10/x11 are scratch and x30 is the normal call link. */
+.Lhosted_fpsimd_save:
+	mrs	x10, fpcr
+	mrs	x11, fpsr
+	stp	q0, q1, [x12, #0]
+	stp	q2, q3, [x12, #32]
+	stp	q4, q5, [x12, #64]
+	stp	q6, q7, [x12, #96]
+	stp	q8, q9, [x12, #128]
+	stp	q10, q11, [x12, #160]
+	stp	q12, q13, [x12, #192]
+	stp	q14, q15, [x12, #224]
+	stp	q16, q17, [x12, #256]
+	stp	q18, q19, [x12, #288]
+	stp	q20, q21, [x12, #320]
+	stp	q22, q23, [x12, #352]
+	stp	q24, q25, [x12, #384]
+	stp	q26, q27, [x12, #416]
+	stp	q28, q29, [x12, #448]
+	stp	q30, q31, [x12, #480]
+	str	x10, [x12, #512]
+	str	x11, [x12, #520]
+	ret
+
+.Lhosted_fpsimd_load:
+	ldp	q0, q1, [x12, #0]
+	ldp	q2, q3, [x12, #32]
+	ldp	q4, q5, [x12, #64]
+	ldp	q6, q7, [x12, #96]
+	ldp	q8, q9, [x12, #128]
+	ldp	q10, q11, [x12, #160]
+	ldp	q12, q13, [x12, #192]
+	ldp	q14, q15, [x12, #224]
+	ldp	q16, q17, [x12, #256]
+	ldp	q18, q19, [x12, #288]
+	ldp	q20, q21, [x12, #320]
+	ldp	q22, q23, [x12, #352]
+	ldp	q24, q25, [x12, #384]
+	ldp	q26, q27, [x12, #416]
+	ldp	q28, q29, [x12, #448]
+	ldp	q30, q31, [x12, #480]
+	ldr	x10, [x12, #512]
+	ldr	x11, [x12, #520]
+	msr	fpcr, x10
+	msr	fpsr, x11
+	ret
+
 	.align 3
-switch_sdata:
-	.space 472
+switch_sdata_ptr:
+	.quad 0
 switch_blob_end:

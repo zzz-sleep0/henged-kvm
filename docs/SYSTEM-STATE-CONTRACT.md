@@ -51,12 +51,19 @@ operation.
 | ESR_EL1, FAR_EL1, ELR_EL1, SPSR_EL1 | shared architecture | preserve exception state across host calls |
 | CNTFRQ_EL0, CNTVCT_EL0 | host | read-only timing inputs |
 | CurrentEL | host | check for EL1 before mapping or running |
-| FP/SIMD, PAC, SVE and SME data | host | no data register transfer, guest userspace and SIMD workloads unsupported |
+| PSTATE.PAN | shared architecture | save/restore via the PAN register; clear for initial guest entry |
+| PSTATE.DIT, PSTATE.SSBS | shared architecture | save/restore via the DIT/SSBS system registers; clear for initial guest entry |
+| ICC_SRE_EL1 | shared architecture | save/restore around switches; the guest GICv3 CPUIF capability is disabled and `gic_enable_sre()` is compiled out under CONFIG_HOSTED |
+| FP/SIMD (Q0-Q31, FPCR, FPSR) | shared architecture | save/restore host and guest around every switch; initialize guest hardware state from a zeroed save area |
+| PAC, SVE, SME, BTI and MTE data | host | guest config disables PAC/BTI/SVE/SME/MTE; PAC keys and SVE/SME data are not exchanged |
+| Kernel-mode NEON | host | guest config disables kernel-mode NEON; user FPSIMD state uses the switch-saved FP/SIMD context |
 
-The switch state block is 472 bytes (59 words); `guest_irq_enable` is loader
-policy for the probe vector, not guest-visible architecture state. A shared
-page contains code and state below offset 0x800 and diagnostic vectors above
-it. The host and guest
+The switch state block is 576 bytes (72 words). Its runtime VA is carried in a
+literal at the end of `switch_blob` and patched by the loader; the block itself
+is at shared page 1 offset 0x1c00, alongside the host and guest FPSIMD save
+areas. `guest_irq_enable` is loader policy for the probe vector, not
+guest-visible architecture state. Page 0 contains switch code below offset
+0x800 and the loader's diagnostic vectors above it. The host and guest
 must keep the active mapping compatible throughout a call. Register saves
 cannot recover from a guest that destroys this mapping. Local translation
 invalidation is part of each switch. This design provides no EL2 isolation.
@@ -71,7 +78,9 @@ Before `switch_host_enter` branches to guest:
 4. `guest_sp` points into the reserved guest block and is 16-byte aligned.
 5. Probes preserve the selected guest SP. Guest SP_EL0, TLS and per-CPU base are cleared before probe A2.
 6. Guest vector and fault state are initialized before guest execution.
-7. The guest is pinned to the selected host CPU.
+7. Host FPSIMD is saved before guest execution; the initial guest FPSIMD state is loaded from a zeroed save area, and guest PSTATE.PAN/DIT/SSBS are cleared.
+8. The guest image carries the hosted GIC CPUIF/IPI patches: no GICv3 CPUIF capability, no direct GIC access, and no silent remote-IPI drop.
+9. The guest is pinned to the selected host CPU.
 
 ## Hostcall invariants
 

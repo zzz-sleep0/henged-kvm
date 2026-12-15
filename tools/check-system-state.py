@@ -41,10 +41,46 @@ def check_layout(runtime, switch):
             sys.exit(f"{name} offset mismatch, sdata={fields.get(name)}, "
                      f"switch.S={offsets.get(name)}")
     size = len(fields) * 8
-    reserve = re.search(r"^\s*switch_sdata:\s*\.space\s+(\w+)\s+switch_blob_end:",
-                        switch, re.M)
-    if not size or not reserve or int(reserve[1], 0) != size:
-        sys.exit(f"switch_sdata must reserve exactly {size} bytes")
+    slot = re.search(r"^\s*switch_sdata_ptr:\s*\.quad\s+0\s+switch_blob_end:",
+                     switch, re.M)
+    if not size or not slot:
+        sys.exit("switch_blob must end with the switch_sdata_ptr literal")
+    for required in ("FPSIMD_SAVE_PTR", "FPSIMD_SAVED",
+                     "HOST_FPSIMD_SAVE_PTR", "HOST_FPSIMD_SAVED",
+                     "HOST_PAN", "GUEST_PAN", "HOST_ICC_SRE",
+                     "GUEST_ICC_SRE", "HOST_DIT", "GUEST_DIT",
+                     "HOST_SSBS", "GUEST_SSBS"):
+        if required not in fields:
+            sys.exit(f"missing required switch state {required}")
+
+    constants = {name: int(re.sub(r"[uUlL]+$", "", value), 0)
+                 for name, value in re.findall(
+                     r"^\s*#define\s+(PROBE_\w+)\s+(\w+)\s*$", runtime, re.M)}
+    required_constants = ("PROBE_PAGE_SIZE", "PROBE_FPSIMD_OFF",
+                          "PROBE_HOST_FPSIMD_OFF", "PROBE_SDATA_OFF",
+                          "PROBE_FPSIMD_SIZE")
+    missing_constants = [name for name in required_constants
+                         if name not in constants]
+    if missing_constants:
+        sys.exit(f"missing shared-page constants {missing_constants}")
+    page = constants["PROBE_PAGE_SIZE"]
+    guard = constants["PROBE_FPSIMD_SIZE"]
+    intervals = {
+        "host FPSIMD": (constants["PROBE_HOST_FPSIMD_OFF"],
+                        constants["PROBE_HOST_FPSIMD_OFF"] + guard),
+        "guest FPSIMD": (constants["PROBE_FPSIMD_OFF"],
+                         constants["PROBE_FPSIMD_OFF"] + guard),
+        "sdata": (constants["PROBE_SDATA_OFF"],
+                  constants["PROBE_SDATA_OFF"] + size),
+    }
+    page1_start, page1_end = page, 2 * page
+    for name, (start, end) in intervals.items():
+        if start < page1_start or end > page1_end:
+            sys.exit(f"{name} does not fit in shared page 1: {start:#x}..{end:#x}")
+    ordered = sorted((start, end, name) for name, (start, end) in intervals.items())
+    for (_, end, name), (start, _, next_name) in zip(ordered, ordered[1:]):
+        if end > start:
+            sys.exit(f"{name} overlaps {next_name} in shared page 1")
     print(f"sdata matches switch.S ({len(fields)} fields, {size} bytes)")
 
 
@@ -54,7 +90,9 @@ def check_switch(runtime, switch, main):
     required = {"ttbr1_el1", "vbar_el1", "tpidr_el0", "tpidrro_el0",
                 "tpidr_el1", "sp_el0", "daif", "ttbr0_el1", "cpacr_el1",
                 "elr_el1", "spsr_el1", "far_el1", "esr_el1", "mdscr_el1",
-                "tcr_el1", "sctlr_el1", "mair_el1"}
+                "tcr_el1", "sctlr_el1", "mair_el1",
+                "s3_0_c4_c2_3", "s3_0_c12_c12_5",
+                "s3_3_c4_c2_5", "s3_3_c4_c2_6"}
     for op, actual in (("mrs", reads), ("msr", writes)):
         if required - actual:
             sys.exit(f"missing {op} for {sorted(required - actual)}")

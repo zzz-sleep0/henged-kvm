@@ -23,5 +23,13 @@ int hosted_linux_probe(bool dry, bool boot, const struct hosted_map *ram,
 		       const struct firmware *symbols,
 		       const struct firmware *dtb);
 const char *hosted_probe_detail(void);
+u64 hosted_guest_progress(void);
+u32 hosted_guest_trace1_seen(void);
+u64 hosted_host_irq_count(void);
+u64 hosted_guest_masked_calls(void);
+u64 hosted_last_guest_daif(void);
+u64 hosted_guest_fp_saved_calls(void);
+u64 hosted_last_guest_cpacr(void);
+u32 hosted_last_fpsimd_saved(void);
 
 #endif /* HOSTED_RUNTIME_H */

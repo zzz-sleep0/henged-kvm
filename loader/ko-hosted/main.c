@@ -448,7 +448,11 @@ static ssize_t status_show(struct device *dev, struct device_attribute *attr, ch
 			       "ram_mib=%llu pages_4k=%u index_bytes=%zu "
 			       "received=%zu expected=%zu stage=%s file=%s detail=%s "
 			       "sym_ready=%u sym_layout=%d sym_count=%u sym_fail=%d "
-			       "calls=%llu refused=%llu vhw_revoked=%#x vhw_resets=%llu\n",
+				       "calls=%llu refused=%llu vhw_revoked=%#x vhw_resets=%llu "
+				       "progress=%#llx trace1=%u host_irqs=%llu "
+				       "masked_calls=%llu last_guest_daif=%#llx "
+				       "fp_saves=%llu last_guest_cpacr=%#llx "
+				       "last_fp_saved=%u\n",
 			       phases[state.phase], operations[state.op], state.rc, state.verified,
 			       !!state.staged.refs[0], ram->count * HOSTED_PAGE_SIZE >> 20,
 			       ram->count,
@@ -461,7 +465,15 @@ static ssize_t status_show(struct device *dev, struct device_attribute *attr, ch
 			       (unsigned long long)hosted_ledger_calls(),
 			       (unsigned long long)hosted_ledger_refusals(),
 			       hosted_vhw_revoked_mask(),
-			       (unsigned long long)hosted_vhw_reset_count());
+			       (unsigned long long)hosted_vhw_reset_count(),
+			       (unsigned long long)hosted_guest_progress(),
+			       hosted_guest_trace1_seen(),
+				       (unsigned long long)hosted_host_irq_count(),
+				       (unsigned long long)hosted_guest_masked_calls(),
+				       (unsigned long long)hosted_last_guest_daif(),
+				       (unsigned long long)hosted_guest_fp_saved_calls(),
+				       (unsigned long long)hosted_last_guest_cpacr(),
+				       hosted_last_fpsimd_saved());
 	}
 	mutex_unlock(&lock);
 	return n;

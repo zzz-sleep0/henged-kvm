@@ -39,6 +39,11 @@
 
 #define PROBE_PAGE_SIZE 4096UL
 #define PROBE_SHARED_PAGES 4U
+/* Reserved in shared page 1 above the probe program and console message. */
+#define PROBE_FPSIMD_OFF 0x1800UL
+#define PROBE_HOST_FPSIMD_OFF 0x1400UL
+#define PROBE_SDATA_OFF 0x1c00UL
+#define PROBE_FPSIMD_SIZE 0x210UL
 #define PROBE_MAX_TABLES 32U
 #define PROBE_PA_MASK 0x0000fffffffff000ULL
 #define PROBE_PTE_TABLE 0x3ULL
@@ -46,6 +51,7 @@
 #define PROBE_PTE_ATTR (PROBE_PTE_TYPE_PAGE | PTE_SHARED | PTE_AF | PTE_DBM | PTE_UXN)
 #define PROBE_FDT_VA 0xffffffc100000000ULL
 #define PROBE_IMAGE_SLOT (94ULL << 20)
+#define HOSTED_PSR_I_BIT (1ULL << 7)
 
 extern unsigned int hosted_boot_checkpoint;
 extern unsigned int hosted_guest_spin;
@@ -112,6 +118,19 @@ struct sdata {
 	u64 host_mair_el1;
 	u64 guest_mair_el1;
 	u64 guest_irq_enable;
+	u64 fpsimd_save_ptr;
+	u64 fpsimd_saved;
+	u64 guest_daif;
+	u64 host_fpsimd_save_ptr;
+	u64 host_fpsimd_saved;
+	u64 host_pan;
+	u64 guest_pan;
+	u64 host_icc_sre;
+	u64 guest_icc_sre;
+	u64 host_dit;
+	u64 guest_dit;
+	u64 host_ssbs;
+	u64 guest_ssbs;
 };
 
 enum {
@@ -138,10 +157,33 @@ static_assert(__builtin_offsetof(struct sdata, arg2) == 288, "sdata arg2");
 static_assert(__builtin_offsetof(struct sdata, guest_ttbr0) == 296, "sdata guest ttbr0");
 static_assert(__builtin_offsetof(struct sdata, in_probe) == 304, "sdata in_probe");
 static_assert(__builtin_offsetof(struct sdata, guest_irq_enable) == 464, "sdata irq enable");
-static_assert(sizeof(struct sdata) == 472, "sdata size");
+static_assert(__builtin_offsetof(struct sdata, fpsimd_save_ptr) == 472, "sdata fpsimd save ptr");
+static_assert(__builtin_offsetof(struct sdata, fpsimd_saved) == 480, "sdata fpsimd saved");
+static_assert(__builtin_offsetof(struct sdata, guest_daif) == 488, "sdata guest daif");
+static_assert(__builtin_offsetof(struct sdata, host_fpsimd_save_ptr) == 496,
+	      "sdata host fpsimd save ptr");
+static_assert(__builtin_offsetof(struct sdata, host_fpsimd_saved) == 504,
+	      "sdata host fpsimd saved");
+static_assert(__builtin_offsetof(struct sdata, host_pan) == 512,
+	      "sdata host pan");
+static_assert(__builtin_offsetof(struct sdata, guest_pan) == 520,
+	      "sdata guest pan");
+static_assert(__builtin_offsetof(struct sdata, host_icc_sre) == 528,
+	      "sdata host icc sre");
+static_assert(__builtin_offsetof(struct sdata, guest_icc_sre) == 536,
+	      "sdata guest icc sre");
+static_assert(__builtin_offsetof(struct sdata, host_dit) == 544,
+	      "sdata host dit");
+static_assert(__builtin_offsetof(struct sdata, guest_dit) == 552,
+	      "sdata guest dit");
+static_assert(__builtin_offsetof(struct sdata, host_ssbs) == 560,
+	      "sdata host ssbs");
+static_assert(__builtin_offsetof(struct sdata, guest_ssbs) == 568,
+	      "sdata guest ssbs");
+static_assert(sizeof(struct sdata) == 576, "sdata size");
 
 extern char switch_blob_start[], switch_blob_end[];
-extern char switch_sdata[], switch_host_enter[], switch_guest_call[];
+extern char switch_sdata_ptr[], switch_host_enter[], switch_guest_call[];
 extern char vec_blob_start[], vec_blob_end[];
 extern char fwd_vec_blob_start[], fwd_vec_blob_end[];
 
@@ -176,11 +218,57 @@ static char probe_detail[32] = "unknown";
 static bool probe_ping_seen;
 static u64 probe_progress;
 static u64 host_irq_count;
+static bool trace1_seen;
+static u64 guest_masked_calls;
+static u64 last_guest_daif;
+static u64 guest_fp_saved_calls;
+static u64 last_guest_cpacr;
+static bool last_fpsimd_saved;
 static bool host_after_exec;
 static unsigned int host_after_exec_irq_logs;
 static unsigned int host_after_exec_idle_logs;
 static u64 counter_hz, timer_deadline;
 static bool timer_armed;
+
+u64 hosted_guest_progress(void)
+{
+	return READ_ONCE(probe_progress);
+}
+
+u32 hosted_guest_trace1_seen(void)
+{
+	return READ_ONCE(trace1_seen);
+}
+
+u64 hosted_host_irq_count(void)
+{
+	return READ_ONCE(host_irq_count);
+}
+
+u64 hosted_guest_masked_calls(void)
+{
+	return READ_ONCE(guest_masked_calls);
+}
+
+u64 hosted_last_guest_daif(void)
+{
+	return READ_ONCE(last_guest_daif);
+}
+
+u64 hosted_guest_fp_saved_calls(void)
+{
+	return READ_ONCE(guest_fp_saved_calls);
+}
+
+u64 hosted_last_guest_cpacr(void)
+{
+	return READ_ONCE(last_guest_cpacr);
+}
+
+u32 hosted_last_fpsimd_saved(void)
+{
+	return READ_ONCE(last_fpsimd_saved);
+}
 
 static void set_probe_detail(const char *detail)
 {
@@ -548,6 +636,28 @@ static bool hosted_vhw_call_denied(u64 call_id)
 static void host_handler(struct sdata *sd)
 {
 	u64 a0 = sd->arg0, a1 = sd->arg1, a2 = sd->arg2;
+	u64 daif = 0;
+
+	/* Guest physical DAIF is sampled before switch_guest_call masks it.
+	 * After TRACE 1 arms IRQ handoff, the only call allowed to arrive with
+	 * physical I still set is the IRQ vector's HOST_IRQ handoff. */
+	if (!sd->in_probe) {
+		daif = READ_ONCE(sd->guest_daif);
+		last_guest_daif = daif;
+		last_guest_cpacr = READ_ONCE(sd->guest_cpacr_el1);
+		last_fpsimd_saved = READ_ONCE(sd->fpsimd_saved) != 0;
+		if (last_fpsimd_saved)
+			guest_fp_saved_calls++;
+		if (sd->guest_irq_enable &&
+		    sd->call_id != HOSTED_CALL_HOST_IRQ &&
+		    (daif & HOSTED_PSR_I_BIT)) {
+			u64 n = ++guest_masked_calls;
+
+			if (n <= 16)
+				pr_err("hosted: guest IRQ masked at call=%llu arg=%#llx daif=%#llx lr=%#llx\n",
+				       sd->call_id, sd->arg0, daif, sd->guest_lr);
+		}
+	}
 
 	if (hosted_stopping()) {
 		hosted_force_exit(sd);
@@ -581,6 +691,8 @@ static void host_handler(struct sdata *sd)
 		if (a0 == 0x208 || a0 == 0x210)
 			host_after_exec = true;
 		sd->retval = 0;
+		if (boot_ctx.active && a0 == 1)
+			trace1_seen = true;
 		if (boot_ctx.active && a0 == 1 && !boot_ctx.vbar_seen) {
 			boot_ctx.vbar_seen = true;
 			pr_info("hosted: guest VBAR remains loader-owned at %#llx\n",
@@ -1022,14 +1134,22 @@ static int probe_setup(struct probe_alloc *a, u64 extra_va, u64 extra_pa,
 			return -EIO;
 	}
 
-	a->sd = (struct sdata *)((char *)a->map + (switch_sdata - switch_blob_start));
+	if ((u64)(switch_sdata_ptr - switch_blob_start) + sizeof(u64) > blob_size)
+		return -EINVAL;
+	a->sd = (struct sdata *)((char *)a->map + PROBE_SDATA_OFF);
 	memset(a->sd, 0, sizeof(*a->sd));
+	*(u64 *)((char *)a->map + (switch_sdata_ptr - switch_blob_start)) =
+		(u64)a->sd;
+	memset((char *)a->map + PROBE_FPSIMD_OFF, 0, PROBE_FPSIMD_SIZE);
+	memset((char *)a->map + PROBE_HOST_FPSIMD_OFF, 0, PROBE_FPSIMD_SIZE);
 	a->sd->handler = (u64)host_handler;
 	a->sd->guest_ttbr0 = empty_pa;
 	a->sd->guest_ttbr = root_pa;
 	a->sd->guest_sp = va + PROBE_SHARED_PAGES * PROBE_PAGE_SIZE;
 	a->sd->guest_vbar = va + 0x800;
 	a->sd->guest_entry = va + PROBE_PAGE_SIZE;
+	a->sd->fpsimd_save_ptr = va + PROBE_FPSIMD_OFF;
+	a->sd->host_fpsimd_save_ptr = va + PROBE_HOST_FPSIMD_OFF;
 	*va_out = va;
 	pr_info("hosted: probe table va=%#llx ttbr=%#llx\n", va, root_pa);
 	return 0;
@@ -1094,6 +1214,12 @@ static int probe_prepare(void)
 	set_probe_detail("in-progress");
 	probe_ping_seen = false;
 	probe_progress = 0;
+	trace1_seen = false;
+	guest_masked_calls = 0;
+	last_guest_daif = 0;
+	guest_fp_saved_calls = 0;
+	last_guest_cpacr = 0;
+	last_fpsimd_saved = false;
 	timer_armed = false;
 	counter_hz = read_sysreg(cntfrq_el0);
 	if (!counter_hz || counter_hz > 0xffffffffULL) {
