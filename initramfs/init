@@ -27,9 +27,25 @@ for CONSOLE in /dev/console /dev/hvc0; do
 	fi
 done
 if [ -b /dev/hostedblk0 ]; then
-	mkdir -p /newroot
-	if /bin/busybox mount -t squashfs -o ro /dev/hostedblk0 /newroot; then
+	mkdir -p /lower /upper /newroot
+	if /bin/busybox mount -t squashfs -o ro /dev/hostedblk0 /lower; then
 		echo "hosted guest rootfs mounted"
+		if /bin/busybox mount -t tmpfs tmpfs /upper; then
+			mkdir -p /upper/upper /upper/work
+			if /bin/busybox mount -t overlay \
+			    -o lowerdir=/lower,upperdir=/upper/upper,workdir=/upper/work \
+			    overlay /newroot; then
+				echo "hosted guest rootfs overlay ready"
+			else
+				echo "hosted guest rootfs overlay failed"
+				/bin/busybox mount -t squashfs -o ro /dev/hostedblk0 /newroot
+			fi
+		else
+			echo "hosted guest rootfs tmpfs failed"
+			/bin/busybox mount -t squashfs -o ro /dev/hostedblk0 /newroot
+		fi
+	fi
+	if /bin/busybox grep -q ' /newroot ' /proc/mounts; then
 		exec /bin/busybox switch_root /newroot /sbin/init
 	fi
 	echo "hosted guest rootfs mount failed"
