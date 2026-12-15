@@ -662,7 +662,14 @@ static void host_handler(struct sdata *sd)
 			sd->retval = HOSTED_EINVAL;
 			break;
 		}
-		pr_info("hosted: guest console: %.*s\n", (int)len, buf);
+		/*
+		 * Guest output is a VHW console write, not a reason to hold
+		 * CPU0 in the host console path.  Keep the message for the
+		 * host log but defer console printing so the guest can make
+		 * progress even when the host console lock is contested.
+		 */
+		printk_deferred(KERN_INFO "hosted: guest console: %.*s\n",
+				(int)len, buf);
 		sd->retval = HOSTED_OK;
 		break;
 	}
