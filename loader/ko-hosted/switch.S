@@ -380,9 +380,11 @@ switch_guest_call:
 	cbz	x10, .Lhosted_guest_call_keep_masked
 	ldr	x10, [x9, #IN_PROBE]
 	cbnz	x10, .Lhosted_guest_call_keep_masked
-	ldr	x10, [x9, #CALL_ID]
-	cmp	x10, #HOSTED_CALL_HOST_IRQ
-	b.eq	.Lhosted_guest_call_keep_masked
+	/*
+	 * Physical IRQ delivery is owned by the loader.  The guest's logical
+	 * IRQ mask is software state only; in particular the guest must not be
+	 * able to keep I masked across an ERET after a host IRQ handoff.
+	 */
 	msr	daifclr, #2
 .Lhosted_guest_call_keep_masked:
 	dsb	sy
