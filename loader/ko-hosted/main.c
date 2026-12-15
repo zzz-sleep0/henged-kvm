@@ -34,9 +34,9 @@ static void set_diagnostic(const char *stage, const char *file, const char *deta
 static unsigned int ram_mib = GUEST_MIN_MIB;
 module_param(ram_mib, uint, 0400);
 MODULE_PARM_DESC(ram_mib, "Total guest MiB for populate, including 128 MiB of bootstrap space");
-static char *rootfs_path;
-module_param(rootfs_path, charp, 0400);
-MODULE_PARM_DESC(rootfs_path, "Optional host path to a read-only 4 KiB block rootfs image");
+static unsigned int rootfs_bytes;
+module_param(rootfs_bytes, uint, 0400);
+MODULE_PARM_DESC(rootfs_bytes, "Optional size in bytes of a sysfs-uploaded rootfs image");
 unsigned int hosted_boot_checkpoint;
 module_param_named(checkpoint, hosted_boot_checkpoint, uint, 0644);
 MODULE_PARM_DESC(checkpoint, "Stop at this guest trace id or initcall stage (0 disables)");
@@ -537,8 +537,22 @@ static ssize_t upload_write(struct file *writer, struct kobject *kobj,
 }
 static BIN_ATTR_WO(upload, 0);
 
+static ssize_t rootfs_write(struct file *file, struct kobject *kobj,
+			    struct bin_attribute *attr, char *buf,
+			    loff_t pos, size_t count)
+{
+	int rc;
+
+	if (!count)
+		return 0;
+	rc = hosted_rootfs_upload(pos, buf, count);
+	return rc ? rc : count;
+}
+static BIN_ATTR_WO(rootfs, 0);
+
 static struct bin_attribute *hosted_bin_attrs[] = {
 	&bin_attr_upload,
+	&bin_attr_rootfs,
 	NULL,
 };
 
@@ -577,9 +591,8 @@ static int __init hosted_init(void)
 		rc = -ENOMEM;
 		goto unregister;
 	}
-	rc = hosted_rootfs_load(rootfs_path);
+	rc = hosted_rootfs_reserve(rootfs_bytes);
 	if (rc) {
-		pr_err("hosted_guest: cannot load rootfs image: %d\n", rc);
 		destroy_workqueue(worker);
 		goto unregister;
 	}
