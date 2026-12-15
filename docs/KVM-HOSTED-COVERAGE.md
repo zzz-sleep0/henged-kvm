@@ -1,9 +1,10 @@
 # KVM/arm64 to hosted EL1 coverage matrix
 
-Status: first coverage audit, based on the current `dev/hosted-runtime-v1`
-tree and the Android common 6.1 KVM source in
-`ddk/src/android14-6.1/arch/arm64/kvm`. It is a review and implementation
-checklist, not a claim that the KO can boot the guest today.
+Status: coverage audit and implementation checklist, based on the current
+`dev/hosted-runtime-v1` tree and the Android common 6.1 KVM source in
+`ddk/src/android14-6.1/arch/arm64/kvm`. The active KO switch/runtime is
+implemented in `loader/ko-hosted` and has booted a Linux guest through
+initramfs; legacy KPM findings are retained as history only.
 
 ## Why KVM is the reference
 
@@ -112,14 +113,15 @@ These appear in `handle_exit.c` but must not be silently forgotten:
    that reports forbidden instructions/registers (`wfi`, `wfe`, `hvc`, `smc`,
    `msr`/`mrs` on host-owned timer/GIC/debug/trace registers, device MMIO
    accesses) and tracks every allowed exception.
-3. **KO switch integration is not done.** The legacy KPM `gtest.c`/`switch.S`
-   is still the only EL1 entry implementation. Port the minimum state
-   save/restore and hostcall dispatch into `loader/ko-hosted` only after the
-   KCFI and RCU unload risks are closed.
-4. **Loader service coverage is incomplete.** The KPM dispatcher returns
-   `ENOSYS` for `CONSOLE`, `IRQ_SET`, `SMP_CPU`, `MEMORY`; the KO path must
-   decide and implement the supported subset, especially CONSOLE for early
-   boot diagnostics and TIME/TIMER/IDLE for the first Linux boot.
+3. **KO switch integration is implemented.** The active EL1 entry/switch is
+   `loader/ko-hosted/switch.S` and `runtime.c`; the legacy KPM
+   `gtest.c`/`switch.S` is retired history. Continue auditing KO state
+   save/restore and unload/lifecycle behavior.
+4. **Loader service coverage is active.** The current KO implements the
+   console, time, timer, idle, memory, IRQ_SET, TTBR and exit paths used by
+   the Linux boot. Audit remaining services and failure paths against the
+   current runtime; the legacy KPM dispatcher's `ENOSYS` behavior is
+   historical.
 5. **No test for terminal/fault paths.** Reboot, poweroff, panic, fatal fault
    and SError need explicit tests that prove the loader reaps the guest and
    the phone stays alive.

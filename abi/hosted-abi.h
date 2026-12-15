@@ -76,7 +76,8 @@
 #define HOSTED_CALL_FAIL		25	/* arg0 = reason, never returns */
 #define HOSTED_CALL_HOST_IRQ		27	/* physical IRQ service trap    */
 #define HOSTED_CALL_VHW			28	/* arg0 = virtual device id     */
-#define HOSTED_CALL_LAST		29
+#define HOSTED_CALL_BLOCK		29	/* arg0 = op, arg1 = block, arg2 = gpa */
+#define HOSTED_CALL_LAST		30
 
 /* Device ids for HOSTED_CALL_VHW.  The same numbering is the vhw status bit. */
 #define HOSTED_VHW_MEMORY		0
@@ -84,7 +85,19 @@
 #define HOSTED_VHW_TIMER		2
 #define HOSTED_VHW_CONSOLE		3
 #define HOSTED_VHW_IRQ			4
-#define HOSTED_VHW_COUNT		5
+#define HOSTED_VHW_BLOCK		5
+#define HOSTED_VHW_COUNT		6
+
+/*
+ * Hosted block device operations.  The device is a read-only view of a
+ * host-supplied image; WRITE is reserved for a future read-write transport
+ * and must be refused for now.  A block is exactly HOSTED_BLOCK_SIZE bytes
+ * and arg2 is a guest physical address for a 4 KiB bounce buffer.
+ */
+#define HOSTED_BLOCK_QUERY		0
+#define HOSTED_BLOCK_READ		1
+#define HOSTED_BLOCK_WRITE		2
+#define HOSTED_BLOCK_SIZE		4096
 
 /* Status codes returned in x0.  Negative values mean the loader recorded the
  * request and refused it; the guest must treat the facility as unavailable

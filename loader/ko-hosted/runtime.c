@@ -28,6 +28,7 @@
 #include "hosted-abi.h"
 #include "force.h"
 #include "ledger.h"
+#include "rootfs.h"
 #include "runtime.h"
 #include "symbols.h"
 #include "vhw.h"
@@ -283,7 +284,12 @@ static void hosted_serve_physical_irq(void)
 
 static int probe_guest_read(struct sdata *sd, u64 va, void *buf, size_t len)
 {
-	u64 root = sd->guest_ttbr;
+	/*
+	 * switch.S saves the guest's TTBR1 value verbatim, and Linux puts
+	 * the current ASID in the upper bits after switch_mm().  The page
+	 * walker here needs the physical table root, not the ASID field.
+	 */
+	u64 root = sd->guest_ttbr & ~TTBRx_EL1_ASID_MASK;
 
 	if (!root || (root & (PROBE_PAGE_SIZE - 1)))
 		return -EINVAL;
@@ -523,6 +529,9 @@ static bool hosted_vhw_call_denied(u64 call_id)
 	case HOSTED_CALL_CONSOLE:
 		dev = HOSTED_VHW_CONSOLE;
 		break;
+	case HOSTED_CALL_BLOCK:
+		dev = HOSTED_VHW_BLOCK;
+		break;
 	case HOSTED_CALL_IRQ_SET:
 		dev = HOSTED_VHW_IRQ;
 		break;
@@ -686,6 +695,44 @@ static void host_handler(struct sdata *sd)
 		 */
 		printk_deferred(KERN_INFO "hosted: guest console: %.*s\n",
 				(int)len, buf);
+		sd->retval = HOSTED_OK;
+		break;
+	}
+	case HOSTED_CALL_BLOCK: {
+		const void *data = hosted_rootfs_data();
+
+		if (a0 == HOSTED_BLOCK_QUERY) {
+			sd->retval = data ? hosted_rootfs_blocks() :
+					    (u64)HOSTED_ENOSYS;
+			break;
+		}
+		if (!data) {
+			sd->retval = HOSTED_ENOSYS;
+			break;
+		}
+		if (a0 == HOSTED_BLOCK_WRITE) {
+			sd->retval = HOSTED_EPERM;
+			break;
+		}
+		if (a0 != HOSTED_BLOCK_READ) {
+			sd->retval = HOSTED_EINVAL;
+			break;
+		}
+		if (a1 >= hosted_rootfs_blocks()) {
+			sd->retval = HOSTED_ERANGE;
+			break;
+		}
+		if (!boot_ctx.active || !boot_ctx.ram) {
+			sd->retval = HOSTED_EBUSY;
+			break;
+		}
+		if (probe_guest_write(boot_ctx.ram, a2,
+				      (const char *)data +
+				      a1 * HOSTED_BLOCK_SIZE,
+				      HOSTED_BLOCK_SIZE)) {
+			sd->retval = HOSTED_EINVAL;
+			break;
+		}
 		sd->retval = HOSTED_OK;
 		break;
 	}
@@ -1159,6 +1206,10 @@ static int probe_flush_and_enter(struct probe_alloc *a, bool dry, bool boot,
 		}
 		if (a->sd->exit_reason == GUEST_EXIT_REQUESTED) {
 			set_probe_detail("boot-exit");
+			return 0;
+		}
+		if (a->sd->exit_reason == GUEST_EXIT_RESET) {
+			set_probe_detail("guest-reset");
 			return 0;
 		}
 		set_probe_detail("boot-no-exit");

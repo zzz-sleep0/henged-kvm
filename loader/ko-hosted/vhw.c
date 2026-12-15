@@ -19,6 +19,7 @@ static const char * const vhw_names[HOSTED_VHW_COUNT] = {
 	[HOSTED_VHW_TIMER] = "timer",
 	[HOSTED_VHW_CONSOLE] = "console",
 	[HOSTED_VHW_IRQ] = "irq",
+	[HOSTED_VHW_BLOCK] = "block",
 };
 
 static u32 revoked_mask;

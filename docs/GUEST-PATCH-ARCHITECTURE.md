@@ -1,8 +1,9 @@
 # Hosted ARM64 Guest Patch Architecture
 
-Status: development blueprint for the Guest Linux patch series. This describes
-the kernel-side direction. It does not claim that the KO can boot the guest
-today.
+Status: current Guest Linux patch architecture. The active runtime is the
+KO loader under `loader/ko-hosted`; the guest kernel patch series is applied
+by the CI build on top of Linux v7.4-rc5. This describes the kernel-side
+direction and patch layers.
 
 ## The kernel-side goal
 
@@ -196,9 +197,8 @@ initialization.
 
 ## How to use the reference projects
 
-Use the existing KPM runtime as the behavior reference for the single-vCPU
-switch, hostcall semantics, and Linux boot checkpoints. Port those contracts
-to a standard KO interface rather than copying KernelPatch module APIs.
+Use the current KO runtime (`loader/ko-hosted`) as the behavior reference for
+the single-vCPU switch, hostcall semantics, and Linux boot checkpoints.
 
 Use xnuDroid mode4 to study the complete boundary between a hosted kernel and
 its loader, especially the places where guest physical addresses and host

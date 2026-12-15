@@ -1,7 +1,9 @@
-# KO Runtime Architecture and Migration Plan
+# KO Runtime Architecture
 
-Status: design proposal, based on the current dev/hosted-runtime-v1 tree. It
-does not claim that the standard module can start a guest today.
+Status: current KO runtime implementation notes. The entry/switch runtime,
+hostcall dispatcher, memory provider and Linux boot path are implemented in
+`loader/ko-hosted`; the legacy KPM is retired and is not an active
+dependency. The bring-up plan below is retained as design history.
 
 ## Goal and operating model
 
@@ -12,7 +14,7 @@ returns through a hostcall can stall the pinned host worker. A faulty guest
 can still damage shared EL1 state or host memory if its mappings are wrong.
 
 Keep the current 4 KiB guest page size and 39-bit VA configuration. The
-runtime should initially remain single-CPU and keep physical host IRQs owned
+   runtime initially remains single-CPU and keeps physical host IRQs owned
 by the host.
 
 ## Components
@@ -30,10 +32,9 @@ by the host.
 4. **Bootstrap and address-space builder** — build the guest root, image and
    DTB mappings, plus the shared switch-stub mapping. Validate each mapping by
    walking the built tables before entry.
-5. **EL1 runtime** — port the minimum switch state and trampoline from the
-   KPM implementation into the KO. It saves host state, enters the guest,
-   routes hostcalls and guest faults back to the worker, and restores host
-   state before host C code runs.
+5. **EL1 runtime** — implemented in `switch.S` and `runtime.c`. It saves host
+   state, enters the guest, routes hostcalls and guest faults back to the
+   worker, and restores host state before host C code runs.
 6. **ABI dispatcher and ledger** — preserve the existing shared ABI and record
    every accepted or rejected hostcall. Unimplemented calls must fail closed.
 
@@ -80,8 +81,8 @@ page-table allocator, __pa/__va, PFN conversions, memblock registration,
 and the hosted TTBR handoff. Keep device/DMA paths disabled until their address
 semantics are designed.
 
-Use an explicitly reserved contiguous region matching the current KPM
-prototype's 160 MiB minimum for the first KO entry milestone. It can reproduce
+Use an explicitly reserved contiguous region matching the existing 160 MiB
+bring-up configuration for the first KO entry milestone. It can reproduce
 the existing image/DTB/table layout without pretending that scatter-memory
 work is complete. The platform-specific source of that reservation is still
 to be selected. Do not make a 2 GiB boot-time reservation the default
@@ -118,7 +119,7 @@ entries, TTBR roots, and Linux PFNs. Do not enable run yet.
 ### B. Bring up the KO runtime with contiguous memory
 
 Add a memory-provider interface and use a device-reserved contiguous region
-for the first runtime test. Port the minimum KPM trampoline and state save,
+for the first runtime test. The KO trampoline and state save are implemented
 using standard kernel APIs and the KO worker lifecycle. Preserve check,
 verify, stage, populate, and release behavior. The first executable test
 should enter a tiny probe, exchange HELLO, and return with EXIT.
@@ -157,15 +158,15 @@ stable.
 
 ## Current code map
 
-- loader/ko-hosted/main.c and control.h implement preflight and reject guest
-  execution commands.
+- loader/ko-hosted/main.c and control.h implement preflight, upload/stage,
+  populate, control/status and Linux boot.
+- loader/ko-hosted/switch.S and runtime.c implement the EL1 entry/switch,
+  page-table validation, hostcall dispatch, VHW/ledger and boot lifecycle.
 - loader/ko-hosted/ram.h, populate.h, and abi/hosted-memory.h implement
   page allocation, file population, and software address indexing.
-- loader/kpm-hosted/gtest.c and switch.S contain the existing entry,
-  page-table checks, hostcall dispatch, and EL1 switch reference.
-- patches/0013-hosted-boot-memory.patch currently requires the image to be a
-  single mappable memory region. This must change before sparse boot.
+- patches/0013-hosted-boot-memory.patch and the 4K memory patches implement
+  the guest side of the image/RAM/page-table address contract.
+- loader/kpm-hosted is retained as retired historical reference only.
 - The xnuDroid reference points worth studying are noGPL/src/xnu_boot.c,
   noGPL/src/xnu_main.c, src/core/fki_mem.c, and
   patches/0002-linux64-add-16k-chunked-ram.patch.
-

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check the hosted EL1 switch layout and optional patched guest ABI."""
+"""Check the current KO switch/runtime layout and optional patched guest ABI."""
 import argparse
 from pathlib import Path
 import re
@@ -13,10 +13,10 @@ def source(path, keep_strings=False):
                   lambda m: m[1] if keep_strings and m[1] else " ", text, flags=re.S)
 
 
-def check_layout(gtest, switch):
+def check_layout(runtime, switch):
     # The shared layout consists exclusively of naturally aligned 64-bit words.
     # Reject unfamiliar declarations instead of silently skipping their bytes.
-    body = re.search(r"\bstruct\s+sdata\s*\{([^{}]*)\}\s*;", gtest)
+    body = re.search(r"\bstruct\s+sdata\s*\{([^{}]*)\}\s*;", runtime)
     if not body:
         sys.exit("missing or unsupported struct sdata")
     fields = {}
@@ -24,14 +24,14 @@ def check_layout(gtest, switch):
     if decls.pop():
         sys.exit("unterminated sdata declaration")
     for decl in decls:
-        field = re.fullmatch(r"\s*uint64_t\s+(\w+)\s*", decl)
+        field = re.fullmatch(r"\s*(?:uint64_t|u64)\s+(\w+)\s*", decl)
         if not field or field[1].upper() in fields:
             sys.exit(f"unsupported or duplicate sdata field {decl.strip()!r}")
         fields[field[1].upper()] = len(fields) * 8
 
     offsets = {}
     for name, value in re.findall(r"^\s*\.equ\s+(\w+)\s*,\s*(.+)$", switch, re.M):
-        if name == "HOST_FRAME_SIZE":  # host stack allocation, outside sdata
+        if name in {"HOST_FRAME_SIZE", "HOSTED_CALL_HOST_IRQ"}:  # not sdata fields
             continue
         if name in offsets:
             sys.exit(f"duplicate switch.S offset {name}")
@@ -48,7 +48,7 @@ def check_layout(gtest, switch):
     print(f"sdata matches switch.S ({len(fields)} fields, {size} bytes)")
 
 
-def check_switch(gtest, switch):
+def check_switch(runtime, switch, main):
     reads = set(re.findall(r"^\s*mrs\s+\w+\s*,\s*(\w+)", switch.lower(), re.M))
     writes = set(re.findall(r"^\s*msr\s+(\w+)\s*,", switch.lower(), re.M))
     required = {"ttbr1_el1", "vbar_el1", "tpidr_el0", "tpidrro_el0",
@@ -66,12 +66,10 @@ def check_switch(gtest, switch):
              r"str\s+\4\s*,\s*\[\2\s*,\s*#GUEST_SP\]\s+\3:")
     if not re.search(guard, switch):
         sys.exit("missing probe guard around guest SP store")
-    bind = re.search(r"\bfn_kthread_bind\s*\(\s*task\s*,", gtest)
-    wake = re.search(r"\bfn_wake_up_process\s*\(\s*task\s*\)", gtest)
-    if not bind or not wake or bind.start() > wake.start():
-        sys.exit("expected kthread_bind before the guest thread's first wake")
-    if not re.search(r"->exit_reason\s*=\s*GUEST_EXIT_FAILED\s*;", gtest):
+    if not re.search(r"->exit_reason\s*=\s*GUEST_EXIT_FAILED\s*;", runtime):
         sys.exit("missing guest failure exit assignment")
+    if not re.search(r"\bqueue_work_on\s*\(\s*0\s*,\s*worker\s*,\s*&request\s*\)", main):
+        sys.exit("expected the KO request work to be queued on CPU0")
 
 
 def abi_macros(path):
@@ -93,14 +91,17 @@ def main():
         if not (args.root / "docs" / f"{name}.md").is_file():
             sys.exit(f"missing docs/{name}.md")
 
-    loader = args.root / "loader/kpm-hosted"
-    gtest = source(loader / "gtest.c")
+    loader = args.root / "loader/ko-hosted"
+    runtime = source(loader / "runtime.c")
+    main = source(loader / "main.c")
     switch = source(loader / "switch.S")
-    check_layout(gtest, switch)
-    check_switch(gtest, switch)
+    check_layout(runtime, switch)
+    check_switch(runtime, switch, main)
 
     abi = abi_macros(args.root / "abi/hosted-abi.h")
-    for name, value in (("HOSTED_CALL_FAIL", "25"), ("HOSTED_CALL_LAST", "29")):
+    for name, value in (("HOSTED_CALL_FAIL", "25"),
+                        ("HOSTED_CALL_BLOCK", "29"),
+                        ("HOSTED_CALL_LAST", "30")):
         if abi.get(name) != value:
             sys.exit(f"ABI must define {name}={value}")
     if args.linux:

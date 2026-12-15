@@ -1,13 +1,16 @@
 # hosted-linux-guest
 
-The project is moving a trusted arm64 Linux guest from KernelPatch to a
-standard Android/GKI kernel module. Development targets
-[`hosted_guest.ko`](loader/ko-hosted/). The module checks the host and
-verifies a matched guest build. Guest entry and context switching remain
-in the [legacy KPM](docs/KPM-RUNTIME.md). The two kernels would share EL1,
-so a guest fault or stalled guest can corrupt or hang the host.
+The project runs a trusted arm64 Linux guest from a standard Android/GKI
+kernel module. The active implementation is
+[`hosted_guest.ko`](loader/ko-hosted/): the module checks the host, verifies
+a matched guest build, and implements guest entry, context switching,
+hostcall dispatch, guest memory and boot. The legacy KPM under
+`loader/kpm-hosted` is retired historical code and is not part of the
+current build or runtime path (see [KPM-RUNTIME.md](docs/KPM-RUNTIME.md)).
+The host and guest share EL1, so a guest fault or stalled guest can corrupt
+or hang the host.
 
-The proposed Guest kernel direction and patch sequence are in
+The current Guest kernel direction and patch sequence are in
 [GUEST-PATCH-ARCHITECTURE.md](docs/GUEST-PATCH-ARCHITECTURE.md). The more
 detailed address-space and KO runtime design is in
 [KO-RUNTIME-ARCHITECTURE.md](docs/KO-RUNTIME-ARCHITECTURE.md). The KVM/arm64
@@ -45,7 +48,7 @@ make -C loader/ko-hosted KDIR="$KDIR" GUEST_DIR="$GUEST_DIR" \
 (cd bundle && sha256sum -c SHA256SUMS)
 ```
 
-The state checker compares guest ABI macros and checks the legacy switch
+The state checker compares guest ABI macros and checks the KO switch/runtime
 layout. The KO build checks the ABI header byte for byte, the guest config,
 the linked image layout and the shared [DTB template](config/guest.dts).
 It checks the module's AArch64 ELF metadata, vermagic, versioned imports

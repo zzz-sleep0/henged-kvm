@@ -26,6 +26,14 @@ for CONSOLE in /dev/console /dev/hvc0; do
 		break
 	fi
 done
+if [ -b /dev/hostedblk0 ]; then
+	mkdir -p /newroot
+	if /bin/busybox mount -t squashfs -o ro /dev/hostedblk0 /newroot; then
+		echo "hosted guest rootfs mounted"
+		/bin/busybox switch_root /newroot /sbin/init
+	fi
+	echo "hosted guest rootfs mount failed"
+fi
 if [ ! -t 0 ]; then
 	echo "hosted guest: no console device"
 	exec /bin/busybox reboot -f

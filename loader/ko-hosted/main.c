@@ -19,6 +19,7 @@
 
 #include "hosted-abi.h"
 #include "ledger.h"
+#include "rootfs.h"
 #include "runtime.h"
 #include "symbols.h"
 #include "vhw.h"
@@ -33,6 +34,9 @@ static void set_diagnostic(const char *stage, const char *file, const char *deta
 static unsigned int ram_mib = GUEST_MIN_MIB;
 module_param(ram_mib, uint, 0400);
 MODULE_PARM_DESC(ram_mib, "Total guest MiB for populate, including 128 MiB of bootstrap space");
+static char *rootfs_path;
+module_param(rootfs_path, charp, 0400);
+MODULE_PARM_DESC(rootfs_path, "Optional host path to a read-only 4 KiB block rootfs image");
 unsigned int hosted_boot_checkpoint;
 module_param_named(checkpoint, hosted_boot_checkpoint, uint, 0644);
 MODULE_PARM_DESC(checkpoint, "Stop at this guest trace id or initcall stage (0 disables)");
@@ -573,9 +577,16 @@ static int __init hosted_init(void)
 		rc = -ENOMEM;
 		goto unregister;
 	}
+	rc = hosted_rootfs_load(rootfs_path);
+	if (rc) {
+		pr_err("hosted_guest: cannot load rootfs image: %d\n", rc);
+		destroy_workqueue(worker);
+		goto unregister;
+	}
 	rc = sysfs_create_group(&host->kobj, &hosted_group);
 	if (!rc)
 		return 0;
+	hosted_rootfs_release();
 	destroy_workqueue(worker);
 unregister:
 	root_device_unregister(host);
@@ -592,6 +603,7 @@ static void __exit hosted_exit(void)
 	destroy_workqueue(worker);
 	discard_upload(state.incoming);
 	drop_files(&state.staged);
+	hosted_rootfs_release();
 	root_device_unregister(host);
 }
 module_init(hosted_init);

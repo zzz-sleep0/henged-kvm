@@ -1,5 +1,9 @@
 # Legacy KernelPatch runtime
 
+> Retired historical implementation. This path did not reach the current KO
+> milestone and is not part of the current build or runtime path. Use
+> `loader/ko-hosted` for the active implementation.
+
 This document describes the implementation in `loader/kpm-hosted`. The
 [current KO](../README.md) has a separate control interface. The KPM and
 its external memory provider are outside the KO build.

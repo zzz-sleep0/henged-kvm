@@ -1,0 +1,251 @@
+diff --git a/arch/arm64/include/asm/hosted.h b/arch/arm64/include/asm/hosted.h
+index d777ad6..7e2703c 100644
+--- a/arch/arm64/include/asm/hosted.h
++++ b/arch/arm64/include/asm/hosted.h
+@@ -55,6 +55,8 @@ long hosted_timer_set(u64 ns_from_now);
+ long hosted_console(const char *buf, unsigned int len);
+ long hosted_smp_start(u64 cpu, u64 entry);
+ long hosted_memory_request(u64 bytes, phys_addr_t *out_pa);
++s64 hosted_block_query(void);
++long hosted_block_read(u64 block, phys_addr_t gpa);
+ void hosted_reset(u64 reason) __noreturn;
+ 
+ /*
+diff --git a/arch/arm64/kernel/hosted.c b/arch/arm64/kernel/hosted.c
+index fdcd629..ed1ea4d 100644
+--- a/arch/arm64/kernel/hosted.c
++++ b/arch/arm64/kernel/hosted.c
+@@ -300,6 +300,17 @@ long hosted_memory_request(u64 bytes, phys_addr_t *out_pa)
+ 	return 0;
+ }
+ 
++s64 hosted_block_query(void)
++{
++	return (s64)hosted_call(HOSTED_CALL_BLOCK, HOSTED_BLOCK_QUERY, 0, 0);
++}
++
++long hosted_block_read(u64 block, phys_addr_t gpa)
++{
++	return hosted_status(hosted_call(HOSTED_CALL_BLOCK, HOSTED_BLOCK_READ,
++					 block, (u64)gpa));
++}
++
+ void hosted_reset(u64 reason)
+ {
+ 	hosted_call(HOSTED_CALL_RESET, reason, 0, 0);
+diff --git a/drivers/block/Kconfig b/drivers/block/Kconfig
+index 858320b..5ed7d15 100644
+--- a/drivers/block/Kconfig
++++ b/drivers/block/Kconfig
+@@ -16,6 +16,14 @@ menuconfig BLK_DEV
+ 
+ if BLK_DEV
+ 
++config HOSTED_BLOCK
++	tristate "Hosted guest read-only block device"
++	depends on HOSTED
++	help
++	  A read-only block device backed by the host loader's rootfs image.
++	  This is the hosted guest's rootfs transport; it uses the hosted
++	  block hostcall and does not touch a real storage device.
++
+ source "drivers/block/null_blk/Kconfig"
+ source "drivers/block/rnull/Kconfig"
+ 
+diff --git a/drivers/block/Makefile b/drivers/block/Makefile
+index 2d8096e..ff04520 100644
+--- a/drivers/block/Makefile
++++ b/drivers/block/Makefile
+@@ -18,6 +18,7 @@ obj-$(CONFIG_PS3_VRAM)		+= ps3vram.o
+ obj-$(CONFIG_ATARI_FLOPPY)	+= ataflop.o
+ obj-$(CONFIG_AMIGA_Z2RAM)	+= z2ram.o
+ obj-$(CONFIG_N64CART)		+= n64cart.o
++obj-$(CONFIG_HOSTED_BLOCK)	+= hosted_blk.o
+ obj-$(CONFIG_BLK_DEV_RAM)	+= brd.o
+ obj-$(CONFIG_BLK_DEV_LOOP)	+= loop.o
+ obj-$(CONFIG_SUNVDC)		+= sunvdc.o
+diff --git a/drivers/block/hosted_blk.c b/drivers/block/hosted_blk.c
+new file mode 100644
+index 0000000..dc36cea
+--- /dev/null
++++ b/drivers/block/hosted_blk.c
+@@ -0,0 +1,144 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Read-only block device backed by the loader's host-memory rootfs image.
++ *
++ * The block layer submits one synchronous bio to us.  For every 4 KiB block
++ * covered by that bio we ask the loader to copy the block into a private
++ * bounce page, then copy the requested byte range into the bio's pages.
++ * The hostcall is atomic-safe: the loader never sleeps in this path.
++ */
++#include <linux/bio.h>
++#include <linux/blkdev.h>
++#include <linux/blk_types.h>
++#include <linux/fs.h>
++#include <linux/highmem.h>
++#include <linux/init.h>
++#include <linux/major.h>
++#include <linux/mm.h>
++#include <linux/module.h>
++#include <linux/numa.h>
++#include <linux/spinlock.h>
++#include <linux/string.h>
++
++#include <linux/hosted-abi.h>
++#include <asm/hosted.h>
++#include <asm/memory.h>
++#include <asm/page.h>
++
++static struct page *hosted_blk_bounce;
++static DEFINE_SPINLOCK(hosted_blk_lock);
++
++static int hosted_blk_major;
++
++static void hosted_blk_submit_bio(struct bio *bio)
++{
++	unsigned long flags;
++	u64 start;
++	u32 total;
++	int rc = 0;
++
++	if (bio_op(bio) != REQ_OP_READ) {
++		bio_io_error(bio);
++		return;
++	}
++
++	start = (u64)bio->bi_iter.bi_sector << SECTOR_SHIFT;
++	total = bio->bi_iter.bi_size;
++
++	spin_lock_irqsave(&hosted_blk_lock, flags);
++	while (bio->bi_iter.bi_size) {
++		u64 pos = start + total - bio->bi_iter.bi_size;
++		u64 block = pos >> PAGE_SHIFT;
++		u32 within = pos & (PAGE_SIZE - 1);
++		u32 block_rem = PAGE_SIZE - within;
++
++		rc = hosted_block_read(block, page_to_phys(hosted_blk_bounce));
++		if (rc)
++			break;
++
++		while (block_rem && bio->bi_iter.bi_size) {
++			struct bio_vec bv = bio_iter_iovec(bio, bio->bi_iter);
++			u32 take = min(block_rem, bv.bv_len);
++			void *kaddr = bvec_kmap_local(&bv);
++
++			memcpy(kaddr, page_address(hosted_blk_bounce) + within,
++			       take);
++			kunmap_local(kaddr);
++			bio_advance_iter_single(bio, &bio->bi_iter, take);
++			within += take;
++			block_rem -= take;
++		}
++	}
++	spin_unlock_irqrestore(&hosted_blk_lock, flags);
++
++	if (rc)
++		bio_io_error(bio);
++	else
++		bio_endio(bio);
++}
++
++static const struct block_device_operations hosted_blk_fops = {
++	.owner = THIS_MODULE,
++	.submit_bio = hosted_blk_submit_bio,
++};
++
++static int __init hosted_blk_init(void)
++{
++	struct queue_limits lim = {
++		.physical_block_size = PAGE_SIZE,
++		.features = BLK_FEAT_SYNCHRONOUS | BLK_FEAT_NOWAIT,
++	};
++	struct gendisk *disk;
++	s64 blocks;
++	int rc;
++
++	blocks = hosted_block_query();
++	if (blocks <= 0) {
++		pr_info("hosted_blk: no rootfs image (%lld)\n", (long long)blocks);
++		return 0;
++	}
++
++	hosted_blk_bounce = alloc_page(GFP_KERNEL);
++	if (!hosted_blk_bounce)
++		return -ENOMEM;
++
++	hosted_blk_major = register_blkdev(0, "hostedblk");
++	if (hosted_blk_major < 0) {
++		rc = hosted_blk_major;
++		goto fail_page;
++	}
++
++	disk = blk_alloc_disk(&lim, NUMA_NO_NODE);
++	if (IS_ERR(disk)) {
++		rc = PTR_ERR(disk);
++		goto fail_major;
++	}
++
++	disk->major = hosted_blk_major;
++	disk->first_minor = 0;
++	disk->minors = 1;
++	disk->fops = &hosted_blk_fops;
++	strscpy(disk->disk_name, "hostedblk0", DISK_NAME_LEN);
++	set_capacity(disk, (sector_t)blocks * (HOSTED_BLOCK_SIZE / SECTOR_SIZE));
++	set_disk_ro(disk, true);
++
++	rc = add_disk(disk);
++	if (rc)
++		goto fail_disk;
++
++	pr_info("hosted_blk: hostedblk0 blocks=%lld\n", (long long)blocks);
++	return 0;
++
++fail_disk:
++	put_disk(disk);
++fail_major:
++	unregister_blkdev(hosted_blk_major, "hostedblk");
++fail_page:
++	__free_page(hosted_blk_bounce);
++	hosted_blk_bounce = NULL;
++	return rc;
++}
++module_init(hosted_blk_init);
++
++MODULE_DESCRIPTION("Hosted guest read-only rootfs block device");
++MODULE_LICENSE("GPL");
+diff --git a/include/linux/hosted-abi.h b/include/linux/hosted-abi.h
+index 54fddc7..b100520 100644
+--- a/include/linux/hosted-abi.h
++++ b/include/linux/hosted-abi.h
+@@ -76,7 +76,8 @@
+ #define HOSTED_CALL_FAIL		25	/* arg0 = reason, never returns */
+ #define HOSTED_CALL_HOST_IRQ		27	/* physical IRQ service trap    */
+ #define HOSTED_CALL_VHW			28	/* arg0 = virtual device id     */
+-#define HOSTED_CALL_LAST		29
++#define HOSTED_CALL_BLOCK		29	/* arg0 = op, arg1 = block, arg2 = gpa */
++#define HOSTED_CALL_LAST		30
+ 
+ /* Device ids for HOSTED_CALL_VHW.  The same numbering is the vhw status bit. */
+ #define HOSTED_VHW_MEMORY		0
+@@ -84,7 +85,19 @@
+ #define HOSTED_VHW_TIMER		2
+ #define HOSTED_VHW_CONSOLE		3
+ #define HOSTED_VHW_IRQ			4
+-#define HOSTED_VHW_COUNT		5
++#define HOSTED_VHW_BLOCK		5
++#define HOSTED_VHW_COUNT		6
++
++/*
++ * Hosted block device operations.  The device is a read-only view of a
++ * host-supplied image; WRITE is reserved for a future read-write transport
++ * and must be refused for now.  A block is exactly HOSTED_BLOCK_SIZE bytes
++ * and arg2 is a guest physical address for a 4 KiB bounce buffer.
++ */
++#define HOSTED_BLOCK_QUERY		0
++#define HOSTED_BLOCK_READ		1
++#define HOSTED_BLOCK_WRITE		2
++#define HOSTED_BLOCK_SIZE		4096
+ 
+ /* Status codes returned in x0.  Negative values mean the loader recorded the
+  * request and refused it; the guest must treat the facility as unavailable

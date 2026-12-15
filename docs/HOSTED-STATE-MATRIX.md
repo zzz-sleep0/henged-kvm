@@ -1,13 +1,13 @@
 # Hosted State Matrix
 
-This matrix is the decision boundary for future guest patches and KPM loader changes.
+This matrix is the decision boundary for future guest patches and KO loader changes.
 
 ## Ownership classes
 
 - `GUEST_PRIVATE`: guest may implement and mutate it directly; it must not affect host-global state.
-- `HOST_GLOBAL`: the real Android/GKI resource; guest can only request an operation through KPM.
+- `HOST_GLOBAL`: the real Android/GKI resource; guest can only request an operation through the loader.
 - `SHARED_ARCH`: architectural CPU state whose value belongs to the currently running world; the switch stub must save/install/restore it.
-- `HOST_LIFETIME`: KPM, task, notifier, timer, workqueue and memory ownership; guest cannot control it directly.
+- `HOST_LIFETIME`: loader, task, notifier, timer, workqueue and memory ownership; guest cannot control it directly.
 
 ## State matrix
 
@@ -15,7 +15,7 @@ This matrix is the decision boundary for future guest patches and KPM loader cha
 |---|---|---|---|---|
 | Guest page-table tree construction | GUEST_PRIVATE | direct guest code | atomic/process as guest requires | keep in guest |
 | Guest image/FDT/RAM mappings | GUEST_PRIVATE | direct guest code | early boot | keep, with fixed 39-bit/4K contract |
-| Install guest TTBR1 root | SHARED_ARCH | hostcall id 3, KPM validates range/identity | atomic-safe | boot roots only |
+| Install guest TTBR1 root | SHARED_ARCH | hostcall id 3, loader validates range/identity | atomic-safe | boot roots only |
 | Host TTBR1 | SHARED_ARCH | switch save/restore | switch only | mandatory |
 | Guest VBAR | SHARED_ARCH | loader-forwarding vector; original guest vector entries reached through fixed stubs | switch/exception entry | loader-owned; saved VBAR checked at hostcalls |
 | Host VBAR | SHARED_ARCH | switch save/restore | switch only | mandatory |
@@ -33,16 +33,16 @@ This matrix is the decision boundary for future guest patches and KPM loader cha
 | Real host timer arm/cancel | HOST_GLOBAL | worker sleep | process-only | no direct timer register access |
 | Counter/frequency read | HOST_GLOBAL | read-only hostcall | atomic-safe | return signed/range-checked result |
 | Guest IRQ pending bitmap | GUEST_PRIVATE | consumed at IDLE | atomic-safe | timer bit only |
-| Physical GIC/IRQ routing | HOST_GLOBAL | loader-owned VBAR forwards to the guest IRQ entry, which hands host IRQ to loader; KPM/host service | IRQ-safe | no direct guest GIC access |
+| Physical GIC/IRQ routing | HOST_GLOBAL | loader-owned VBAR forwards to the guest IRQ entry, which hands host IRQ to loader; loader/host service | IRQ-safe | no direct guest GIC access |
 | IRQ injection/EOI | HOST_GLOBAL + guest shadow | host IRQ handoff only; explicit virtual injection ABI future | IRQ-safe | not complete in current series |
-| Console output | HOST_GLOBAL | declared only | unavailable | returns HOSTED_ENOSYS |
+| Console output | HOST_GLOBAL | hostcall to loader console | process-only | implemented; loader owns the sink |
 | Guest panic reason | HOST_GLOBAL | emergency hostcall/ledger | panic-safe | no normal console dependency |
-| Physical contiguous block | HOST_GLOBAL/HOST_LIFETIME | KPM allocation and release | process-only | versioned descriptor and refcount needed |
+| Physical contiguous block | HOST_GLOBAL/HOST_LIFETIME | loader allocation and release | process-only | versioned descriptor and refcount needed |
 | Guest slab/mm/scheduler/locks | GUEST_PRIVATE | direct guest code | guest context | keep native |
-| CPU pinning | HOST_LIFETIME | KPM `kthread_bind` | init before wake | phase 1 CPU0 only |
+| CPU pinning | HOST_LIFETIME | loader CPU0 workqueue (`queue_work_on(0)`) | init before wake | phase 1 CPU0 only |
 | CPU_ON/OFF/SMP | HOST_GLOBAL | future hostcall | process-only | disabled phase 1 |
-| Guest thread stop/reap | HOST_LIFETIME | KPM lifecycle | process-only | mandatory before reload/run |
-| Panic notifier/work/timer cleanup | HOST_LIFETIME | KPM lifecycle | process-only | no notifier or async timer registered |
+| Guest thread stop/reap | HOST_LIFETIME | loader lifecycle | process-only | mandatory before reload/run |
+| Panic notifier/work/timer cleanup | HOST_LIFETIME | loader lifecycle | process-only | no notifier or async timer registered |
 | Virtual hardware presence ledger | HOST_GLOBAL | loader control/status; guest queries via HOSTED_CALL_VHW | process-only | memory/time/timer/console/irq bits; populate/reset restore, deny controls access, revoke is terminal |
 | Virtual device access control | HOST_GLOBAL | hostcall-to-device mapping; denied calls return EPERM | atomic-safe | deny marks without exit, guest query observes the bit |
 | Forced reset/revoke exit | HOST_LIFETIME | force flag checked at hostcall or host IRQ handoff | process-only | no guest cooperation; reset repopulates and re-enters, revoke is terminal |
@@ -55,8 +55,8 @@ Every future operation must be assigned exactly one owner and one delivery mode 
 ```text
 owner = GUEST_PRIVATE  -> direct guest implementation
 owner = SHARED_ARCH    -> switch-stub state contract
-owner = HOST_GLOBAL    -> hostcall + KPM service
-owner = HOST_LIFETIME  -> KPM lifecycle only
+owner = HOST_GLOBAL    -> hostcall + loader service
+owner = HOST_LIFETIME  -> loader lifecycle only
 ```
 
 A hostcall must also declare:

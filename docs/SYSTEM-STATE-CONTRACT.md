@@ -1,10 +1,11 @@
 # Hosted Guest System-State Contract
 
-This contract covers the single-worker implementation. Device validation is pending.
+This contract covers the single-worker implementation. Basic Linux boot has
+been verified on the test device; broader device validation remains.
 
 ## Execution model
 
-The guest is a trusted EL1 peer running on one pinned host kthread. The KPM
+The guest is a trusted EL1 peer running on one pinned host kthread. The KO
 switch stub installs early guest roots and restores the host context. The
 loader owns physical VBAR for the whole guest entry: its forwarding vector
 saves x16/x17 on the active guest stack and branches to fixed guest stubs,
@@ -19,7 +20,7 @@ The guest profile keeps KPTI, SDEI, Spectre-BHB hardening, suspend,
 hibernation and CPU PM disabled; `check-hosted-config.py` requires those
 settings so no compiled path replaces the loader-owned VBAR.
 
-The guest owns private page tables, guest memory, guest scheduler state, guest TLS and guest exception state. The host owns its current task, host page tables, host exception vectors, host per-CPU state, real IRQ/timer state and KPM lifecycle.
+The guest owns private page tables, guest memory, guest scheduler state, guest TLS and guest exception state. The host owns its current task, host page tables, host exception vectors, host per-CPU state, real IRQ/timer state and loader lifecycle.
 
 The loader also owns a virtual-hardware presence ledger for memory, time,
 timer, console and irq. A populated guest starts with every facility present.
@@ -99,20 +100,22 @@ vector entries execute behind the forwarding stubs. The `guest_spin`
 parameter exercises the no-hostcall case: a TRACE return event loops in
 the guest until the next host IRQ handoff delivers the stop.
 
-On unload KernelPatch first unlinks the module. The loader closes admission,
-waits for preexisting control readers via synchronize_rcu, joins the worker
-with kthread_stop, then unmaps the stub. A hung guest can block unload. No
-panic notifier or asynchronous timer holds a callback into the module. The
-external memory provider retains ownership and must outlive the loader.
+On unload the KO stops admitting requests, removes its sysfs group, drains the
+private workqueue with destroy_workqueue(), discards uploads and staged files,
+and unregisters its device. The worker owns teardown; a guest that never
+returns through a hostcall or host IRQ handoff can block cancellation and
+unload. No panic notifier or asynchronous timer holds a callback into the
+module. The KO owns its guest pages and staged firmware references and releases
+them during teardown.
 
 ## P0 acceptance checks
 
-The P0 implementation is not ready for device execution until all of these have static evidence:
+The following static evidence is required for changes to the single-worker runtime:
 
 - C and assembly state offsets agree;
 - all system-register reads/writes are listed in the contract;
 - probe paths cannot alter the selected guest stack;
 - guest thread pinning is visible before the first wake;
 - no hostcall can sleep in ctl0 or panic context;
-- KPM exit leaves no callbacks and stops/reaps the guest thread;
+- KO unload drains the workqueue and leaves no callbacks into the module;
 - guest and loader use one ABI version and one release manifest.
