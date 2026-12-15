@@ -1,0 +1,43 @@
+diff --git a/arch/arm64/kernel/cpufeature.c b/arch/arm64/kernel/cpufeature.c
+--- a/arch/arm64/kernel/cpufeature.c
++++ b/arch/arm64/kernel/cpufeature.c
+@@ -1613,6 +1613,14 @@
+ {
+ 	bool has_sre;
+ 
++	/*
++	 * A hosted guest has no GIC CPU interface. The host owns the physical
++	 * GIC and forwards interrupts through the loader; probing ICC_SRE_EL1
++	 * here would access real interrupt-controller state.
++	 */
++	if (IS_ENABLED(CONFIG_HOSTED))
++		return false;
++
+ 	if (!has_cpuid_feature(entry, scope))
+ 		return false;
+ 
+diff --git a/include/linux/irqchip/arm-gic-v3.h b/include/linux/irqchip/arm-gic-v3.h
+--- a/include/linux/irqchip/arm-gic-v3.h
++++ b/include/linux/irqchip/arm-gic-v3.h
+@@ -644,6 +644,13 @@
+ 
+ static inline bool gic_enable_sre(void)
+ {
++#ifdef CONFIG_HOSTED
++	/*
++	 * The hosted guest has no GIC CPU interface. Never read or enable
++	 * ICC_SRE_EL1 from the guest world, even if a caller slips through.
++	 */
++	return false;
++#else
+ 	u32 val;
+ 
+ 	val = gic_read_sre();
+@@ -655,6 +662,7 @@
+ 	val = gic_read_sre();
+ 
+ 	return !!(val & ICC_SRE_EL1_SRE);
++#endif
+ }
+ 
+ #endif
