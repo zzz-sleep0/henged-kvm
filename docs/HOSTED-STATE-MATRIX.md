@@ -22,7 +22,7 @@ This matrix is the decision boundary for future guest patches and KO loader chan
 | TPIDR_EL0/RO | SHARED_ARCH | switch save/restore | switch only | mandatory |
 | TPIDR_EL1 | SHARED_ARCH | switch save/restore | switch only | mandatory |
 | SP / SP_EL0 | SHARED_ARCH | explicit guest/host stack ownership | switch only | mandatory; probes cannot overwrite guest SP |
-| DAIF physical IRQ mask | HOST_GLOBAL/SHARED_ARCH | guest-private logical mask; loader arms physical I after TRACE 1; host IRQs handed to loader | atomic-safe | guest owns no physical host IRQ policy |
+| DAIF physical IRQ mask | HOST_GLOBAL | guest-local logical mask in memory; loader clears physical I on every return after TRACE 1 (including HOST_IRQ); guest returns force I=0 and A/F=1; entry hides A/F from saved guest pstate | atomic-safe | guest cannot retain host IRQs masked; SError/FIQ stay host-owned and user signal frames remain valid |
 | TCR_EL1 | SHARED_ARCH | entry checks and switch save/restore | switch only | switch explicitly |
 | SCTLR_EL1 | SHARED_ARCH | entry checks and switch save/restore | switch only | no direct guest host write |
 | MAIR_EL1 | SHARED_ARCH | entry checks and switch save/restore | switch only | check AttrIndx 0 and save/restore |
@@ -34,9 +34,13 @@ This matrix is the decision boundary for future guest patches and KO loader chan
 | ICC_SRE_EL1 | SHARED_ARCH | switch save/restore; guest GICv3 CPUIF capability disabled | switch only | host GIC CPU interface state preserved even if guest code regresses |
 | Guest logical timer/deadline | GUEST_PRIVATE | guest clockevent and worker deadline | atomic-safe | one pending event per image |
 | Real host timer arm/cancel | HOST_GLOBAL | worker sleep | process-only | no direct timer register access |
-| Counter/frequency read | HOST_GLOBAL | read-only hostcall | atomic-safe | return signed/range-checked result |
+| Counter/frequency read | HOST_GLOBAL | HOSTED_CALL_TIME; guest direct CNTFRQ/CNTVCT reads and CNTKCTL writes are compiled out; vDSO hardware-counter path compiled out | atomic-safe | software time/counter only |
+| CNTKCTL_EL1 and guest timer controls | HOST_GLOBAL | no guest register write; guest uses software clocksource/clockevent and loader timer hostcalls | atomic-safe | direct guest access removed |
+| FPMR (FEAT_FPMR / FP8) | HOST_GLOBAL | guest feature and HWCAP disabled; kernel FPMR reads/writes compiled out | switch/context | no guest FPMR ownership |
+| OS lock (OSLAR_EL1/OSDLR_EL1) | HOST_GLOBAL | guest clear_os_lock is a no-op under CONFIG_HOSTED | boot/debug | no guest debug-lock write |
+| MPAM (MPAMIDR_EL1, MPAM1/MPAM0/MPAMSM_EL1) | HOST_GLOBAL | guest MPAM capability is forced off under CONFIG_HOSTED; all MPAM reads/writes in CPU feature and CPU-info paths are compiled out | boot/context | host owns memory-system partitioning state; guest image audit rejects MPAM |
 | Guest IRQ pending bitmap | GUEST_PRIVATE | consumed at IDLE | atomic-safe | timer bit only |
-| Physical GIC/IRQ routing | HOST_GLOBAL | loader-owned VBAR forwards to the guest IRQ entry, which hands host IRQ to loader; GICv3 CPUIF capability disabled; loader/host service | IRQ-safe | no direct guest GIC access |
+| Physical GIC/IRQ routing | HOST_GLOBAL | loader-owned VBAR forwards IRQ/FIQ entries to the guest handoff trampoline; loader services the host IRQ and clears physical I before resuming; GICv3 CPUIF and GICv5 probe disabled | IRQ-safe | IRQ entry is context/handoff only; no direct guest GIC access |
 | IRQ injection/EOI | HOST_GLOBAL + guest shadow | host IRQ handoff only; explicit virtual injection ABI future | IRQ-safe | not complete in current series |
 | Console output | HOST_GLOBAL | hostcall to loader console | process-only | implemented; loader owns the sink |
 | Guest panic reason | HOST_GLOBAL | emergency hostcall/ledger | panic-safe | no normal console dependency |
@@ -50,6 +54,7 @@ This matrix is the decision boundary for future guest patches and KO loader chan
 | Virtual device access control | HOST_GLOBAL | hostcall-to-device mapping; denied calls return EPERM | atomic-safe | deny marks without exit, guest query observes the bit |
 | Forced reset/revoke exit | HOST_LIFETIME | force flag checked at hostcall or host IRQ handoff | process-only | no guest cooperation; reset repopulates and re-enters, revoke is terminal |
 | Guest vector forwarding stubs | GUEST_PRIVATE | loader vector saves x16/x17, branches to 16 stubs; stubs restore and enter original vectors | exception entry | fixed 16-byte stride; loader resolves hosted_vec_stubs |
+| Guest real-hardware register audit | HOST_GLOBAL | image scan rejects GIC, generic-timer, FPMR, OS-lock and MPAM MRS/MSR in text and embedded vDSO | CI gate | `scripts/check-hosted-hardware.py` |
 
 ## Delivery rule
 

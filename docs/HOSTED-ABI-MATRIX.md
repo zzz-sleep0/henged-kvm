@@ -24,7 +24,7 @@ The control interface submits work separately under RCU.
 | 23 | MEMORY | Bytes and flags | EPERM |
 | 24 | RESET | Reboot or poweroff | End the guest, leave the phone running |
 | 25 | FAIL | Fatal reason | Unwind to the worker without resuming the guest |
-| 27 | HOST_IRQ | Physical IRQ trap | Guest IRQ entry hands a host IRQ to the loader; the loader services it and may stop the guest |
+| 27 | HOST_IRQ | Physical IRQ trap | Guest IRQ entry hands a host IRQ to the loader; the loader services it, clears physical I, and resumes or stops the guest |
 | 28 | VHW | Device id (memory=0, time=1, timer=2, console=3, irq=4) | 0 while present, EPERM while denied/revoked, EINVAL outside 0..4 |
 | 0xffff | EXIT_OLD | Legacy reason | Terminal probe exit |
 
@@ -41,9 +41,11 @@ leaves an existing deadline intact on a range error. IDLE consumes a due
 deadline once and returns HOSTED_EVENT_TIMER. The host scheduler can wake
 late. The guest handles the event with its logical IRQ mask set and supplies
 a kernel-mode register frame for tick accounting. TIME reads cannot invoke
-callbacks. The guest's direct delay loops can still read the architectural
-counter. HOST_IRQ is a physical host IRQ trap used by the guest after
-TRACE 1; it is not a guest-controlled virtual IRQ injection path.
+callbacks. The guest's direct delay loops use a software busy loop; kernel
+CNTFRQ/CNTVCT direct reads and CNTKCTL writes are compiled out, and the vDSO
+does not read the architectural counter. HOST_IRQ is a physical host IRQ trap
+used by the guest after TRACE 1; it is not a guest-controlled virtual IRQ
+injection path.
 When module parameter `guest_spin` is set, TRACE 1 returns
 `HOSTED_EVENT_SPIN` and the guest loops without another hostcall; the next
 host IRQ can then force a stop.

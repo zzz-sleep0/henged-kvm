@@ -18,7 +18,13 @@ single worker stays on CPU0 across host calls.
 
 The guest profile keeps KPTI, SDEI, Spectre-BHB hardening, suspend,
 hibernation and CPU PM disabled; `check-hosted-config.py` requires those
-settings so no compiled path replaces the loader-owned VBAR.
+settings so no compiled path replaces the loader-owned VBAR.  Once the loader
+arms guest IRQ handoff at TRACE 1, it clears physical I before returning to
+the guest, including from a HOST_IRQ handoff.  Guest exception returns force
+I=0 and A/F=1; the guest IRQ entry is only a context/handoff trampoline and
+cannot retain a host IRQ mask or choose to handle a host IRQ itself.  Exception
+entry clears A/F from the saved guest pstate, so the physical masks never leak
+into user signal frames.
 
 The guest owns private page tables, guest memory, guest scheduler state, guest TLS and guest exception state. The host owns its current task, host page tables, host exception vectors, host per-CPU state, real IRQ/timer state and loader lifecycle.
 
@@ -42,14 +48,17 @@ operation.
 | `TPIDR_EL0` / `TPIDRRO_EL0` | guest | save and restore around every hostcall |
 | `SP_EL0` | guest | save host, clear or install guest value deliberately, restore host |
 | `SP` | current execution context | host stack for host C; guest stack only for guest; probe callbacks must not overwrite guest SP |
-| `DAIF` | host/guest policy | logical IRQ mask in guest memory; after TRACE 1 physical I is unmasked and host IRQs enter the guest handoff, where the loader services them |
+| `DAIF` | host | guest logical IRQ mask is software state; physical I is loader-owned and cleared on every guest return after TRACE 1, including HOST_IRQ; guest exception returns force I=0 and A/F=1; saved guest pstate hides A/F |
 | TCR_EL1 | shared architecture | check 39-bit VA and 4 KiB granules on entry, preserve on switches |
 | MAIR_EL1 | shared architecture | require normal write-back memory at index 0, preserve on switches |
 | SCTLR_EL1 | shared architecture | require MMU and caches, little endian, WXN clear, preserve on switches |
 | CPACR_EL1 and MDSCR_EL1 | shared architecture | clear at initial guest entry, save and restore per context |
 | TTBR0_EL1 | shared architecture | private empty root at guest entry, refresh worker roots after host calls |
 | ESR_EL1, FAR_EL1, ELR_EL1, SPSR_EL1 | shared architecture | preserve exception state across host calls |
-| CNTFRQ_EL0, CNTVCT_EL0 | host | read-only timing inputs |
+| CNTFRQ_EL0, CNTVCT_EL0, CNTKCTL_EL1 | host | guest kernel uses HOSTED_CALL_TIME; direct reads/writes are compiled out; vDSO hardware-counter path is disabled and falls back to syscalls; CNTFRQ trap emulation returns the hosted frequency |
+| FPMR / FP8 | host | guest feature and HWCAP disabled; FPMR reads/writes compiled out; FP/SIMD context remains Q0-Q31/FPCR/FPSR only |
+| OSLAR_EL1, OSDLR_EL1 | host | guest debug-lock clear is a no-op under CONFIG_HOSTED |
+| MPAM1_EL1, MPAM0_EL1, MPAMSM_EL1, MPAMIDR_EL1 | host | guest MPAM capability is forced off and the CPU-info/CPU-feature MPAM reads and enables are compiled out under CONFIG_HOSTED |
 | CurrentEL | host | check for EL1 before mapping or running |
 | PSTATE.PAN | shared architecture | save/restore via the PAN register; clear for initial guest entry |
 | PSTATE.DIT, PSTATE.SSBS | shared architecture | save/restore via the DIT/SSBS system registers; clear for initial guest entry |
@@ -79,7 +88,7 @@ Before `switch_host_enter` branches to guest:
 5. Probes preserve the selected guest SP. Guest SP_EL0, TLS and per-CPU base are cleared before probe A2.
 6. Guest vector and fault state are initialized before guest execution.
 7. Host FPSIMD is saved before guest execution; the initial guest FPSIMD state is loaded from a zeroed save area, and guest PSTATE.PAN/DIT/SSBS are cleared.
-8. The guest image carries the hosted GIC CPUIF/IPI patches: no GICv3 CPUIF capability, no direct GIC access, and no silent remote-IPI drop.
+8. The guest image carries the hosted GIC CPUIF/IPI and software-state patches: no GICv3 CPUIF capability, no GICv5 probe or other direct GIC access, no direct CNTKCTL/CNTFRQ/CNTVCT/FPMR/OS-lock access, no vDSO hardware counter, and no silent remote-IPI drop. Patch 0039 keeps the host-owned PSTATE.A/F out of guest `pt_regs`, so `valid_user_regs()` accepts signal frames.
 9. The guest is pinned to the selected host CPU.
 
 ## Hostcall invariants
@@ -128,3 +137,4 @@ The following static evidence is required for changes to the single-worker runti
 - no hostcall can sleep in ctl0 or panic context;
 - KO unload drains the workqueue and leaves no callbacks into the module;
 - guest and loader use one ABI version and one release manifest.
+- `scripts/check-hosted-hardware.py` finds no forbidden host-hardware MRS/MSR in guest text or embedded vDSO.

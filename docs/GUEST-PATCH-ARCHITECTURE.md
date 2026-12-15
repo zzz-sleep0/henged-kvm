@@ -60,6 +60,12 @@ The build checker should reject configurations that re-enable unsupported
 facilities. Keep this separate from runtime patches so an apparently
 successful build cannot silently include a driver that probes host hardware.
 
+0040 makes MPAM host-owned.  The guest sees the MPAM capability as absent,
+and the readiness checks that would read `MPAMIDR_EL1` or write
+`MPAM1_EL1`/`MPAM0_EL1`/`MPAMSM_EL1` are compiled out under CONFIG_HOSTED.
+`scripts/check-hosted-hardware.py` rejects any remaining MPAM register access
+in the linked image.
+
 ### 2. Entry, early boot, and private address space
 
 __hosted_entry is the guest machine boot contract. Specify the entry
@@ -104,10 +110,13 @@ through the call gate with ESR/FAR/ELR or an unambiguous failure reason.
 
 The guest logical IRQ mask is separate from the CPU physical DAIF mask.
 Linux local_irq_* and saved pt_regs semantics must continue to work for
-locks and interrupt bookkeeping without allowing the guest to unmask the
-host real IRQs. Synthetic timer events are delivered only at defined
-poll/idle return points. They use the normal Linux IRQ/tick path with a
-guest-mode register frame.
+locks and interrupt bookkeeping without allowing the guest to retain a
+physical IRQ mask. The loader owns physical I and clears it on every return
+after TRACE 1, including after HOST_IRQ; guest exception returns force I=0
+and A/F=1.
+Synthetic timer events are delivered only at defined poll/idle return
+points. They use the normal Linux IRQ/tick path with a guest-mode register
+frame.
 
 This is the highest-risk patch layer. Review every raw DAIF access, exception
 entry and return, idle instruction, IRQ-stack assumption, softirq path, and
@@ -116,7 +125,11 @@ behavior for each.
 
 Existing pieces are 0007-hosted-irq-ownership.patch,
 0011-hosted-irq-state.patch, 0012-hosted-irq-paths.patch,
-0014-hosted-irq-work.patch, and 0016-hosted-irq-stack-init.patch.
+0014-hosted-irq-work.patch, 0016-hosted-irq-stack-init.patch, and
+0029-hosted-physical-irq-ownership.patch; 0035 removes the remaining guest
+physical DAIF writes from context-switch and IRQ-stack paths and masks
+SError/FIQ on guest returns. 0039 clears the host-owned A/F bits from the
+saved guest pstate at entry so user signal frames remain valid.
 
 ### 5. Time, tick, and cooperative scheduling
 
@@ -134,7 +147,9 @@ run without a hostcall and how stop latency is bounded in supported paths.
 
 Existing pieces are 0003-hosted-yield.patch,
 0006-hosted-time.patch, 0008-hosted-time-guard.patch,
-0010-hosted-runtime.patch, and 0015-hosted-init-poll.patch. The current
+0010-hosted-runtime.patch, and 0015-hosted-init-poll.patch. 0035 removes the
+remaining kernel/vDSO CNTFRQ/CNTVCT reads, CNTKCTL writes, hardware delay
+loops, and FPMR/OS-lock accesses; guest time is software-based. The current
 hosted_yield wrapper has no real call site, so it should not be counted as a
 working scheduling feature yet.
 
