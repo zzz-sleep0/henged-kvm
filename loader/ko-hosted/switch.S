@@ -24,8 +24,10 @@
  *     En bits here (see xnulinux fki_pac_keys).
  *   - SP_EL0 contains current/init_task while EL1 code runs. Swap it before
  *     entering host C, just like TPIDR_EL1; the guest later installs its own.
- *   - The guest kernel runs with DAIF masked; host IRQs are only taken at
- *     explicit IDLE / YIELD host calls on the worker stack.
+ *   - The loader owns the physical exception masks while the guest runs.
+ *     Host IRQs can preempt guest kernel code and reach the loader through
+ *     the guest's forwarding IRQ entry; the loader services the host IRQ
+ *     and resumes the guest.
  *
  * Ordering: page-table stores must be visible to the walker (DSB) before the
  * new TTBR is installed.  The shared stub survives that write; invalidate old

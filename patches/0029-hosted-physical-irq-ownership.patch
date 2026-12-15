@@ -1,0 +1,19 @@
+diff --git a/arch/arm64/kernel/entry.S b/arch/arm64/kernel/entry.S
+--- a/arch/arm64/kernel/entry.S
++++ b/arch/arm64/kernel/entry.S
+@@ -352,6 +352,15 @@
+ 	 * x22 - aborted PC
+ 	 * x23 - aborted PSTATE
+ 	*/
++#ifdef CONFIG_HOSTED
++	/*
++	 * The loader owns the physical exception masks.  The CPU masks IRQ on
++	 * exception entry; restore it here so the host timer and device IRQs
++	 * can reach the loader while guest kernel code runs.  Guest IRQ
++	 * availability remains represented by hosted_irq_mask.
++	 */
++	msr	daifclr, #2
++#endif
+ 	.endm
+ 
+ 	.macro	kernel_exit, el

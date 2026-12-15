@@ -16,6 +16,7 @@
 #include <linux/firmware.h>
 #include <linux/irqflags.h>
 #include <linux/printk.h>
+#include <linux/sched.h>
 #include <linux/string.h>
 #include <linux/types.h>
 #include <linux/vmalloc.h>
@@ -263,6 +264,12 @@ static void hosted_serve_physical_irq(void)
 	local_irq_save(flags);
 	local_irq_enable();
 	isb();
+	/*
+	 * The guest is a host task while it runs.  A host timer/device IRQ is
+	 * also a host scheduling point: make room for the host scheduler and
+	 * RCU here instead of relying on the guest to enter idle.
+	 */
+	cond_resched();
 	local_irq_restore(flags);
 	host_irq_count++;
 	if (host_irq_count == 1)
