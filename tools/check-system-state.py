@@ -139,7 +139,7 @@ def main():
     abi = abi_macros(args.root / "abi/hosted-abi.h")
     for name, value in (("HOSTED_CALL_FAIL", "25"),
                         ("HOSTED_CALL_BLOCK", "29"),
-                        ("HOSTED_CALL_LAST", "30")):
+                        ("HOSTED_CALL_LAST", "33")):
         if abi.get(name) != value:
             sys.exit(f"ABI must define {name}={value}")
     if args.linux:

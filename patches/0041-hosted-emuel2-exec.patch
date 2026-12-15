@@ -1,0 +1,522 @@
+diff --git a/arch/arm64/include/asm/barrier.h b/arch/arm64/include/asm/barrier.h
+--- a/arch/arm64/include/asm/barrier.h
++++ b/arch/arm64/include/asm/barrier.h
+@@ -12,17 +12,27 @@
+ #include <linux/kasan-checks.h>
+ 
+ #include <asm/alternative-macros.h>
++#ifdef CONFIG_HOSTED
++#include <asm/emuel2.h>
++#endif
+ 
+ #define __nops(n)	".rept	" #n "\nnop\n.endr\n"
+ #define nops(n)		asm volatile(__nops(n))
+ 
+ #define sev()		asm volatile("sev" : : : "memory")
++#ifdef CONFIG_HOSTED
++#define wfe()		do { emuel2_wfe(); } while (0)
++#define wfet(val)	do { (void)(val); emuel2_wfe(); } while (0)
++#define wfi()		do { emuel2_wfi(); } while (0)
++#define wfit(val)	do { (void)(val); emuel2_wfi(); } while (0)
++#else
+ #define wfe()		asm volatile("wfe" : : : "memory")
+ #define wfet(val)	asm volatile("msr s0_3_c1_c0_0, %0"	\
+ 				     : : "r" (val) : "memory")
+ #define wfi()		asm volatile("wfi" : : : "memory")
+ #define wfit(val)	asm volatile("msr s0_3_c1_c0_1, %0"	\
+ 				     : : "r" (val) : "memory")
++#endif
+ 
+ #define isb()		asm volatile("isb" : : : "memory")
+ #define dmb(opt)	asm volatile("dmb " #opt : : : "memory")
+diff --git a/arch/arm64/include/asm/cmpxchg.h b/arch/arm64/include/asm/cmpxchg.h
+--- a/arch/arm64/include/asm/cmpxchg.h
++++ b/arch/arm64/include/asm/cmpxchg.h
+@@ -210,6 +210,21 @@
+ 	__cmpxchg128((ptr), (o), (n));						\
+ })
+ 
++#ifdef CONFIG_HOSTED
++/*
++ * The raw WFE in KVM's cmpwait would enter EL2 in this guest.  WFE is only a
++ * wait hint, so keep the same load/compare shape and turn the wait into an
++ * explicit loader exit.  Spurious returns are allowed by the architecture;
++ * smp_cond_load() reloads and rechecks on every iteration.
++ */
++#define __CMPWAIT_CASE(w, sfx, sz)					\
++static inline void __cmpwait_case_##sz(volatile void *ptr,		\
++				       unsigned long val)		\
++{									\
++	if (*(volatile u##sz *)ptr == (u##sz)val)			\
++		emuel2_wfe();						\
++}
++#else
+ #define __CMPWAIT_CASE(w, sfx, sz)					\
+ static inline void __cmpwait_case_##sz(volatile void *ptr,		\
+ 				       unsigned long val)		\
+@@ -227,6 +242,7 @@
+ 	: [tmp] "=&r" (tmp), [v] "+Q" (*(u##sz *)ptr)			\
+ 	: [val] "r" (val));						\
+ }
++#endif
+ 
+ __CMPWAIT_CASE(w, b, 8);
+ __CMPWAIT_CASE(w, h, 16);
+diff --git a/arch/arm64/include/asm/hosted.h b/arch/arm64/include/asm/hosted.h
+--- a/arch/arm64/include/asm/hosted.h
++++ b/arch/arm64/include/asm/hosted.h
+@@ -21,6 +21,8 @@
+ void hosted_trace(u64 id);
+ void hosted_idle(u64 max_ns);
+ void hosted_yield(void);
++/* EL2-trap emulation SMCCC entry point: arg0 is a guest-VA frame. */
++u64 emuel2_smccc_call(u64 frame_va);
+ void hosted_exit(u64 reason) __noreturn;
+ 
+ /*
+diff --git a/arch/arm64/kernel/Makefile b/arch/arm64/kernel/Makefile
+--- a/arch/arm64/kernel/Makefile
++++ b/arch/arm64/kernel/Makefile
+@@ -35,10 +35,15 @@
+ 			   io.o vdso.o hyp-stub.o psci.o cpu_ops.o		\
+ 			   return_address.o cpuinfo.o cpu_errata.o		\
+ 			   cpufeature.o alternative.o cacheinfo.o		\
+-			   smp.o smp_spin_table.o topology.o smccc-call.o	\
++			   smp.o smp_spin_table.o topology.o			\
+ 			   syscall.o proton-pack.o idle.o patching.o pi/	\
+ 			   jump_label.o hosted.o
+ 
++ifeq ($(CONFIG_HOSTED),)
++obj-y					+= smccc-call.o
++endif
++obj-$(CONFIG_HOSTED)			+= hosted-smccc.o
++
+ obj-$(CONFIG_COMPAT)			+= sys32.o signal32.o			\
+ 					   sys_compat.o
+ obj-$(CONFIG_COMPAT)			+= sigreturn32.o
+diff --git a/arch/arm64/kernel/cpufeature.c b/arch/arm64/kernel/cpufeature.c
+--- a/arch/arm64/kernel/cpufeature.c
++++ b/arch/arm64/kernel/cpufeature.c
+@@ -2209,6 +2209,14 @@
+ static bool can_trap_icv_dir_el1(const struct arm64_cpu_capabilities *entry,
+ 				 int scope)
+ {
++#ifdef CONFIG_HOSTED
++	/*
++	 * KVM obtains ICH_VTR_EL2 through HVC_GET_ICH_VTR_EL2, which is an
++	 * EL2 trap.  The hosted guest has no EL2 and no real GIC CPU
++	 * interface, so the capability is absent.
++	 */
++	return false;
++#else
+ 	static const struct midr_range has_vgic_v3[] = {
+ 		MIDR_ALL_VERSIONS(MIDR_APPLE_M1_ICESTORM),
+ 		MIDR_ALL_VERSIONS(MIDR_APPLE_M1_FIRESTORM),
+@@ -2268,6 +2276,7 @@
+ 		return false;
+ 
+ 	return res.a1 & ICH_VTR_EL2_TDS;
++#endif
+ }
+ 
+ #ifdef CONFIG_ARM64_BTI
+diff --git a/arch/arm64/kernel/head.S b/arch/arm64/kernel/head.S
+--- a/arch/arm64/kernel/head.S
++++ b/arch/arm64/kernel/head.S
+@@ -427,7 +427,9 @@
+ pen:	ldr	x4, [x3]
+ 	cmp	x4, x2
+ 	b.eq	secondary_startup
++#ifndef CONFIG_HOSTED
+ 	wfe
++#endif
+ 	b	pen
+ SYM_FUNC_END(secondary_holding_pen)
+ 
+@@ -491,8 +493,10 @@
+ SYM_FUNC_END(__secondary_switched)
+ 
+ SYM_FUNC_START_LOCAL(__secondary_too_slow)
++#ifndef CONFIG_HOSTED
+ 	wfe
+ 	wfi
++#endif
+ 	b	__secondary_too_slow
+ SYM_FUNC_END(__secondary_too_slow)
+ 
+@@ -572,8 +576,11 @@
+ 
+ 	update_early_cpu_boot_status \
+ 		CPU_STUCK_IN_KERNEL | CPU_STUCK_REASON_52_BIT_VA, x0, x1
+-1:	wfe
++1:
++#ifndef CONFIG_HOSTED
++	wfe
+ 	wfi
++#endif
+ 	b	1b
+ 
+ 2:	ret
+@@ -585,8 +592,10 @@
+ 	update_early_cpu_boot_status \
+ 		CPU_STUCK_IN_KERNEL | CPU_STUCK_REASON_NO_GRAN, x1, x2
+ 1:
++#ifndef CONFIG_HOSTED
+ 	wfe
+ 	wfi
++#endif
+ 	b	1b
+ SYM_FUNC_END(__no_granule_support)
+ 
+diff --git a/arch/arm64/kernel/hosted.c b/arch/arm64/kernel/hosted.c
+--- a/arch/arm64/kernel/hosted.c
++++ b/arch/arm64/kernel/hosted.c
+@@ -29,6 +29,7 @@
+ #include <linux/types.h>
+ 
+ #include <asm/barrier.h>
++#include <asm/emuel2.h>
+ #include <asm/hosted.h>
+ #include <asm/page.h>
+ #include <asm/sysreg.h>
+@@ -182,6 +183,30 @@
+ 	hosted_call(HOSTED_CALL_YIELD, 0, 0, 0);
+ }
+ 
++/*
++ * EL2-trap emulation call points.
++ *
++ * WFE/WFI are trapped by KVM through HCR_EL2.TWE/TWI.  This guest has no
++ * EL2, so the central barrier/atomic helpers enter the loader instead.  The
++ * loader implements the DDK 6.1 kvm_handle_wfx semantics: WFE is a scheduler
++ * yield and WFI waits for an event.  HVC/SMC are routed through the SMCCC
++ * wrappers in hosted-smccc.c with the same emuel2_ call-point discipline.
++ */
++void emuel2_wfe(void)
++{
++	hosted_call(HOSTED_CALL_EMUEL2_WFE, 0, 0, 0);
++}
++
++void emuel2_wfi(void)
++{
++	hosted_call(HOSTED_CALL_EMUEL2_WFI, 0, 0, 0);
++}
++
++u64 emuel2_smccc_call(u64 frame_va)
++{
++	return hosted_call(HOSTED_CALL_EMUEL2_SMCCC, frame_va, 0, 0);
++}
++
+ void hosted_exit(u64 reason)
+ {
+ 	hosted_call(HOSTED_CALL_EXIT, reason, 0, 0);
+diff --git a/arch/arm64/kernel/hyp-stub.S b/arch/arm64/kernel/hyp-stub.S
+--- a/arch/arm64/kernel/hyp-stub.S
++++ b/arch/arm64/kernel/hyp-stub.S
+@@ -226,16 +226,25 @@
+  */
+ 
+ SYM_FUNC_START(__hyp_set_vectors)
++#ifdef CONFIG_HOSTED
++	ret
++#else
+ 	mov	x1, x0
+ 	mov	x0, #HVC_SET_VECTORS
+ 	hvc	#0
+ 	ret
++#endif
+ SYM_FUNC_END(__hyp_set_vectors)
+ 
+ SYM_FUNC_START(__hyp_reset_vectors)
++#ifdef CONFIG_HOSTED
++	mov	x0, #-1
++	ret
++#else
+ 	mov	x0, #HVC_RESET_VECTORS
+ 	hvc	#0
+ 	ret
++#endif
+ SYM_FUNC_END(__hyp_reset_vectors)
+ 
+ /*
+@@ -253,8 +262,10 @@
+ 	cmp	x0, #CurrentEL_EL1
+ 	b.ne	1f
+ 
++#ifndef CONFIG_HOSTED
+ 	mov	x0, #HVC_FINALISE_EL2
+ 	hvc	#0
++#endif
+ 1:
+ 	ret
+ SYM_FUNC_END(finalise_el2)
+diff --git a/arch/arm64/mm/proc.S b/arch/arm64/mm/proc.S
+--- a/arch/arm64/mm/proc.S
++++ b/arch/arm64/mm/proc.S
+@@ -493,7 +493,10 @@
+ 
+ 	/* Wait for the boot CPU to finish messing around with swapper */
+ 	sevl
+-1:	wfe
++1:
++#ifndef CONFIG_HOSTED
++	wfe
++#endif
+ 	ldxr	w16, [flag_ptr]
+ 	cbnz	w16, 1b
+ 
+diff --git a/include/linux/arm-smccc.h b/include/linux/arm-smccc.h
+--- a/include/linux/arm-smccc.h
++++ b/include/linux/arm-smccc.h
+@@ -647,6 +647,44 @@
+ 			*___res = (typeof(*___res)){r0, r1, r2, r3};	\
+ 	} while (0)
+ 
++#ifdef CONFIG_HOSTED
++/*
++ * Without EL2 the inline SMCCC 1.1 forms would execute raw HVC/SMC.  Keep
++ * the original variadic API but route every call through the loader-backed
++ * C entry points.  __declare_arg_N puts arg0..arg7 and ___res in scope; the
++ * last argument is the optional result pointer.
++ */
++#define __hosted_smccc_args_2(fn) \
++	fn(arg0, 0, 0, 0, 0, 0, 0, 0, ___res, (void *)0)
++#define __hosted_smccc_args_3(fn) \
++	fn(arg0, arg1, 0, 0, 0, 0, 0, 0, ___res, (void *)0)
++#define __hosted_smccc_args_4(fn) \
++	fn(arg0, arg1, arg2, 0, 0, 0, 0, 0, ___res, (void *)0)
++#define __hosted_smccc_args_5(fn) \
++	fn(arg0, arg1, arg2, arg3, 0, 0, 0, 0, ___res, (void *)0)
++#define __hosted_smccc_args_6(fn) \
++	fn(arg0, arg1, arg2, arg3, arg4, 0, 0, 0, ___res, (void *)0)
++#define __hosted_smccc_args_7(fn) \
++	fn(arg0, arg1, arg2, arg3, arg4, arg5, 0, 0, ___res, (void *)0)
++#define __hosted_smccc_args_8(fn) \
++	fn(arg0, arg1, arg2, arg3, arg4, arg5, arg6, 0, ___res, (void *)0)
++#define __hosted_smccc_args_9(fn) \
++	fn(arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, ___res, (void *)0)
++
++#define __hosted_smccc_1_1(fn, ...)					\
++	do {								\
++		CONCATENATE(__declare_arg_,				\
++			    COUNT_ARGS(__VA_ARGS__))(__VA_ARGS__);	\
++		CONCATENATE(__hosted_smccc_args_,			\
++			    COUNT_ARGS(__VA_ARGS__))(fn);		\
++	} while (0)
++
++#define arm_smccc_1_1_smc(...) \
++	__hosted_smccc_1_1(__arm_smccc_smc, __VA_ARGS__)
++#define arm_smccc_1_1_hvc(...) \
++	__hosted_smccc_1_1(__arm_smccc_hvc, __VA_ARGS__)
++#else
++
+ /*
+  * arm_smccc_1_1_smc() - make an SMCCC v1.1 compliant SMC call
+  *
+@@ -678,6 +716,7 @@
+  * from register 0 to 3 on return from the HVC instruction if not NULL.
+  */
+ #define arm_smccc_1_1_hvc(...)	__arm_smccc_1_1(SMCCC_HVC_INST, __VA_ARGS__)
++#endif
+ 
+ /*
+  * Like arm_smccc_1_1* but always returns SMCCC_RET_NOT_SUPPORTED.
+diff --git a/include/linux/hosted-abi.h b/include/linux/hosted-abi.h
+--- a/include/linux/hosted-abi.h
++++ b/include/linux/hosted-abi.h
+@@ -77,7 +77,16 @@
+ #define HOSTED_CALL_HOST_IRQ		27	/* physical IRQ service trap    */
+ #define HOSTED_CALL_VHW			28	/* arg0 = virtual device id     */
+ #define HOSTED_CALL_BLOCK		29	/* arg0 = op, arg1 = block, arg2 = gpa */
+-#define HOSTED_CALL_LAST		30
++#define HOSTED_CALL_EMUEL2_WFE		30	/* guest executed WFE           */
++#define HOSTED_CALL_EMUEL2_WFI		31	/* guest executed WFI           */
++#define HOSTED_CALL_EMUEL2_SMCCC	32	/* arg0 = guest VA of smccc frame */
++#define HOSTED_CALL_LAST		33
++
++/* HOSTED_CALL_EMUEL2_SMCCC frame kind and version values. */
++#define HOSTED_EMUEL2_SMCCC_HVC		0
++#define HOSTED_EMUEL2_SMCCC_SMC		1
++#define HOSTED_EMUEL2_SMCCC_1_1		1
++#define HOSTED_EMUEL2_SMCCC_1_2		2
+ 
+ /* Device ids for HOSTED_CALL_VHW.  The same numbering is the vhw status bit. */
+ #define HOSTED_VHW_MEMORY		0
+@@ -143,6 +152,21 @@
+ typedef unsigned long long	hosted_u64;
+ typedef long long		hosted_s64;
+ 
++/*
++ * HOSTED_CALL_EMUEL2_SMCCC passes a guest VA to this frame.  The loader
++ * validates the VA, fills res[] and quirk_state, and returns a negative
++ * status if it cannot complete the call.  The guest keeps the frame on its
++ * stack; args/res are x0..x17 for SMCCC v1.1/v1.2.
++ */
++struct hosted_emuel2_smccc_frame {
++	hosted_u64 kind;
++	hosted_u64 version;
++	hosted_u64 args[18];
++	hosted_u64 res[18];
++	hosted_u64 quirk_id;
++	hosted_u64 quirk_state;
++};
++
+ /* Acknowledgement of a page-table install: exactly this value means the
+  * loader switched TTBR1 to the requested root.  Anything else means the
+  * guest must stop instead of running on the wrong tables. */
+diff --git a/arch/arm64/include/asm/emuel2.h b/arch/arm64/include/asm/emuel2.h
+new file mode 100644
+--- /dev/null
++++ b/arch/arm64/include/asm/emuel2.h
+@@ -0,0 +1,19 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef __ASM_EMUEL2_H
++#define __ASM_EMUEL2_H
++
++#ifndef __ASSEMBLER__
++
++/*
++ * EL2-trap emulation call points.
++ *
++ * This guest has no EL2; instructions which KVM traps through HCR_EL2/MDCR_EL2
++ * must enter the loader explicitly.  The entry points are named with the
++ * emuel2_ prefix so the whole EL2-trap surface can be enumerated and audited.
++ */
++void emuel2_wfe(void);
++void emuel2_wfi(void);
++
++#endif /* __ASSEMBLER__ */
++
++#endif /* __ASM_EMUEL2_H */
+diff --git a/arch/arm64/kernel/hosted-smccc.c b/arch/arm64/kernel/hosted-smccc.c
+new file mode 100644
+--- /dev/null
++++ b/arch/arm64/kernel/hosted-smccc.c
+@@ -0,0 +1,127 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Hosted guest: SMCCC entry points without raw HVC/SMC.
++ *
++ * In KVM, HVC and SMC are trapped to EL2 and handled by handle_hvc() /
++ * handle_smc() (DDK 6.1 arch/arm64/kvm/handle_exit.c).  This guest runs at
++ * EL1 without an EL2, so the same operations are explicit emuel2 calls into
++ * the loader.  The loader currently implements the unsupported-call result
++ * (x0 = SMCCC_RET_NOT_SUPPORTED), matching the DDK 6.1 handler for a function
++ * the host does not expose.
++ */
++#include <linux/arm-smccc.h>
++#include <linux/build_bug.h>
++#include <linux/export.h>
++#include <linux/hosted-abi.h>
++#include <linux/string.h>
++#include <linux/types.h>
++
++#include <asm/hosted.h>
++
++static void emuel2_smccc_1_1(hosted_u64 kind,
++			     unsigned long a0, unsigned long a1,
++			     unsigned long a2, unsigned long a3,
++			     unsigned long a4, unsigned long a5,
++			     unsigned long a6, unsigned long a7,
++			     struct arm_smccc_res *res,
++			     struct arm_smccc_quirk *quirk)
++{
++	struct hosted_emuel2_smccc_frame frame = {
++		.kind = kind,
++		.version = HOSTED_EMUEL2_SMCCC_1_1,
++		.quirk_id = quirk ? quirk->id : 0,
++	};
++	s64 ret;
++
++	if (!res)
++		return;
++	frame.args[0] = a0;
++	frame.args[1] = a1;
++	frame.args[2] = a2;
++	frame.args[3] = a3;
++	frame.args[4] = a4;
++	frame.args[5] = a5;
++	frame.args[6] = a6;
++	frame.args[7] = a7;
++
++	ret = (s64)emuel2_smccc_call((u64)&frame);
++	if (ret < 0) {
++		res->a0 = (unsigned long)SMCCC_RET_NOT_SUPPORTED;
++		res->a1 = 0;
++		res->a2 = 0;
++		res->a3 = 0;
++		if (quirk)
++			quirk->state.a6 = 0;
++		return;
++	}
++
++	res->a0 = frame.res[0];
++	res->a1 = frame.res[1];
++	res->a2 = frame.res[2];
++	res->a3 = frame.res[3];
++	if (quirk && quirk->id == ARM_SMCCC_QUIRK_QCOM_A6)
++		quirk->state.a6 = frame.res[6];
++}
++
++static void emuel2_smccc_1_2(hosted_u64 kind,
++			     const struct arm_smccc_1_2_regs *args,
++			     struct arm_smccc_1_2_regs *res)
++{
++	struct hosted_emuel2_smccc_frame frame = {
++		.kind = kind,
++		.version = HOSTED_EMUEL2_SMCCC_1_2,
++	};
++	s64 ret;
++
++	BUILD_BUG_ON(sizeof(*args) != sizeof(frame.args));
++	BUILD_BUG_ON(sizeof(*res) != sizeof(frame.res));
++	if (!args || !res)
++		return;
++
++	memcpy(frame.args, args, sizeof(frame.args));
++	ret = (s64)emuel2_smccc_call((u64)&frame);
++	if (ret < 0) {
++		memset(res, 0, sizeof(*res));
++		res->a0 = (unsigned long)SMCCC_RET_NOT_SUPPORTED;
++		return;
++	}
++	memcpy(res, frame.res, sizeof(*res));
++}
++
++asmlinkage void __arm_smccc_smc(unsigned long a0, unsigned long a1,
++				unsigned long a2, unsigned long a3,
++				unsigned long a4, unsigned long a5,
++				unsigned long a6, unsigned long a7,
++				struct arm_smccc_res *res,
++				struct arm_smccc_quirk *quirk)
++{
++	emuel2_smccc_1_1(HOSTED_EMUEL2_SMCCC_SMC, a0, a1, a2, a3,
++			 a4, a5, a6, a7, res, quirk);
++}
++EXPORT_SYMBOL(__arm_smccc_smc);
++
++asmlinkage void __arm_smccc_hvc(unsigned long a0, unsigned long a1,
++				unsigned long a2, unsigned long a3,
++				unsigned long a4, unsigned long a5,
++				unsigned long a6, unsigned long a7,
++				struct arm_smccc_res *res,
++				struct arm_smccc_quirk *quirk)
++{
++	emuel2_smccc_1_1(HOSTED_EMUEL2_SMCCC_HVC, a0, a1, a2, a3,
++			 a4, a5, a6, a7, res, quirk);
++}
++EXPORT_SYMBOL(__arm_smccc_hvc);
++
++asmlinkage void arm_smccc_1_2_hvc(const struct arm_smccc_1_2_regs *args,
++				  struct arm_smccc_1_2_regs *res)
++{
++	emuel2_smccc_1_2(HOSTED_EMUEL2_SMCCC_HVC, args, res);
++}
++EXPORT_SYMBOL(arm_smccc_1_2_hvc);
++
++asmlinkage void arm_smccc_1_2_smc(const struct arm_smccc_1_2_regs *args,
++				  struct arm_smccc_1_2_regs *res)
++{
++	emuel2_smccc_1_2(HOSTED_EMUEL2_SMCCC_SMC, args, res);
++}
++EXPORT_SYMBOL(arm_smccc_1_2_smc);

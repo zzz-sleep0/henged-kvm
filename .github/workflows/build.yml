@@ -98,6 +98,14 @@ jobs:
           grep -q 'OS lock is host debug state' arch/arm64/kernel/debug-monitors.c
           cmp ../abi/hosted-abi.h include/linux/hosted-abi.h
           cmp ../abi/hosted-memory.h include/linux/hosted-memory.h
+          # Wave 1: execution-flow EL2 traps must be explicit emuel2_* calls.
+          test -f arch/arm64/kernel/hosted-smccc.c
+          grep -q 'emuel2_wfe' arch/arm64/include/asm/barrier.h
+          grep -q 'emuel2_wfe' arch/arm64/include/asm/cmpxchg.h
+          grep -q 'emuel2_smccc_call' arch/arm64/kernel/hosted.c
+          grep -q 'HOSTED_CALL_EMUEL2_WFE' include/linux/hosted-abi.h
+          grep -q 'HOSTED_CALL_EMUEL2_WFI' include/linux/hosted-abi.h
+          grep -q 'HOSTED_CALL_EMUEL2_SMCCC' include/linux/hosted-abi.h
           python3 ../tools/check-system-state.py .. .
           grep -q 'set_handle_irq(hosted_handle_irq)' arch/arm64/machine/irq.c
           # 0008: the timer rate must be sign-checked before the u32 cast
@@ -131,7 +139,7 @@ jobs:
           python3 ../scripts/check-hosted-console.py arch/arm64/boot/Image System.map
           python3 ../scripts/check-hosted-probe.py arch/arm64/boot/Image System.map
           python3 ../scripts/check-hosted-hardware.py arch/arm64/boot/Image System.map
-          python3 ../scripts/audit-hosted-image.py arch/arm64/boot/Image System.map --report-only | head -80
+          python3 ../scripts/audit-hosted-image.py arch/arm64/boot/Image System.map
           sha256sum arch/arm64/boot/Image System.map .config \
             include/linux/hosted-abi.h include/linux/hosted-memory.h > SHA256SUMS
           sha256sum -c SHA256SUMS

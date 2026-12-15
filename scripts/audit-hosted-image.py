@@ -82,35 +82,68 @@ def main():
         etext = text + len(data)
     if etext <= text:
         raise SystemExit("invalid _text/_etext range")
-    limit = min(len(data), etext - text)
+    named_ranges = (
+        ("_text", "_etext", True),
+        ("__inittext_begin", "__inittext_end", False),
+        ("__idmap_text_start", "__idmap_text_end", False),
+        ("vdso_start", "vdso_end", False),
+        ("vdso32_start", "vdso32_end", False),
+    )
+    ranges = []
+    for start_name, end_name, required in named_ranges:
+        start = by_name.get(start_name)
+        end = by_name.get(end_name)
+        if start is None or end is None:
+            if required:
+                raise SystemExit(f"System.map is missing {start_name}/{end_name}")
+            continue
+        if end <= start:
+            raise SystemExit(f"invalid {start_name}/{end_name} range")
+        ranges.append((start, end))
+    merged = []
+    for start, end in sorted(ranges):
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    if not merged:
+        raise SystemExit("no executable ranges found")
     addresses = symbol_ranges(symbols)
 
     counts = Counter()
     details = Counter()
     total = 0
-    for offset in range(0, limit - 3, 4):
-        word = struct.unpack_from("<I", data, offset)[0]
-        op = None
-        if word == WFI:
-            op = "wfi"
-        elif word == WFE:
-            op = "wfe"
-        elif word == WFIT:
-            op = "wfit"
-        elif word == WFET:
-            op = "wfet"
-        elif is_hvc(word):
-            op = "hvc"
-        elif is_smc(word):
-            op = "smc"
-        if op is None:
+    scanned = 0
+    for start, end in merged:
+        lo = max(0, start - text)
+        hi = min(len(data), end - text)
+        if lo >= hi:
             continue
-        name = enclosing(symbols, addresses, text + offset)
-        counts[op] += 1
-        details[(op, name)] += 1
-        total += 1
+        scanned += hi - lo
+        for offset in range(lo, hi - 3, 4):
+            word = struct.unpack_from("<I", data, offset)[0]
+            op = None
+            if word == WFI:
+                op = "wfi"
+            elif word == WFE:
+                op = "wfe"
+            elif word == WFIT:
+                op = "wfit"
+            elif word == WFET:
+                op = "wfet"
+            elif is_hvc(word):
+                op = "hvc"
+            elif is_smc(word):
+                op = "smc"
+            if op is None:
+                continue
+            name = enclosing(symbols, addresses, text + offset)
+            counts[op] += 1
+            details[(op, name)] += 1
+            total += 1
 
-    print(f"scanned {limit} text bytes: {total} raw pseudo-EL2 instructions")
+    print(f"scanned {scanned} executable bytes in {len(merged)} ranges: "
+          f"{total} raw pseudo-EL2 instructions")
     for op in ("wfi", "wfe", "wfit", "wfet", "hvc", "smc"):
         if counts[op]:
             print(f"  {op}: {counts[op]}")

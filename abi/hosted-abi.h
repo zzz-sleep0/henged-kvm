@@ -77,7 +77,16 @@
 #define HOSTED_CALL_HOST_IRQ		27	/* physical IRQ service trap    */
 #define HOSTED_CALL_VHW			28	/* arg0 = virtual device id     */
 #define HOSTED_CALL_BLOCK		29	/* arg0 = op, arg1 = block, arg2 = gpa */
-#define HOSTED_CALL_LAST		30
+#define HOSTED_CALL_EMUEL2_WFE		30	/* guest executed WFE           */
+#define HOSTED_CALL_EMUEL2_WFI		31	/* guest executed WFI           */
+#define HOSTED_CALL_EMUEL2_SMCCC	32	/* arg0 = guest VA of smccc frame */
+#define HOSTED_CALL_LAST		33
+
+/* HOSTED_CALL_EMUEL2_SMCCC frame kind and version values. */
+#define HOSTED_EMUEL2_SMCCC_HVC		0
+#define HOSTED_EMUEL2_SMCCC_SMC		1
+#define HOSTED_EMUEL2_SMCCC_1_1		1
+#define HOSTED_EMUEL2_SMCCC_1_2		2
 
 /* Device ids for HOSTED_CALL_VHW.  The same numbering is the vhw status bit. */
 #define HOSTED_VHW_MEMORY		0
@@ -142,6 +151,21 @@
  */
 typedef unsigned long long	hosted_u64;
 typedef long long		hosted_s64;
+
+/*
+ * HOSTED_CALL_EMUEL2_SMCCC passes a guest VA to this frame.  The loader
+ * validates the VA, fills res[] and quirk_state, and returns a negative
+ * status if it cannot complete the call.  The guest keeps the frame on its
+ * stack; args/res are x0..x17 for SMCCC v1.1/v1.2.
+ */
+struct hosted_emuel2_smccc_frame {
+	hosted_u64 kind;
+	hosted_u64 version;
+	hosted_u64 args[18];
+	hosted_u64 res[18];
+	hosted_u64 quirk_id;
+	hosted_u64 quirk_state;
+};
 
 /* Acknowledgement of a page-table install: exactly this value means the
  * loader switched TTBR1 to the requested root.  Anything else means the
