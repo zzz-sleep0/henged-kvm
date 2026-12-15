@@ -29,10 +29,10 @@ index 98880e3..715993d 100644
  obj-$(CONFIG_HVC_OLD_HVSI)	+= hvsi.o
 diff --git a/drivers/tty/hvc/hvc_hosted.c b/drivers/tty/hvc/hvc_hosted.c
 new file mode 100644
-index 0000000..7809608
+index 0000000..d24fd25
 --- /dev/null
 +++ b/drivers/tty/hvc/hvc_hosted.c
-@@ -0,0 +1,53 @@
+@@ -0,0 +1,61 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Hosted guest console/tty front-end.
@@ -58,8 +58,16 @@ index 0000000..7809608
 +	while (done < count) {
 +		unsigned int n = min_t(size_t, count - done, 128);
 +
-+		if (hosted_console((const char *)(buf + done), n))
++		if (hosted_console((const char *)(buf + done), n)) {
++			/*
++			 * hvc_console_print() keeps looping while ->put_chars()
++			 * reports zero accepted characters.  Never turn a refused
++			 * console call into a guest kernel spin: account for the
++			 * remainder as dropped output instead.
++			 */
++			done = count;
 +			break;
++		}
 +		done += n;
 +	}
 +	return done;

@@ -7,7 +7,7 @@
 	model = "hosted-guest";
 
 	chosen {
-		bootargs = "nokaslr maxcpus=1 console=hvc0";
+		bootargs = "nokaslr maxcpus=1 console=hvc0 oops=panic";
 	};
 
 	/*
