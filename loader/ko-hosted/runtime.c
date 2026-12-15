@@ -175,6 +175,9 @@ static char probe_detail[32] = "unknown";
 static bool probe_ping_seen;
 static u64 probe_progress;
 static u64 host_irq_count;
+static bool host_after_exec;
+static unsigned int host_after_exec_irq_logs;
+static unsigned int host_after_exec_idle_logs;
 static u64 counter_hz, timer_deadline;
 static bool timer_armed;
 
@@ -566,6 +569,8 @@ static void host_handler(struct sdata *sd)
 	case HOSTED_CALL_TRACE:
 		probe_progress = a0;
 		pr_info("hosted: guest trace=%llu\n", a0);
+		if (a0 == 0x210)
+			host_after_exec = true;
 		sd->retval = 0;
 		if (boot_ctx.active && a0 == 1 && !boot_ctx.vbar_seen) {
 			boot_ctx.vbar_seen = true;
@@ -598,6 +603,11 @@ static void host_handler(struct sdata *sd)
 		sd->retval = hosted_linux_set_ttbr(sd, a0);
 		break;
 	case HOSTED_CALL_IDLE:
+		if (host_after_exec && host_after_exec_idle_logs < 4) {
+			pr_info("hosted: guest idle after exec max_ns=%#llx\n",
+				(unsigned long long)a0);
+			host_after_exec_idle_logs++;
+		}
 		sd->retval = hosted_idle_host(sd, a0, true);
 		break;
 	case HOSTED_CALL_YIELD:
@@ -629,6 +639,12 @@ static void host_handler(struct sdata *sd)
 		break;
 	case HOSTED_CALL_HOST_IRQ:
 		if (boot_ctx.active) {
+			if (host_after_exec && host_after_exec_irq_logs < 8) {
+				pr_info("hosted: guest irq spsr=%#llx elr=%#llx\n",
+					(unsigned long long)a0,
+					(unsigned long long)a1);
+				host_after_exec_irq_logs++;
+			}
 			hosted_serve_physical_irq();
 			if (hosted_stopping())
 				hosted_force_exit(sd);
