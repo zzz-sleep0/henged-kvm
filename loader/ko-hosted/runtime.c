@@ -264,6 +264,11 @@ static void hosted_serve_physical_irq(void)
 	local_irq_save(flags);
 	local_irq_enable();
 	isb();
+	host_irq_count++;
+	if (host_irq_count == 1)
+		pr_info("hosted: first physical host IRQ serviced\n");
+	else if (!(host_irq_count & 0x3ff))
+		pr_info("hosted: serviced %llu host IRQs\n", host_irq_count);
 	/*
 	 * The guest is a host task while it runs.  A host timer/device IRQ is
 	 * also a host scheduling point: make room for the host scheduler and
@@ -271,11 +276,6 @@ static void hosted_serve_physical_irq(void)
 	 */
 	cond_resched();
 	local_irq_restore(flags);
-	host_irq_count++;
-	if (host_irq_count == 1)
-		pr_info("hosted: first physical host IRQ serviced\n");
-	else if (!(host_irq_count & 0x3ff))
-		pr_info("hosted: serviced %llu host IRQs\n", host_irq_count);
 }
 
 static int probe_guest_read(struct sdata *sd, u64 va, void *buf, size_t len)

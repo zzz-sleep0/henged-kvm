@@ -1,19 +1,70 @@
 diff --git a/arch/arm64/kernel/entry.S b/arch/arm64/kernel/entry.S
 --- a/arch/arm64/kernel/entry.S
 +++ b/arch/arm64/kernel/entry.S
-@@ -352,6 +352,15 @@
+@@ -205,7 +205,7 @@
+ 	strh	w\tmp, [\tsk, #TSK_TI_PCPU_GPRS]
+ 	.endm
+ 
+-	.macro	kernel_entry, el, regsize = 64
++	.macro	kernel_entry, el, regsize = 64, clear_irq = 0
+ 	.if	\el == 0
+ 	alternative_insn nop, SET_PSTATE_DIT(1), ARM64_HAS_DIT
+ 	.endif
+@@ -352,6 +352,18 @@
  	 * x22 - aborted PC
  	 * x23 - aborted PSTATE
  	*/
 +#ifdef CONFIG_HOSTED
 +	/*
-+	 * The loader owns the physical exception masks.  The CPU masks IRQ on
-+	 * exception entry; restore it here so the host timer and device IRQs
-+	 * can reach the loader while guest kernel code runs.  Guest IRQ
-+	 * availability remains represented by hosted_irq_mask.
++	 * The loader owns the physical exception masks.  A synchronous handler
++	 * may run arbitrary kernel code, so restore physical IRQ delivery for
++	 * it.  Do not do this for an IRQ/FIQ/SError entry: that physical event
++	 * is still pending until the loader services and acknowledges it, and
++	 * unmasking before the host handoff would re-enter the guest vector.
 +	 */
++	.if \clear_irq
 +	msr	daifclr, #2
++	.endif
 +#endif
  	.endm
  
  	.macro	kernel_exit, el
+@@ -629,9 +641,9 @@
+ SYM_CODE_END(__bad_stack)
+ 
+ 
+-	.macro entry_handler el:req, ht:req, regsize:req, label:req
++	.macro entry_handler el:req, ht:req, regsize:req, label:req, clear_irq = 0
+ SYM_CODE_START_LOCAL(el\el\ht\()_\regsize\()_\label)
+-	kernel_entry \el, \regsize
++	kernel_entry \el, \regsize, \clear_irq
+ 	mov	x0, sp
+ 	bl	el\el\ht\()_\regsize\()_\label\()_handler
+ 	.if \el == 0
+@@ -645,22 +657,22 @@
+ /*
+  * Early exception handlers
+  */
+-	entry_handler	1, t, 64, sync
++	entry_handler	1, t, 64, sync, 1
+ 	entry_handler	1, t, 64, irq
+ 	entry_handler	1, t, 64, fiq
+ 	entry_handler	1, t, 64, error
+ 
+-	entry_handler	1, h, 64, sync
++	entry_handler	1, h, 64, sync, 1
+ 	entry_handler	1, h, 64, irq
+ 	entry_handler	1, h, 64, fiq
+ 	entry_handler	1, h, 64, error
+ 
+-	entry_handler	0, t, 64, sync
++	entry_handler	0, t, 64, sync, 1
+ 	entry_handler	0, t, 64, irq
+ 	entry_handler	0, t, 64, fiq
+ 	entry_handler	0, t, 64, error
+ 
+-	entry_handler	0, t, 32, sync
++	entry_handler	0, t, 32, sync, 1
+ 	entry_handler	0, t, 32, irq
+ 	entry_handler	0, t, 32, fiq
+ 	entry_handler	0, t, 32, error
