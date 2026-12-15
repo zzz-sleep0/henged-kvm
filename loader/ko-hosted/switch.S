@@ -240,9 +240,13 @@ switch_guest_call:
 	msr	sp_el0, x10
 	ldr	x10, [x9, #HOST_SP]
 	mov	sp, x10
+	/* Enter the host handler with the host's original IRQ state. */
+	ldr	x10, [x9, #HOST_DAIF]
+	msr	daif, x10
 	ldr	x10, [x9, #HANDLER]
 	mov	x0, x9
 	blr	x10
+	msr	daifset, #0xf
 	adr	x9, switch_sdata
 	ldr	x10, [x9, #EXIT_FLAG]
 	cbnz	x10, 2f
