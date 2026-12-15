@@ -72,6 +72,13 @@ def classify(sid):
         return "gic"
     if op0 == 3 and op1 == 0 and crn == 4 and crm == 6 and op2 == 0:
         return "gic-pmr"
+    # MPAM memory-system registers occupy S3_0_C10_C4/C5 and
+    # S3_4_C10_C4/C5/C6.  MAIR/AMAIR (C2/C3) are architecture context and
+    # are not MPAM.
+    if op0 == 3 and crn == 10 and (
+            (op1 == 0 and crm in (4, 5)) or
+            (op1 == 4 and crm in (4, 5, 6))):
+        return "mpam"
     # Generic timer counters and controls are S3_3_C14_*; CNTKCTL is
     # S3_0_C14_C1_*.  Both belong to the host.
     if op0 == 3 and crn == 14 and op1 in (0, 3):
@@ -80,8 +87,6 @@ def classify(sid):
         return "fpmr"
     if sid in (OSLAR_EL1, OSDLR_EL1):
         return "oslock"
-    if sid in (MPAMIDR_EL1, MPAM1_EL1, MPAM0_EL1, MPAMSM_EL1):
-        return "mpam"
     return None
 
 
