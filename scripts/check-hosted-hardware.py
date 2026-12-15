@@ -10,7 +10,8 @@ be absent from the guest image:
   * generic-timer control/counter registers (CNTKCTL_EL1, CNTFRQ_EL0,
     CNTVCT_EL0, timer controls);
   * FPMR (host FP execution state is not virtualised here);
-  * debug OS lock (OSLAR_EL1 / OSDLR_EL1).
+  * debug OS lock (OSLAR_EL1 / OSDLR_EL1);
+  * MPAM memory-system state (MPAMIDR_EL1, MPAM1/MPAM0/MPAMSM_EL1).
 
 The vDSO is embedded in the image and is scanned separately because it is
 executed at EL0.  Data such as exception-fixup tables is outside the scanned
@@ -38,6 +39,10 @@ VBAR_EL1 = 0xC600
 FPMR = (3 << 14) | (3 << 11) | (4 << 7) | (4 << 3) | 2
 OSLAR_EL1 = (2 << 14) | (0 << 11) | (1 << 7) | (0 << 3) | 4
 OSDLR_EL1 = (2 << 14) | (0 << 11) | (1 << 7) | (3 << 3) | 4
+MPAMIDR_EL1 = (3 << 14) | (0 << 11) | (10 << 7) | (4 << 3) | 4
+MPAM1_EL1 = (3 << 14) | (0 << 11) | (10 << 7) | (5 << 3) | 0
+MPAM0_EL1 = (3 << 14) | (0 << 11) | (10 << 7) | (5 << 3) | 1
+MPAMSM_EL1 = (3 << 14) | (0 << 11) | (10 << 7) | (5 << 3) | 3
 
 
 def load_symbols(path):
@@ -75,6 +80,8 @@ def classify(sid):
         return "fpmr"
     if sid in (OSLAR_EL1, OSDLR_EL1):
         return "oslock"
+    if sid in (MPAMIDR_EL1, MPAM1_EL1, MPAM0_EL1, MPAMSM_EL1):
+        return "mpam"
     return None
 
 
