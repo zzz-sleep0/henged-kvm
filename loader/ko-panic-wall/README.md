@@ -45,8 +45,8 @@ adb shell su -c 'insmod /data/local/tmp/panic_wall.ko'
 adb shell su -c 'dmesg | tail -200'
 # run the guest test
 adb shell su -c 'dmesg | tail -400'
-# re-arm only if needed (host must still be alive)
-adb shell su -c 'echo 0 > /sys/module/panic_wall/parameters/armed'  # disarm before an intentional panic
+# only for a deliberate controlled panic before tripping the wall
+adb shell su -c 'echo 0 > /sys/module/panic_wall/parameters/armed'
 ```
 
 After recording the stack, fix the guest, and reboot the device explicitly.
