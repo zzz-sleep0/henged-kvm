@@ -1,8 +1,9 @@
 # Hosted call contract
 
 Each synchronous call reaches the pinned worker on the host stack with the
-host translation and vector state installed. No call is reentrant. Only
-IDLE and YIELD may sleep. The guest never calls those from its IRQ handler.
+host translation and vector state installed. No call is reentrant. IDLE,
+YIELD and the EL2-trap emulation WFI call may sleep or reschedule; WFI is
+only reached from fatal/park paths in the current profile.
 The control interface submits work separately under RCU.
 
 | ID | Request | Arguments | Result or effect |
@@ -26,15 +27,40 @@ The control interface submits work separately under RCU.
 | 25 | FAIL | Fatal reason | Unwind to the worker without resuming the guest |
 | 27 | HOST_IRQ | Physical IRQ trap | Guest IRQ entry hands a host IRQ to the loader; the loader services it, clears physical I, and resumes or stops the guest |
 | 28 | VHW | Device id (memory=0, time=1, timer=2, console=3, irq=4) | 0 while present, EPERM while denied/revoked, EINVAL outside 0..4 |
+| 29 | BLOCK | op, block, gpa | Read-only rootfs block access with an exact-size guest bounce buffer |
+| 30 | EMUEL2_WFE | None | Guest WFE trap replacement; loader yields/schedules and returns success |
+| 31 | EMUEL2_WFI | None | Guest WFI trap replacement; loader waits for an event/interrupt and returns status |
+| 32 | EMUEL2_SMCCC | Guest VA of `hosted_emuel2_smccc_frame` | Loader copies/validates the frame and fills result/quirk state; unsupported calls return x0 = `SMCCC_RET_NOT_SUPPORTED` |
 | 0xffff | EXIT_OLD | Legacy reason | Terminal probe exit |
 
 ## Return values and timing
 
-IDs 0 through 6 and 0xffff are stable. LAST is 29. Unknown calls return
-HOSTED_ENOSYS. The negative codes in the ABI are distinct from Linux errno.
+IDs 0 through 6 and 0xffff are stable. The current highest assigned ID is 32;
+`HOSTED_CALL_LAST` is 33. Unknown calls return HOSTED_ENOSYS. The negative
+codes in the ABI are distinct from Linux errno.
 Each call records its signed return value once. Positive payloads count as
 success. A failure report accepted by the worker can have a zero ABI result
 and a failed operation status.
+
+## EL2-trap emulation call points (wave 1)
+
+The guest has no EL2. KVM operations that would trap to HCR_EL2/MDCR_EL2 are
+therefore explicit loader calls, named with the `emuel2_` prefix:
+
+- `emuel2_wfe()` / `emuel2_wfi()` replace the central `wfe()`/`wfi()` and
+  cmpwait paths. The loader implements the DDK 6.1 `kvm_handle_wfx()` split:
+  WFE is a scheduler yield, WFI waits for the next event. Raw WFx is rejected
+  by the executable-section audit.
+- `emuel2_smccc_call()` passes a stack frame to the loader. The frame carries
+  HVC/SMC kind, SMCCC v1.1/v1.2, x0..x17 args, result slots and quirk state.
+  The C wrappers behind `__arm_smccc_smc()`/`__arm_smccc_hvc()` and
+  `arm_smccc_1_2_*()` accept the existing SMCCC callers without executing raw
+  HVC/SMC. The current profile exposes no firmware/PSCI service, so the
+  loader returns the unsupported-service result instead of touching host
+  firmware.
+- Early-boot/idmap WFx loops are compiled out under CONFIG_HOSTED. They run
+  before a loader call is available and are unreachable with the single-vCPU
+  hosted profile.
 
 TIMER accepts up to 2,147,483,647 ns. It rounds up to a counter tick and
 leaves an existing deadline intact on a range error. IDLE consumes a due

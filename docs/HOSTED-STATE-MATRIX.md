@@ -19,6 +19,9 @@ This matrix is the decision boundary for future guest patches and KO loader chan
 | Host TTBR1 | SHARED_ARCH | switch save/restore | switch only | mandatory |
 | Guest VBAR | SHARED_ARCH | loader-forwarding vector; original guest vector entries reached through fixed stubs | switch/exception entry | loader-owned; saved VBAR checked at hostcalls |
 | Host VBAR | SHARED_ARCH | switch save/restore | switch only | mandatory |
+| WFE/WFI/WFET/WFIT and other KVM WFx traps | HOST_GLOBAL execution control | guest source enters `emuel2_wfe()`/`emuel2_wfi()`; loader applies the DDK 6.1 `kvm_handle_wfx()` split; raw WFx rejected by the executable-section audit | atomic-safe yield; WFI only from fatal/park paths | wave 1 execution-flow trap conversion |
+| HVC/SMC | HOST_GLOBAL execution control | guest C wrappers enter `emuel2_smccc_call()` with an arm64 SMCCC frame; loader validates the frame and returns the unsupported-service result | atomic-safe | wave 1 conversion; no raw HVC/SMC in guest text |
+| Early/idmap WFx loops | GUEST_PRIVATE early boot | compiled out under CONFIG_HOSTED (no loader call exists yet) | before __hosted_entry | single-vCPU profile; audit must still see zero raw WFx |
 | TPIDR_EL0/RO | SHARED_ARCH | switch save/restore | switch only | mandatory |
 | TPIDR_EL1 | SHARED_ARCH | switch save/restore | switch only | mandatory |
 | SP / SP_EL0 | SHARED_ARCH | explicit guest/host stack ownership | switch only | mandatory; probes cannot overwrite guest SP |
@@ -55,6 +58,7 @@ This matrix is the decision boundary for future guest patches and KO loader chan
 | Forced reset/revoke exit | HOST_LIFETIME | force flag checked at hostcall or host IRQ handoff | process-only | no guest cooperation; reset repopulates and re-enters, revoke is terminal |
 | Guest vector forwarding stubs | GUEST_PRIVATE | loader vector saves x16/x17, branches to 16 stubs; stubs restore and enter original vectors | exception entry | fixed 16-byte stride; loader resolves hosted_vec_stubs |
 | Guest real-hardware register audit | HOST_GLOBAL | image scan rejects GIC, generic-timer, FPMR, OS-lock and MPAM MRS/MSR in text and embedded vDSO | CI gate | `scripts/check-hosted-hardware.py` |
+| EL2 execution-trap audit | HOST_GLOBAL | strict image scan covers `.text`, `.init.text`, `.idmap.text` and vDSO for raw WFI/WFE/WFET/WFIT/HVC/SMC | CI gate | `scripts/audit-hosted-image.py` (fails the build on any hit) |
 
 ## Delivery rule
 

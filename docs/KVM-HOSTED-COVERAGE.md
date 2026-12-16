@@ -6,6 +6,25 @@ Status: coverage audit and implementation checklist, based on the current
 implemented in `loader/ko-hosted` and has booted a Linux guest through
 initramfs; legacy KPM findings are retained as history only.
 
+> Patch numbers in older sections below refer to the pre-consolidation
+> series. The final series is listed in `docs/PATCH-SERIES.md`: old 0041 is
+> 0029, and old 0006/0007/0008/0010/0011/0015/0033/0035/0040 are now
+> consolidated into 0030.
+
+## Reference-version policy
+
+This loader runs against the DDK's Android 6.1 kernel, so the **DDK 6.1 KVM
+source is the primary reference** for both the trap list and the software
+vCPU state machine. The guest kernel is Linux 7.4-rc5; its KVM tree is used
+only as a delta check for optional features actually enabled by the hosted
+guest configuration. Features the 6.1 KVM would hide must not be exposed by
+the guest state machine; the 7.4-only exit classes (for example GCS and ERET)
+are therefore not on the current path.
+
+Wave 1 is patch `0029-hosted-emuel2-exec.patch`: execution-flow traps that
+KVM takes through HCR_EL2 (WFI/WFE/WFET/WFIT and HVC/SMC) call the loader
+through `emuel2_*` entry points. Hardware-state traps remain wave 2.
+
 ## Why KVM is the reference
 
 KVM/arm64 is the closest complete model of "a Linux guest running beside a
@@ -46,8 +65,8 @@ complete until the proof exists.
 
 | # | Area | KVM reference | Class | Hosted replacement | Current state in tree | Required proof / gap |
 |---:|---|---|---|---|---|---|
-| 1 | `WFI` / `WFE` / timed wait | `handle_exit.c:93` `kvm_handle_wfx`; `ESR_ELx_EC_WFx` | REDIRECT | `hosted_idle()` / `hosted_yield()` hostcalls; no physical `WFI` in guest | Patches 0003, 0010, 0012 disable `cpu_do_idle`; IDLE/YIELD ABI exists | Audit that no unpatched `WFI`/`WFE` path remains; verify stop and timer wake at idle |
-| 2 | `HVC` / `SMC` and PSCI | `handle_exit.c:29` `handle_hvc`, `handle_smc`; `hypercalls.c`, `psci.c` | REDIRECT | Terminal `RESET`/`EXIT`/`FAIL` hostcalls; no host reset or PSCI call from guest | Patch 0009 redirects `machine_restart`, `machine_power_off`, `machine_halt`, panic; ABI has RESET/EXIT/FAIL | Audit guest Image for remaining `hvc`/`smc`; test orderly reboot, poweroff and panic paths |
+| 1 | `WFI` / `WFE` / timed wait | `handle_exit.c:93` `kvm_handle_wfx`; `ESR_ELx_EC_WFx` | REDIRECT | `emuel2_wfe()`/`emuel2_wfi()` BLR call points replace the central barrier/cmpwait and fatal/idmap WFx sites; loader implements the DDK 6.1 `kvm_handle_wfx` split | Patch 0029; idmap/early loops compiled out under CONFIG_HOSTED; loader WFE yield/WFI wait; IDLE/YIELD remain for the hosted timer path | Strict executable-section audit rejects any raw WFx; test stop and timer wake at idle |
+| 2 | `HVC` / `SMC` and PSCI | `handle_exit.c:29` `handle_hvc`, `handle_smc`; `hypercalls.c`, `psci.c` | REDIRECT | `emuel2_smccc_call()` with `hosted_emuel2_smccc_frame`; C wrappers preserve the SMCCC API; no raw HVC/SMC in guest text; direct EL2 setup/probe HVCs compiled out | Patch 0029; `smccc-call.S` excluded under CONFIG_HOSTED; loader returns the unsupported-service result for the no-firmware profile; terminal reset/exit/panic still use the hosted terminal calls | Strict audit across all executable sections; test orderly reboot, poweroff and panic paths once the profile exposes them |
 | 3 | Architected timer registers (`CNTP_*`, `CNTV_*`, `CNTKCTL`, timer frequency) | `sys_regs.c:1720` `access_arch_timer`; `arch_timer.c` | REDIRECT | `TIME`, `TIMER`, `IDLE` hostcalls; software one-shot clockevent; host owns the real timer | Patches 0006, 0008, 0010 replace `time_init` and provide hosted time; 0035 removes guest CNTKCTL/CNTFRQ/CNTVCT and vDSO hardware-counter access; TIME/TIMER in ABI | `check-hosted-hardware.py` rejects direct timer registers; test counter, deadline, expiry and late tick |
 | 4 | Physical IRQ / FIQ / GIC / vGIC sysregs | `handle_exit.c:225+`; `vgic-sys-reg-v3.c`; `sys_regs.c` `ICC_*` descriptors | REDIRECT + VALIDATE | Guest keeps a private logical IRQ mask; loader owns GIC and real DAIF; timer events delivered through the normal tick path | Patches 0005, 0007, 0011, 0012, 0014, 0016, 0024, 0029, 0033, 0035, 0039; `hosted_irqchip()` avoids native GIC init; ARM64_HAS_GICV3_CPUIF is disabled and ICC_SRE_EL1 is switch state; guest pstate hides A/F and the IRQ entry is a handoff trampoline; ABI IRQ_SET | No GIC driver/config; `gic_enable_sre()` compiled out under CONFIG_HOSTED; verify tick delivery and host IRQ handoff without a guest GIC access |
 | 5 | Memory aborts: instruction/data fault, stage-2 permission and translation faults, MMIO emulation | `handle_exit.c:214` `kvm_handle_guest_abort`; `mmu.c:1680`; `mmio.c` | REDIRECT for host/device windows; PRIVATE for guest RAM | No stage-2 and no MMIO trap. Guest RAM is private and backed by owned host pages; host/device MMIO must not be described in DT or mapped. Fatal faults terminate through `FAIL` | Patches 0001/0002/0013 implement early guest mappings and contiguous boot memory; ABI has `FAIL`; sparse GPA/HPA conversion is not implemented | DT/config audit against device MMIO; page-table walk before guest TTBR install; fatal fault tests; sparse GPA/HPA contract |

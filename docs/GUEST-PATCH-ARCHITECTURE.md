@@ -5,6 +5,12 @@ KO loader under `loader/ko-hosted`; the guest kernel patch series is applied
 by the CI build on top of Linux v7.4-rc5. This describes the kernel-side
 direction and patch layers.
 
+> Patch numbers in this document predate the 2026-12-16 consolidation. The
+> final series is low-level adaptation 0001-0028 plus integrated patches
+> 0029 (execution-flow traps) and 0030 (hardware state); legacy 0041 is 0029
+> and the old time/IRQ/GIC/CPU-state patches are consolidated into 0030.
+> See `docs/PATCH-SERIES.md` for the mapping.
+
 ## The kernel-side goal
 
 Build a first-class ARM64 hosted personality. Keep Linux general kernel

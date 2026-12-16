@@ -1,0 +1,81 @@
+# Hosted guest patch series
+
+The guest kernel patch series was consolidated on 2026-12-16. The final
+series keeps only loader-environment/low-level adaptation patches separately;
+the guest-side execution-trap and hardware-state layers are integrated into
+two patches.
+
+## Low-level adaptation (0001-0028)
+
+| Patch | Purpose |
+|---|---|
+| `0001-hosted-entry.patch` | Hosted entry and initial mapping contract |
+| `0002-hosted-safe-pagetables.patch` | Safe page-table construction and TTBR handoff |
+| `0003-hosted-yield.patch` | Yield/idle points and hostcall-entry plumbing |
+| `0004-hosted-abi.patch` | Single hostcall gate and ABI header |
+| `0005-hosted-machine-layer.patch` | Hosted machine layer and platform boundary |
+| `0006-hosted-guest-death.patch` | Reboot/poweroff/panic/fault terminal paths |
+| `0007-hosted-irq-paths.patch` | Exception entry/exit and physical IRQ path plumbing |
+| `0008-hosted-boot-memory.patch` | Guest boot memory registration |
+| `0009-hosted-irq-work.patch` | Single-CPU IRQ work handling |
+| `0010-hosted-irq-stack-init.patch` | IRQ stack setup under hosted mode |
+| `0011-hosted-early-page-budget.patch` | Early page-table budget/layout |
+| `0012-hosted-boot-console.patch` | Early boot console transport |
+| `0013-hosted-entry-probe.patch` | Bounded entry probe |
+| `0014-hosted-kconfig-isolation.patch` | Hosted Kconfig isolation |
+| `0015-hosted-firmware-stubs.patch` | Link-time stubs for disabled firmware |
+| `0016-hosted-4k-phys-map.patch` | 4 KiB physical mapping support |
+| `0017-hosted-vmemmap-4k.patch` | 4 KiB vmemmap support |
+| `0018-hosted-host-irq.patch` | Physical host IRQ handoff |
+| `0019-hosted-spin-event.patch` | Task/event trace hook |
+| `0020-hosted-vbar-forwarding.patch` | VBAR forwarding |
+| `0021-hosted-vhw-query.patch` | Hosted virtual-hardware presence query |
+| `0022-hosted-hvc-console.patch` | Hosted HVC console front-end |
+| `0023-hosted-physical-irq-ownership.patch` | Physical IRQ ownership in exception paths |
+| `0024-hosted-instrumentation.patch` | Boot/syscall trace markers |
+| `0025-hosted-ttbr0-physical.patch` | TTBR0 physical-address handling |
+| `0026-hosted-block-rootfs.patch` | Hosted block/rootfs transport |
+| `0027-hosted-no-ipi.patch` | Single-vCPU IPI fail-closed behavior |
+| `0028-hosted-pstate-a-mask.patch` | Hide host-owned PSTATE.A/F from guest state |
+
+## Integrated patches
+
+| Patch | Purpose |
+|---|---|
+| `0029-hosted-emuel2-exec.patch` | Wave 1: route execution-flow EL2 traps (WFI/WFE/WFET/WFIT and HVC/SMC) through `emuel2_*` loader calls, with the hosted SMCCC frame ABI and strict executable-section trap audit |
+| `0030-hosted-emuel2-state.patch` | Wave 2: integrated hardware-state layer (hosted time/timer, IRQ state ownership, GIC CPU-interface/feature state, debug/PMU-adjacent CPU state, MPAM) |
+
+The old scattered patches 0006/0007/0008/0010/0011/0015/0033/0035/0040 are
+not present as separate files; their net state changes are contained in
+`0030-hosted-emuel2-state.patch`. Old 0041 is `0029`.
+
+## Legacy-number mapping
+
+| Old | New |
+|---|---|
+| 0001-0005 | 0001-0005 |
+| 0006, 0007, 0008, 0010, 0011, 0015, 0033, 0035, 0040 | 0030 |
+| 0009 | 0006 |
+| 0012 | 0007 |
+| 0013 | 0008 |
+| 0014 | 0009 |
+| 0016 | 0010 |
+| 0017 | 0011 |
+| 0018 | 0012 |
+| 0019 | 0013 |
+| 0020 | 0014 |
+| 0021 | 0015 |
+| 0022 | 0016 |
+| 0023 | 0017 |
+| 0024 | 0018 |
+| 0025 | 0019 |
+| 0026 | 0020 |
+| 0027 | 0021 |
+| 0028 | 0022 |
+| 0029 | 0023 |
+| 0030 | 0024 |
+| 0031 | 0025 |
+| 0032 | 0026 |
+| 0034 | 0027 |
+| 0039 | 0028 |
+| 0041 | 0029 |

@@ -88,7 +88,7 @@ Before `switch_host_enter` branches to guest:
 5. Probes preserve the selected guest SP. Guest SP_EL0, TLS and per-CPU base are cleared before probe A2.
 6. Guest vector and fault state are initialized before guest execution.
 7. Host FPSIMD is saved before guest execution; the initial guest FPSIMD state is loaded from a zeroed save area, and guest PSTATE.PAN/DIT/SSBS are cleared.
-8. The guest image carries the hosted GIC CPUIF/IPI and software-state patches: no GICv3 CPUIF capability, no GICv5 probe or other direct GIC access, no direct CNTKCTL/CNTFRQ/CNTVCT/FPMR/OS-lock access, no vDSO hardware counter, and no silent remote-IPI drop. Patch 0039 keeps the host-owned PSTATE.A/F out of guest `pt_regs`, so `valid_user_regs()` accepts signal frames.
+8. The guest image carries the hosted GIC CPUIF/IPI and software-state patches: no GICv3 CPUIF capability, no GICv5 probe or other direct GIC access, no direct CNTKCTL/CNTFRQ/CNTVCT/FPMR/OS-lock access, no vDSO hardware counter, and no silent remote-IPI drop. Patch 0028 keeps the host-owned PSTATE.A/F out of guest `pt_regs`, so `valid_user_regs()` accepts signal frames.
 9. The guest is pinned to the selected host CPU.
 
 ## Hostcall invariants

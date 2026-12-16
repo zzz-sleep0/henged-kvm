@@ -164,7 +164,7 @@ stable.
   page-table validation, hostcall dispatch, VHW/ledger and boot lifecycle.
 - loader/ko-hosted/ram.h, populate.h, and abi/hosted-memory.h implement
   page allocation, file population, and software address indexing.
-- patches/0013-hosted-boot-memory.patch and the 4K memory patches implement
+- patches/0008-hosted-boot-memory.patch and the 4K memory patches implement
   the guest side of the image/RAM/page-table address contract.
 - loader/kpm-hosted is retained as retired historical reference only.
 - The xnuDroid reference points worth studying are noGPL/src/xnu_boot.c,
