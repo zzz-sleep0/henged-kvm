@@ -1,0 +1,67 @@
+--- a/include/linux/hosted-abi.h
++++ b/include/linux/hosted-abi.h
+@@ -86,7 +86,8 @@
+ #define HOSTED_CALL_TLBI		35	/* one vCPU, full local invalidation */
+ #define HOSTED_CALL_ICACHE		36	/* local instruction cache */
+ #define HOSTED_CALL_SEV			37	/* set virtual event latch */
+-#define HOSTED_CALL_LAST		38
++#define HOSTED_CALL_CONSOLE_RX		38	/* no args, 0 empty or byte + 1 */
++#define HOSTED_CALL_LAST		39
+ 
+ /* HOSTED_CALL_EMUEL2_SMCCC frame kind and version values. */
+ #define HOSTED_EMUEL2_SMCCC_HVC		0
+--- a/arch/arm64/include/asm/hosted.h
++++ b/arch/arm64/include/asm/hosted.h
+@@ -55,6 +55,7 @@
+ long hosted_vhw_query(unsigned int dev);
+ long hosted_timer_set(u64 ns_from_now);
+ long hosted_console(const char *buf, unsigned int len);
++long hosted_console_rx(void);
+ long hosted_smp_start(u64 cpu, u64 entry);
+ long hosted_memory_request(u64 bytes, phys_addr_t *out_pa);
+ s64 hosted_block_query(void);
+--- a/arch/arm64/kernel/hosted.c
++++ b/arch/arm64/kernel/hosted.c
+@@ -360,6 +360,11 @@
+ 	return hosted_status(hosted_call(HOSTED_CALL_CONSOLE, (u64)buf, len, 0));
+ }
+ 
++long hosted_console_rx(void)
++{
++	return (long)hosted_call(HOSTED_CALL_CONSOLE_RX, 0, 0, 0);
++}
++
+ long hosted_smp_start(u64 cpu, u64 entry)
+ {
+ 	if (!entry)
+--- a/drivers/tty/hvc/hvc_hosted.c
++++ b/drivers/tty/hvc/hvc_hosted.c
+@@ -2,9 +2,7 @@
+ /*
+  * Hosted guest console/tty front-end.
+  *
+- * Input is not wired yet; the tty exists so the kernel and a standard
+- * initramfs can use /dev/console and /dev/hvc0.  Every output byte goes
+- * through the loader console hostcall; the loader owns the actual sink.
++ * Poll the nonblocking input queue via the Hosted ABI.
+  */
+ #include <linux/console.h>
+ #include <linux/err.h>
+@@ -40,7 +38,16 @@
+ 
+ static ssize_t hosted_hvc_get(uint32_t vtermno, u8 *buf, size_t count)
+ {
+-	return 0;
++	size_t n = 0;
++
++	while (n < min_t(size_t, count, 16)) {
++		long c = hosted_console_rx();
++
++		if (c <= 0 || c > 256)
++			break;
++		buf[n++] = c - 1;
++	}
++	return n;
+ }
+ 
+ static const struct hv_ops hosted_hvc_ops = {

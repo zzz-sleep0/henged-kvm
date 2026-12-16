@@ -86,7 +86,8 @@
 #define HOSTED_CALL_TLBI		35	/* one vCPU, full local invalidation */
 #define HOSTED_CALL_ICACHE		36	/* local instruction cache */
 #define HOSTED_CALL_SEV			37	/* set virtual event latch */
-#define HOSTED_CALL_LAST		38
+#define HOSTED_CALL_CONSOLE_RX		38	/* no args, 0 empty or byte + 1 */
+#define HOSTED_CALL_LAST		39
 
 /* HOSTED_CALL_EMUEL2_SMCCC frame kind and version values. */
 #define HOSTED_EMUEL2_SMCCC_HVC		0
