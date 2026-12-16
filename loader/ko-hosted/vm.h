@@ -112,6 +112,7 @@ struct hosted_rootfs {
 
 /* The singleton lives from module insertion until the worker has drained. */
 struct hosted_vm {
+	struct hosted_io *io;
 	struct guest_files files;
 	struct hosted_vcpu vcpu;
 	struct hosted_vhw vhw;

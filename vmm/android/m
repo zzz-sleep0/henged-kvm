@@ -1,0 +1,126 @@
+#!/system/bin/sh
+# Run from tsu with the verified private bundle in /data/local/tmp/hl/machine.
+set -eu
+PATH=/system/bin:/system/xbin
+export PATH
+umask 077
+cd /data/local/tmp/hl/machine
+S=/sys/devices/hosted_guest
+fail() { echo "$*" >&2; exit 1; }
+[ "$(id -u)" = 0 ] || fail 'Run tsu first'
+status() { cat "$S/status"; }
+step() {
+    name=$(echo "$1" | tr ' ' '-')
+    printf '%s' "$1" >"$S/control"
+    for i in $(seq 1 100); do
+        st=$(status)
+        case "$st" in
+          *"state=done op=$name rc=0 "*) return 0 ;;
+          *"state=done op=$name "*) return 1 ;;
+        esac
+        sleep 0.2
+    done
+    return 1
+}
+stop_vm() {
+    [ -d /sys/module/hosted_guest ] || { echo 'Guest off'; return 0; }
+    [ -f owner ] || fail 'Different backend loaded'
+    for i in $(seq 1 100); do
+        st=$(status)
+        case "$st" in
+          *state=idle\ *|*state=done\ *|*state=uploading\ *)
+            if rmmod hosted_guest 2>/dev/null; then
+                rm -f owner
+                echo 'Guest off, module unloaded'
+                return 0
+            fi ;;
+          *state=queued\ *|*state=running\ *) printf stop >"$S/control" || : ;;
+        esac
+        sleep 0.15
+    done
+    fail "Still busy. $st"
+}
+check_input() {
+    [ -f owner ] && [ -p keys ] || fail 'Start first'
+    case "$(status)" in *"vcpu=running "*"io=vmm"*) ;; *) fail 'VMM not running' ;; esac
+}
+put_line() {
+    [ "${#1}" -le 512 ] || fail 'Line too long'
+    printf '%s\r' "$1" 1<>keys
+}
+detach_console() {
+    kill "$reader" 2>/dev/null || :
+    wait "$reader" 2>/dev/null || :
+    if [ -n "$saved" ]; then stty "$saved"; fi
+    echo 'Detached. Back in Android.'
+}
+case "${1:-}" in
+start)
+    [ ! -d /sys/module/hosted_guest ] || fail 'Backend already loaded'
+    [ "$(uname -r)" = "$(cat kernel)" ] || fail 'Check the host kernel version'
+    sha256sum -c checksums
+    [ -p keys ] || mkfifo keys
+    insmod ./hosted_guest.ko ram_mib=512
+    : >owner
+    trap stop_vm EXIT
+    step check || fail "$st"
+    step run || fail "$st"
+    step 'irq run' || fail "$st"
+    cat input >"$S/upload"
+    step stage || fail "$st"
+    for n in 1 2 3; do
+        if step populate; then break; fi
+        case "$st" in *'rc=-12 '*) [ "$n" != 3 ] || fail "$st"; sleep 2 ;; *) fail "$st" ;; esac
+    done
+    step 'linux run' || fail "$st"
+    [ -c /dev/hosted-vcpu ] || fail 'Missing /dev/hosted-vcpu'
+    : >console
+    : >vmm.log
+    nohup ./hosted machine ../rootfs.squashfs <>keys >console 2>vmm.log &
+    pid=$!
+    echo "$pid" >pid
+    echo 'Starting VMM...'
+    for n in $(seq 1 60); do
+        sleep 1
+        kill -0 "$pid" 2>/dev/null || { cat vmm.log; fail 'VMM exited'; }
+        if grep -q 'login:' console; then
+            trap - EXIT
+            echo 'Guest login ready. Use sh m console (.exit to detach)'
+            exit 0
+        fi
+    done
+    trap - EXIT
+    echo 'No login yet. Inspect sh m log and sh m status'
+    ;;
+status) if [ -e "$S/status" ]; then status; else echo 'Guest off'; fi ;;
+stop) stop_vm ;;
+reset) [ -f owner ] || fail 'Start first'; ./hosted reset ;;
+log) tail -45 console ;;
+console)
+    check_input
+    echo 'Guest hvc0, line mode. Type .exit on a line by itself to detach.'
+    saved=
+    if [ -t 0 ]; then saved=$(stty -g); fi
+    tail -n 8 -f console &
+    reader=$!
+    trap detach_console EXIT
+    trap 'exit 1' INT TERM HUP
+    if [ -n "$saved" ]; then stty -echo; fi
+    while IFS= read -r line; do
+        [ "$line" != .exit ] || break
+        check_input
+        put_line "$line"
+    done
+    ;;
+send)
+    check_input
+    if [ "$#" = 1 ]; then
+        printf 'Guest input> '
+        IFS= read -r line
+    else
+        line=$2
+    fi
+    put_line "$line"
+    ;;
+*) echo 'sh m start | status | console | log | send [line] | reset | stop' ;;
+esac

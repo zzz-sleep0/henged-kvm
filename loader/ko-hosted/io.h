@@ -1,0 +1,21 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+#ifndef HOSTED_KO_IO_H
+#define HOSTED_KO_IO_H
+
+#include "vm.h"
+#include "hosted-io.h"
+
+struct hosted_io;
+int hosted_io_register(struct hosted_vm *vm);
+void hosted_io_unregister(void);
+int hosted_io_start(struct hosted_io *io, u64 seq, u64 blocks);
+void hosted_io_detach(struct hosted_io *io);
+bool hosted_io_started(struct hosted_io *io);
+void hosted_io_begin(struct hosted_io *io, u64 blocks);
+void hosted_io_reset(struct hosted_io *io);
+void hosted_io_end(struct hosted_io *io);
+u64 hosted_io_capacity(struct hosted_io *io);
+const void *hosted_io_read_block(struct hosted_vcpu *vcpu, u64 block);
+void hosted_io_tx(struct hosted_io *io, const char *buf, unsigned int len);
+long hosted_io_rx(struct hosted_io *io);
+#endif

@@ -1,0 +1,24 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+#ifndef HOSTED_IO_H
+#define HOSTED_IO_H
+#include <linux/types.h>
+
+/* ARM64 native byte order, one complete frame per read/write. */
+#define HIO_DEVICE "/dev/hosted-vcpu"
+#define HIO_VERSION 1
+#define HIO_BLOCK_SIZE 4096
+#define HIO_CONSOLE_MAX 512
+enum hosted_io_type {
+	HIO_RUN = 1,       /* VMM -> KO: id = control seq, block = capacity */
+	HIO_READ = 2,      /* KO -> VMM: id = request id, block = index */
+	HIO_DATA = 3,      /* VMM -> KO: matching id/index + one block */
+	HIO_ERROR = 4,     /* VMM -> KO: matching id/index, no data */
+	HIO_TX = 5,        /* KO -> VMM: console output */
+	HIO_RX = 6,        /* VMM -> KO: console input */
+};
+struct hosted_io_header {
+	__u16 version, type;
+	__u32 len; /* trailing bytes */
+	__aligned_u64 id, block;
+};
+#endif

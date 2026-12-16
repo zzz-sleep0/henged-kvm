@@ -20,6 +20,7 @@
 #include "hosted-abi.h"
 #include "vm.h"
 #include "ledger.h"
+#include "io.h"
 #include "rootfs.h"
 #include "runtime.h"
 #include "symbols.h"
@@ -579,6 +580,7 @@ static bool hosted_vhw_call_denied(struct hosted_vcpu *vcpu, u64 call_id)
 	case HOSTED_CALL_EMUEL2_WFI:
 		dev = HOSTED_VHW_TIMER;
 		break;
+	case HOSTED_CALL_CONSOLE_RX:
 	case HOSTED_CALL_CONSOLE:
 		dev = HOSTED_VHW_CONSOLE;
 		break;
@@ -858,6 +860,12 @@ static void host_handler(struct sdata *sd)
 	case HOSTED_CALL_MEMORY:
 		sd->retval = HOSTED_EPERM;
 		break;
+	case HOSTED_CALL_CONSOLE_RX:
+		if (a0 || a1 || a2)
+			sd->retval = HOSTED_EINVAL;
+		else if (vcpu->vm->io)
+			sd->retval = hosted_io_rx(vcpu->vm->io);
+		break;
 	case HOSTED_CALL_CONSOLE: {
 		char buf[256];
 		u64 va = a0, len = a1;
@@ -876,21 +884,25 @@ static void host_handler(struct sdata *sd)
 		 * host log but defer console printing so the guest can make
 		 * progress even when the host console lock is contested.
 		 */
-		printk_deferred(KERN_INFO "hosted: guest console: %.*s\n",
-				(int)len, buf);
+		if (vcpu->vm->io)
+			hosted_io_tx(vcpu->vm->io, buf, len);
+		else
+			printk_deferred(KERN_INFO "hosted: guest console: %.*s\n",
+					(int)len, buf);
 		sd->retval = HOSTED_OK;
 		break;
 	}
 	case HOSTED_CALL_BLOCK: {
-		const void *data = hosted_rootfs_data(&vcpu->vm->rootfs);
+		struct hosted_io *io = vcpu->vm->io;
+		u64 blocks = io ? hosted_io_capacity(io) : hosted_rootfs_blocks(&vcpu->vm->rootfs);
+		const void *data;
 
-		if (a0 == HOSTED_BLOCK_QUERY) {
-			sd->retval = data ? hosted_rootfs_blocks(&vcpu->vm->rootfs) :
-					    (u64)HOSTED_ENOSYS;
+		if (!blocks) {
+			sd->retval = HOSTED_ENOSYS;
 			break;
 		}
-		if (!data) {
-			sd->retval = HOSTED_ENOSYS;
+		if (a0 == HOSTED_BLOCK_QUERY) {
+			sd->retval = blocks;
 			break;
 		}
 		if (a0 == HOSTED_BLOCK_WRITE) {
@@ -901,7 +913,7 @@ static void host_handler(struct sdata *sd)
 			sd->retval = HOSTED_EINVAL;
 			break;
 		}
-		if (a1 >= hosted_rootfs_blocks(&vcpu->vm->rootfs)) {
+		if (a1 >= blocks) {
 			sd->retval = HOSTED_ERANGE;
 			break;
 		}
@@ -909,10 +921,19 @@ static void host_handler(struct sdata *sd)
 			sd->retval = HOSTED_EBUSY;
 			break;
 		}
-		if (probe_guest_write(vcpu->arch.boot.ram, a2,
-				      (const char *)data +
-				      a1 * HOSTED_BLOCK_SIZE,
-				      HOSTED_BLOCK_SIZE)) {
+		if (io) {
+			data = hosted_io_read_block(vcpu, a1);
+			if (hosted_force_exit(vcpu, sd))
+				break;
+			if (!data || hosted_vhw_call_denied(vcpu, sd->call_id)) {
+				sd->retval = HOSTED_EPERM;
+				break;
+			}
+		} else {
+			data = (const char *)hosted_rootfs_data(&vcpu->vm->rootfs) +
+				a1 * HOSTED_BLOCK_SIZE;
+		}
+		if (probe_guest_write(vcpu->arch.boot.ram, a2, data, HOSTED_BLOCK_SIZE)) {
 			sd->retval = HOSTED_EINVAL;
 			break;
 		}
@@ -932,7 +953,10 @@ after_switch:
 			hosted_events_update(ev, hosted_counter());
 		WRITE_ONCE(sd->event_hint, ev->pending && !ev->active && !ev->irq_masked);
 	}
-	hosted_ledger_record(sd->call_id, a0, a1, a2, (s64)sd->retval);
+	/* Do not persist console input bytes in diagnostics. */
+	hosted_ledger_record(sd->call_id, a0, a1, a2,
+			     sd->call_id == HOSTED_CALL_CONSOLE_RX && (s64)sd->retval > 0 ?
+			     0 : (s64)sd->retval);
 }
 
 typedef void (*switch_enter_fn)(u64 guest_ttbr, u64 guest_entry);

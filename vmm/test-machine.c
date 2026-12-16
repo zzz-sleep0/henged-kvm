@@ -1,0 +1,66 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#include <assert.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include "machine.h"
+#include "../abi/hosted-io.h"
+
+int main(void)
+{
+	int s[2], output[2], input[2], status;
+	FILE *disk = tmpfile();
+	pid_t pid;
+	struct hosted_io_header h;
+	struct {
+		struct hosted_io_header h;
+		unsigned char bytes[HIO_BLOCK_SIZE];
+	} reply;
+	char buf[3];
+
+	alarm(5);
+	assert(disk && !socketpair(AF_UNIX, SOCK_SEQPACKET, 0, s));
+	assert(!pipe(output) && !pipe(input));
+	assert(pwrite(fileno(disk), "ABC", 3, HIO_BLOCK_SIZE) == 3);
+	pid = fork();
+	assert(pid >= 0);
+	if (!pid) {
+		close(s[0]);
+		close(input[1]);
+		close(output[0]);
+		assert(dup2(input[0], 0) == 0 && dup2(output[1], 1) == 1);
+		_exit(machine_run(s[1], fileno(disk), 7) != 0);
+	}
+	close(s[1]);
+	close(input[0]);
+	close(output[1]);
+	assert(read(s[0], &h, sizeof(h)) == sizeof(h));
+	assert(h.version == HIO_VERSION && h.type == HIO_RUN && h.id == 7 && h.block == 2);
+	h = (struct hosted_io_header){ HIO_VERSION, HIO_READ, 0, 11, 1 };
+	assert(write(s[0], &h, sizeof(h)) == sizeof(h));
+	assert(read(s[0], &reply, sizeof(reply)) == sizeof(reply));
+	assert(reply.h.type == HIO_DATA && reply.h.len == HIO_BLOCK_SIZE);
+	assert(reply.h.id == 11 && reply.h.block == 1 && !memcmp(reply.bytes, "ABC", 3));
+	for (int i = 3; i < HIO_BLOCK_SIZE; i++)
+		assert(!reply.bytes[i]);
+	h.block = 2;
+	assert(write(s[0], &h, sizeof(h)) == sizeof(h));
+	assert(read(s[0], &reply, sizeof(reply)) == sizeof(h));
+	assert(reply.h.type == HIO_ERROR && !reply.h.len);
+	reply.h = (struct hosted_io_header){ HIO_VERSION, HIO_TX, 3, 0, 0 };
+	memcpy(reply.bytes, "K\0O", 3);
+	assert(write(s[0], &reply, sizeof(h) + 3) == sizeof(h) + 3);
+	assert(read(output[0], buf, 3) == 3 && !memcmp(buf, "K\0O", 3));
+	assert(write(input[1], "A\0B", 3) == 3);
+	assert(read(s[0], &reply, sizeof(reply)) == sizeof(h) + 3);
+	assert(reply.h.type == HIO_RX && reply.h.len == 3 && !memcmp(reply.bytes, "A\0B", 3));
+	close(input[1]);
+	close(s[0]);
+	assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status));
+	puts("PASS VMM framed run, partial and out-of-range disk reads, binary TX/RX and EOF");
+	return 0;
+}

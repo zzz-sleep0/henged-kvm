@@ -20,6 +20,7 @@
 
 #include "hosted-abi.h"
 #include "ledger.h"
+#include "io.h"
 #include "rootfs.h"
 #include "runtime.h"
 #include "symbols.h"
@@ -424,6 +425,8 @@ static void preflight(struct work_struct *work)
 				probe_report = rc != 0;
 				break;
 			}
+			if (vm.io)
+				hosted_io_reset(vm.io);
 			hosted_force_clear();
 			if (stopping()) {
 				rc = -ECANCELED;
@@ -455,6 +458,10 @@ static void preflight(struct work_struct *work)
 	mutex_lock(&lock);
 done:
 	finish(&state, &pending, rc);
+	if (vm.io) {
+		hosted_io_end(vm.io);
+		vm.io = NULL;
+	}
 	if (!state.rc && state.op == OP_POPULATE)
 		hosted_vhw_reset(&vm.vhw);
 	if (state.rc == -ECANCELED) {
@@ -497,7 +504,7 @@ static ssize_t status_show(struct device *dev, struct device_attribute *attr, ch
 			       "last_fp_saved=%u "
 			       "hosted_uapi=" HOSTED_UAPI_VERSION " seq=%llu vm=%s vcpu=%s "
 			       "runs=%llu exit_reason=%s "
-			       "rootfs_blocks=%llu\n",
+			       "rootfs_blocks=%llu io=%s\n",
 			       phases[state.phase], operations[state.op], state.rc, state.verified,
 			       !!vm.files.refs[0], ram->count * HOSTED_PAGE_SIZE >> 20,
 			       ram->count,
@@ -522,7 +529,8 @@ static ssize_t status_show(struct device *dev, struct device_attribute *attr, ch
 			       state.sequence, vm_states[hosted_vm_state(&vm)],
 			       vcpu_states[vm.vcpu.state],
 			       vm.vcpu.runs, exit_names[vm.vcpu.exit_reason],
-			       hosted_rootfs_blocks(&vm.rootfs));
+			       vm.io ? hosted_io_capacity(vm.io) : hosted_rootfs_blocks(&vm.rootfs),
+			       vm.io ? "vmm" : "legacy");
 	}
 	mutex_unlock(&lock);
 	return n;
@@ -540,6 +548,43 @@ static int enqueue_preflight(void)
 		rc = -EBUSY;
 	cpus_read_unlock();
 	return rc;
+}
+
+/* Publish transport and queue entry under the same lock as sysfs. */
+int hosted_io_start(struct hosted_io *io, u64 seq, u64 blocks)
+{
+	int rc;
+
+	mutex_lock(&lock);
+	if (state.closing)
+		rc = -ESHUTDOWN;
+	else if (state.sequence != seq)
+		rc = -ESTALE;
+	else if (vm.io || vm.rootfs.data || hosted_io_started(io))
+		rc = -EBUSY;
+	else if (state.phase != DONE || state.op != OP_LINUX_BOOT_DRY || state.rc)
+		rc = -EINVAL;
+	else {
+		rc = submit(&state, "linux boot", enqueue_preflight);
+		if (!rc) {
+			state.sequence++;
+			hosted_io_begin(io, blocks);
+			vm.io = io;
+		}
+	}
+	mutex_unlock(&lock);
+	return rc;
+}
+
+void hosted_io_detach(struct hosted_io *io)
+{
+	mutex_lock(&lock);
+	if (vm.io == io && state.phase != STOPPING) {
+		state.phase = STOPPING;
+		state.sequence++;
+		hosted_vcpu_kick(&vm.vcpu, HOSTED_FORCE_STOP);
+	}
+	mutex_unlock(&lock);
 }
 
 static ssize_t control_store(struct device *dev, struct device_attribute *attr,
@@ -657,10 +702,14 @@ static int __init hosted_init(void)
 		goto unregister;
 	}
 	rc = sysfs_create_group(&host->kobj, &hosted_group);
-	if (!rc)
-		return 0;
-	hosted_rootfs_release(&vm.rootfs);
+	if (!rc) {
+		rc = hosted_io_register(&vm);
+		if (!rc)
+			return 0;
+		sysfs_remove_group(&host->kobj, &hosted_group);
+	}
 	destroy_workqueue(worker);
+	hosted_rootfs_release(&vm.rootfs);
 unregister:
 	root_device_unregister(host);
 	return rc;
@@ -674,6 +723,7 @@ static void __exit hosted_exit(void)
 	    vm.vcpu.request == HOSTED_FORCE_NONE)
 		hosted_vcpu_kick(&vm.vcpu, HOSTED_FORCE_STOP);
 	mutex_unlock(&lock);
+	hosted_io_unregister();
 	/* Drain sysfs callbacks before flushing the private queue. */
 	sysfs_remove_group(&host->kobj, &hosted_group);
 	destroy_workqueue(worker);

@@ -1,0 +1,146 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Single-vCPU device loop. No guest physical addresses cross this interface. */
+#include <errno.h>
+#include <poll.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include "../abi/hosted-io.h"
+#include "machine.h"
+
+struct frame {
+	struct hosted_io_header h;
+	unsigned char bytes[HIO_BLOCK_SIZE];
+};
+
+static int send_frame(int fd, const struct frame *f)
+{
+	size_t size = sizeof(f->h) + f->h.len;
+	ssize_t n;
+
+	do {
+		n = write(fd, f, size);
+	} while (n < 0 && errno == EINTR);
+	if (n == (ssize_t)size)
+		return 0;
+	if (n >= 0)
+		errno = EPROTO;
+	return -1;
+}
+
+static int read_disk(int disk, off_t size, struct frame *f)
+{
+	uint64_t offset;
+	size_t need;
+	ssize_t n;
+
+	if (f->h.block >= ((uint64_t)size + HIO_BLOCK_SIZE - 1) / HIO_BLOCK_SIZE)
+		return -1;
+	offset = f->h.block * HIO_BLOCK_SIZE;
+	need = size - offset;
+	if (need > HIO_BLOCK_SIZE)
+		need = HIO_BLOCK_SIZE;
+	do {
+		n = pread(disk, f->bytes, need, offset);
+	} while (n < 0 && errno == EINTR);
+	if (n != (ssize_t)need)
+		return -1;
+	memset(f->bytes + need, 0, HIO_BLOCK_SIZE - need);
+	return 0;
+}
+
+static int service(int fd, int disk, off_t size, struct frame *f, ssize_t n)
+{
+	if (n < (ssize_t)sizeof(f->h) || f->h.version != HIO_VERSION ||
+	    f->h.len != (size_t)n - sizeof(f->h))
+		goto invalid;
+	if (f->h.type == HIO_TX && f->h.len && f->h.len <= HIO_CONSOLE_MAX) {
+		if (fwrite(f->bytes, 1, f->h.len, stdout) != f->h.len)
+			return -1;
+		return fflush(stdout);
+	}
+	if (f->h.type != HIO_READ || f->h.len || !f->h.id)
+		goto invalid;
+	if (read_disk(disk, size, f)) {
+		f->h.type = HIO_ERROR;
+	} else {
+		f->h.type = HIO_DATA;
+		f->h.len = HIO_BLOCK_SIZE;
+	}
+	/* A reset or stop can cancel an already delivered request. */
+	if (send_frame(fd, f) && errno != ESTALE && errno != EPIPE)
+		return -1;
+	return 0;
+invalid:
+	errno = EPROTO;
+	return -1;
+}
+
+int machine_run(int fd, int disk, unsigned long long sequence)
+{
+	struct stat st;
+	struct frame msg = { .h = { HIO_VERSION, HIO_RUN, 0, sequence, 0 } };
+	struct frame input = { .h = { HIO_VERSION, HIO_RX, 0, 0, 0 } };
+	struct pollfd p[] = { {fd, POLLIN, 0}, {STDIN_FILENO, POLLIN, 0} };
+	unsigned long long requests = 0;
+
+	if (fstat(disk, &st))
+		return -1;
+	if (!S_ISREG(st.st_mode) || st.st_size <= 0 || st.st_size > (1LL << 44)) {
+		errno = EINVAL;
+		return -1;
+	}
+	msg.h.block = (st.st_size + HIO_BLOCK_SIZE - 1) / HIO_BLOCK_SIZE;
+	if (send_frame(fd, &msg))
+		return -1;
+	for (;;) {
+		int rc = poll(p, 2, input.h.len ? 20 : -1);
+
+		if (rc < 0 && errno == EINTR)
+			continue;
+		if (rc < 0)
+			return -1;
+		if (p[0].revents & POLLIN) {
+			ssize_t n = read(fd, &msg, sizeof(msg));
+
+			if (n < 0 && (errno == EINTR || errno == EAGAIN))
+				continue;
+			if (n < 0 || (n && service(fd, disk, st.st_size, &msg, n)))
+				return -1;
+			if (!n)
+				break;
+			requests += msg.h.type == HIO_DATA || msg.h.type == HIO_ERROR;
+		} else if (p[0].revents & POLLHUP) {
+			break;
+		} else if (p[0].revents & (POLLERR | POLLNVAL)) {
+			errno = EIO;
+			return -1;
+		}
+		if (p[1].revents) {
+			ssize_t n = read(STDIN_FILENO, input.bytes, HIO_CONSOLE_MAX);
+
+			if (n < 0 && (errno == EINTR || errno == EAGAIN))
+				continue;
+			if (n < 0)
+				return -1;
+			p[1].fd = -1;
+			input.h.len = n;
+		}
+		if (input.h.len) {
+			if (send_frame(fd, &input)) {
+				if (errno == EAGAIN)
+					continue;
+				if (errno == EPIPE)
+					break;
+				return -1;
+			}
+			input.h.len = 0;
+			p[1].fd = STDIN_FILENO;
+		}
+	}
+	fprintf(stderr, "Hosted vCPU returned, disk requests=%llu\n", requests);
+	return 0;
+}
