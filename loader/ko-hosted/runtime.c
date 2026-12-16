@@ -713,6 +713,17 @@ static long emuel2_host_wfi(struct sdata *sd)
 	return hosted_idle_host(sd, 0, false);
 }
 
+/*
+ * KVM traps WFE/WFI/HVC/SMC independently of the guest's logical IRQ mask,
+ * so these emuel2 exits are valid with guest DAIF.I set.  The loader still
+ * services host IRQs in its own context.
+ */
+static bool hosted_emuel2_may_mask_irqs(u64 call_id)
+{
+	return call_id >= HOSTED_CALL_EMUEL2_WFE &&
+	       call_id < HOSTED_CALL_LAST;
+}
+
 static long emuel2_host_smccc(struct sdata *sd, u64 frame_va)
 {
 	struct hosted_emuel2_smccc_frame frame;
@@ -753,6 +764,7 @@ static void host_handler(struct sdata *sd)
 			guest_fp_saved_calls++;
 		if (sd->guest_irq_enable &&
 		    sd->call_id != HOSTED_CALL_HOST_IRQ &&
+		    !hosted_emuel2_may_mask_irqs(sd->call_id) &&
 		    (daif & HOSTED_PSR_I_BIT)) {
 			u64 n = ++guest_masked_calls;
 
@@ -839,13 +851,16 @@ static void host_handler(struct sdata *sd)
 		break;
 	case HOSTED_CALL_EMUEL2_WFE:
 		/* KVM: WFE is a yield hint, not a halt. */
+		pr_info_once("hosted: guest emuel2 WFE\n");
 		cond_resched();
 		break;
 	case HOSTED_CALL_EMUEL2_WFI:
 		/* KVM: WFI waits for the next event/interrupt. */
+		pr_info_once("hosted: guest emuel2 WFI\n");
 		sd->retval = emuel2_host_wfi(sd);
 		break;
 	case HOSTED_CALL_EMUEL2_SMCCC:
+		pr_info_once("hosted: guest emuel2 SMCCC\n");
 		sd->retval = emuel2_host_smccc(sd, a0);
 		break;
 	case HOSTED_CALL_EXIT_OLD:
