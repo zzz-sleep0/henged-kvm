@@ -138,6 +138,7 @@
 /* TIMER replaces the deadline and unclaimed event. EOI retires a claim. */
 #define HOSTED_TIMER_MAX_NS	0x7fffffffUL
 #define HOSTED_EVENT_TIMER	1
+#define HOSTED_EVENT_CONSOLE_RX	8	/* wake hvc, no timer EOI */
 /* TRACE may return this event bit for a loader-requested no-hostcall spin. */
 #define HOSTED_EVENT_SPIN	2
 /* TRACE may return this event bit for the guest-visible vhw query test. */
