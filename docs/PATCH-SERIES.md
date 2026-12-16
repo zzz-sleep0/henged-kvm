@@ -3,7 +3,7 @@
 The guest kernel patch series was consolidated on 2026-12-16. The final
 series keeps only loader-environment/low-level adaptation patches separately;
 the guest-side execution-trap and hardware-state layers are integrated into
-0029 and 0030. Patch 0031 extends the second layer.
+0029 and 0030. Patches 0031 and 0032 extend the second layer.
 
 ## Low-level adaptation (0001-0028)
 
@@ -45,6 +45,7 @@ the guest-side execution-trap and hardware-state layers are integrated into
 | `0029-hosted-emuel2-exec.patch` | Wave 1: route execution-flow EL2 traps (WFI/WFE/WFET/WFIT and HVC/SMC) through `emuel2_*` loader calls, with the hosted SMCCC frame ABI and strict executable-section trap audit |
 | `0030-hosted-emuel2-state.patch` | Wave 2: integrated hardware-state layer (hosted time/timer, IRQ state ownership, GIC CPU-interface/feature state, debug/PMU-adjacent CPU state, MPAM) |
 | `0031-hosted-state-and-local-operations.patch` | Per-vCPU events, exception return gate, timed waits and local maintenance through Hosted ABI |
+| `0032-hosted-cycle-counter.patch` | Route ARM64 get_cycles through the existing Hosted counter when the native timer driver is absent |
 
 The old scattered patches 0006/0007/0008/0010/0011/0015/0033/0035/0040 are
 not present as separate files; their net state changes are contained in

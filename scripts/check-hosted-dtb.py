@@ -57,6 +57,7 @@ def check(dtb):
     expect("/", "compatible", "linux,hosted")
     expect("/", "#address-cells", [2])
     expect("/", "#size-cells", [2])
+    expect("/chosen", "rng-seed", [0] * 8)
     expect(memory, "device_type", "memory")
     expect(memory, "reg", [0, 0, 0, 0])
     expect("/cpus", "#address-cells", [1])

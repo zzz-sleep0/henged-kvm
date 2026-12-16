@@ -28,6 +28,12 @@ use the same ABI. A corrupt stack or mapping can still defeat handoff.
 
 The guest owns private page tables, guest memory, guest scheduler state, guest TLS and guest exception state. The host owns its current task, host page tables, host exception vectors, host per-CPU state, real IRQ/timer state and loader lifecycle.
 
+Each full boot, including reset, receives a fresh 32-byte /chosen/rng-seed
+in its private DTB. The loader rejects an uninitialized host RNG. Only the
+zero placeholder belongs in the hashed template. Linux consumes the seed
+during its normal early FDT scan. The hosted cycle counter separately
+provides timing samples and is never used as a substitute for this seed.
+
 The loader also owns a virtual-hardware presence ledger for memory, time,
 timer, console and irq. A populated guest starts with every facility present.
 The guest reads the ledger through HOSTED_CALL_VHW and uses facilities through

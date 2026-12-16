@@ -32,6 +32,9 @@ def test(template, dtb):
     check()
 
     cases = [
+        ('/chosen requires rng-seed', '-d', '/chosen', 'rng-seed'),
+        ('/chosen requires rng-seed', '-t x', '/chosen', 'rng-seed', '0'),
+        ('/chosen requires rng-seed', '-t x', '/chosen', 'rng-seed', *(['0'] * 7), '1'),
         ('/ requires compatible', '-t s', '/', 'compatible', 'invalid'),
         ('/ requires #address-cells', '-t x', '/', '#address-cells', '1'),
         ('/ requires #size-cells', '-t x', '/', '#size-cells', '1'),

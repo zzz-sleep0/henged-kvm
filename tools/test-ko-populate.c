@@ -76,6 +76,21 @@ static bool stopping(void)
 }
 
 #include "../loader/ko-hosted/control.h"
+static bool rng_ready;
+static unsigned int generations, cleared;
+#define rng_is_initialized() rng_ready
+
+static void get_random_bytes(void *buf, size_t size)
+{
+	memset(buf, ++generations, size);
+}
+
+static void memzero_explicit(void *buf, size_t size)
+{
+	memset(buf, 0, size);
+	cleared++;
+}
+
 #include "../loader/ko-hosted/populate.h"
 
 static unsigned char byte_at(const struct hosted_map *map, size_t pos)
@@ -115,6 +130,20 @@ int main(void)
 	stop_at = 0;
 	assert(!guest_populate(&map, &staged, GUEST_MIN_MIB, 4092));
 	assert(map.count == 40960);
+	staged.ram = map;
+	assert(guest_seed_boot(&staged, 4092, 80) == -EAGAIN);
+	rng_ready = true;
+	assert(guest_seed_boot(&staged, 4092, 4096) == -EBADMSG);
+	assert(guest_seed_boot(&staged, 4092, 4140) == -EBADMSG);
+	dtb[80] = 1;
+	assert(guest_seed_boot(&staged, 4092, 80) == -EBADMSG);
+	dtb[80] = 0;
+	for (i = 1; i <= 2; i++) {
+		assert(!guest_seed_boot(&staged, 4092, 80));
+		assert(cleared == i && generations == i);
+		for (size_t j = 80; j < 112; j++)
+			assert(!dtb[j] && byte_at(&map, GUEST_DTB_OFF + j) == i);
+	}
 	for (i = 0; i < sizeof(reg); i++) {
 		assert(!dtb[i + 4092]);
 		assert(byte_at(&map, GUEST_DTB_OFF + 4092 + i) == ((unsigned char *)reg)[i]);

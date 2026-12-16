@@ -7,6 +7,8 @@
 	model = "hosted-guest";
 
 	chosen {
+		/* Template only. The loader fills the private copy before entry. */
+		rng-seed = <0 0 0 0 0 0 0 0>;
 		bootargs = "nokaslr maxcpus=1 console=hvc0 oops=panic";
 	};
 

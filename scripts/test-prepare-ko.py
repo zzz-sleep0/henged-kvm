@@ -28,11 +28,16 @@ def check_offset(header, dtb):
     # Simulate the loader's in-place update, then look up the property by name.
     cells = ['11223344', '55667788', '12345678', '76543210']
     data[offset:offset + 16] = bytes.fromhex(''.join(cells))
+    seed = int(re.search(r'^#define HOSTED_DTB_SEED_OFFSET (\d+)U$', header.read_text(), re.M)[1])
+    data[seed:seed + 32] = bytes(range(32))
     patched = dtb.with_name('patched.dtb')
     patched.write_bytes(data)
     command = ['fdtget', '-t', 'x', patched, '/memory@0', 'reg']
     if subprocess.check_output(command, text=True).split() != cells:
         sys.exit('Offset does not identify /memory@0/reg')
+    command = ['fdtget', '-t', 'bu', patched, '/chosen', 'rng-seed']
+    if list(map(int, subprocess.check_output(command, text=True).split())) != list(range(32)):
+        sys.exit('Offset does not identify /chosen/rng-seed')
     return offset
 
 

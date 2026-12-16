@@ -1,0 +1,26 @@
+diff --git a/arch/arm64/include/asm/timex.h b/arch/arm64/include/asm/timex.h
+--- a/arch/arm64/include/asm/timex.h
++++ b/arch/arm64/include/asm/timex.h
+@@ -11,7 +11,22 @@
+  * Use the current timer as a cycle counter since this is what we use for
+  * the delay loop.
+  */
++#ifdef CONFIG_HOSTED
++#include <asm/hosted.h>
++
++/* The architected timer driver is absent. Sample the loader clock for
++ * timing jitter without granting the guest any physical timer access.
++ */
++static inline u64 hosted_get_cycles(void)
++{
++	s64 ticks = hosted_time_counter();
++
++	return ticks < 0 ? 0 : ticks;
++}
++#define get_cycles()	hosted_get_cycles()
++#else
+ #define get_cycles()	arch_timer_read_counter()
++#endif
+ 
+ #include <asm-generic/timex.h>
+ 

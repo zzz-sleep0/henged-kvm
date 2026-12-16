@@ -9,6 +9,7 @@
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/random.h>
 #include <linux/sizes.h>
 #include <linux/string.h>
 #include <linux/vmalloc.h>
@@ -406,6 +407,14 @@ static void preflight(struct work_struct *work)
 		bool probe_report = false;
 
 		for (;;) {
+			if (boot) {
+				rc = guest_seed_boot(&vm.files, HOSTED_DTB_REG_OFFSET,
+						     HOSTED_DTB_SEED_OFFSET);
+				if (rc) {
+					set_diagnostic("linux-boot", "guest.dtb", "seed-failed");
+					break;
+				}
+			}
 			set_diagnostic("linux-probe", NULL, "in-progress");
 			rc = hosted_linux_probe(&vm.vcpu,
 						op == OP_LINUX_DRY || op == OP_LINUX_BOOT_DRY,
