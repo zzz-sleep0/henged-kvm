@@ -2,8 +2,8 @@
 #ifndef HOSTED_CONTROL_H
 #define HOSTED_CONTROL_H
 
-#include "../../abi/hosted-memory.h"
-#include "force.h"
+#include "../../abi/hosted-uapi.h"
+#include "vm.h"
 #include "upload.h"
 
 /* The caller serializes these transitions with the same mutex as the worker. */
@@ -15,13 +15,8 @@ static const char * const operations[] = {
 	"irq-run"
 };
 
-struct guest_files {
-	struct guest_upload *upload;
-	const struct firmware *refs[GUEST_FILE_COUNT];
-	struct hosted_map ram;
-};
-
 struct preflight_state {
+	hosted_u64 sequence;
 	enum phase phase;
 	enum operation op;
 	unsigned int verified;
@@ -30,9 +25,8 @@ struct preflight_state {
 	char file[32];
 	char detail[32];
 	bool closing;
-	unsigned int force_reason;
+	struct hosted_vm *vm;
 	struct guest_upload *incoming;
-	struct guest_files staged;
 };
 
 static inline void drop_files(struct guest_files *set)
@@ -64,11 +58,13 @@ static inline int upload_chunk(struct preflight_state *s, struct file *writer,
 		return -ESHUTDOWN;
 	if (s->phase != IDLE && s->phase != DONE && s->phase != UPLOADING)
 		return -EBUSY;
-	if (s->staged.refs[0])
+	if (hosted_vm_state(s->vm) != HOSTED_VM_EMPTY)
 		return -EALREADY;
 	rc = append_upload(&s->incoming, writer, files, total, buf, pos, len);
 	if (rc)
 		return rc;
+	if (!pos)
+		s->sequence++;
 	s->op = OP_UPLOAD;
 	s->phase = UPLOADING;
 	s->rc = -EINPROGRESS;
@@ -89,22 +85,58 @@ static inline void take_upload(struct preflight_state *s, struct guest_files *pe
 	}
 }
 
-/* sysfs supplies a NUL-terminated buffer. Reject any embedded terminator. */
-static inline int submit(struct preflight_state *s, const char *buf, size_t count,
+/* A VMM may condition a write on the last observed control sequence.
+ * Legacy commands share this sequence. Never parse a truncated number.
+ */
+static inline int control_prefix(const struct preflight_state *s,
+				 const char **buf, size_t *count)
+{
+	const char *p = *buf;
+	hosted_u64 seq = 0;
+	const size_t prefix = sizeof(HOSTED_CONTROL_PREFIX) - 1;
+	size_t i = prefix;
+
+	if (s->closing)
+		return -ESHUTDOWN;
+	if (!*count || memchr(p, '\0', *count))
+		return -EINVAL;
+	if (*count < prefix || memcmp(p, HOSTED_CONTROL_PREFIX, prefix))
+		return 0;
+	while (i < *count && p[i] >= '0' && p[i] <= '9') {
+		unsigned int digit = p[i++] - '0';
+
+		if (seq > (~0ULL - digit) / 10)
+			return -EINVAL;
+		seq = seq * 10 + digit;
+	}
+	if (i == prefix || i + 1 >= *count || p[i] != ' ')
+		return -EINVAL;
+	if (seq != s->sequence)
+		return -ESTALE;
+	*buf += i + 1;
+	*count -= i + 1;
+	return 0;
+}
+
+static inline bool running_guest(const struct preflight_state *s)
+{
+	return s->phase == RUNNING && s->op == OP_LINUX_BOOT &&
+	       s->vm->vcpu.state == HOSTED_VCPU_RUNNING &&
+	       s->vm->vcpu.request == HOSTED_FORCE_NONE;
+}
+
+/* Called after control_prefix has validated the sysfs buffer. */
+static inline int submit(struct preflight_state *s, const char *buf,
 			 int (*enqueue)(void))
 {
 	enum operation op;
 	bool busy = s->phase != IDLE && s->phase != DONE;
 	int rc;
 
-	if (s->closing)
-		return -ESHUTDOWN;
-	if (!count || memchr(buf, '\0', count))
-		return -EINVAL;
 	if (sysfs_streq(buf, "stop") || sysfs_streq(buf, "linux stop")) {
-		if (!busy)
+		if (!busy || s->phase == STOPPING)
 			return -EALREADY;
-		if (s->force_reason != HOSTED_FORCE_NONE)
+		if (s->vm->vcpu.request != HOSTED_FORCE_NONE)
 			return -EALREADY;
 		if (s->phase == UPLOADING) {
 			discard_upload(s->incoming);
@@ -114,7 +146,9 @@ static inline int submit(struct preflight_state *s, const char *buf, size_t coun
 			return 0;
 		}
 		s->phase = STOPPING;
-		s->force_reason = HOSTED_FORCE_STOP;
+		if (s->op == OP_RUN || s->op == OP_IRQ_RUN ||
+		    s->op == OP_LINUX_RUN || s->op == OP_LINUX_BOOT)
+			s->vm->vcpu.request = HOSTED_FORCE_STOP;
 		return 0;
 	}
 	if (sysfs_streq(buf, "irq run")) {
@@ -147,27 +181,27 @@ static inline int submit(struct preflight_state *s, const char *buf, size_t coun
 		return -EBUSY;
 	}
 	if (op == OP_RELEASE) {
-		if (!s->staged.refs[0] && !s->incoming)
+		if (hosted_vm_state(s->vm) == HOSTED_VM_EMPTY && !s->incoming)
 			return -EALREADY;
 		discard_upload(s->incoming);
 		s->incoming = NULL;
-		drop_files(&s->staged);
+		drop_files(&s->vm->files);
 		s->phase = DONE;
 		s->rc = 0;
 	} else {
 		/* A second request could pick up the same cached firmware. */
 		if (op == OP_POPULATE) {
-			if (!s->staged.refs[0])
+			if (hosted_vm_state(s->vm) == HOSTED_VM_EMPTY)
 				return -ENODATA;
-			if (s->staged.ram.count)
+			if (hosted_vm_state(s->vm) == HOSTED_VM_READY)
 				return -EALREADY;
 		} else if (op == OP_LINUX_DRY || op == OP_LINUX_RUN ||
 			   op == OP_LINUX_BOOT_DRY || op == OP_LINUX_BOOT) {
-			if (!s->staged.refs[0] || !s->staged.ram.count)
+			if (hosted_vm_state(s->vm) != HOSTED_VM_READY)
 				return -ENODATA;
 		} else if (op != OP_CHECK && op != OP_DRY && op != OP_RUN &&
 			   op != OP_IRQ_RUN &&
-			   s->staged.refs[0]) {
+			   hosted_vm_state(s->vm) != HOSTED_VM_EMPTY) {
 			return -EALREADY;
 		}
 		rc = enqueue();
@@ -179,6 +213,22 @@ static inline int submit(struct preflight_state *s, const char *buf, size_t coun
 	s->op = op;
 	s->verified = 0;
 	return 0;
+}
+
+/* Check, dispatch and advance the sequence in one critical section. */
+static inline int control_write(struct preflight_state *s, const char *buf, size_t len,
+				int (*force)(const char *, size_t), int (*enqueue)(void))
+{
+	int rc = control_prefix(s, &buf, &len);
+
+	if (rc)
+		return rc;
+	rc = force ? force(buf, len) : -ENOENT;
+	if (rc == -ENOENT)
+		rc = submit(s, buf, enqueue);
+	if (!rc)
+		s->sequence++;
+	return rc;
 }
 
 /* Move all references together, or dispose of every partial acquisition. */
@@ -194,13 +244,13 @@ static inline void finish(struct preflight_state *s, struct guest_files *pending
 				rc = -ENODATA;
 	}
 	if (!rc && s->op == OP_STAGE) {
-		s->staged = *pending;
+		s->vm->files = *pending;
 		*pending = (struct guest_files){};
 	} else {
 		if (!rc && s->op == OP_POPULATE) {
 			if (hosted_map_valid(&pending->ram) &&
 			    pending->ram.count == pending->ram.capacity) {
-				s->staged.ram = pending->ram;
+				s->vm->files.ram = pending->ram;
 				pending->ram = (struct hosted_map){};
 			} else {
 				rc = -ENODATA;
@@ -210,7 +260,7 @@ static inline void finish(struct preflight_state *s, struct guest_files *pending
 	}
 	s->rc = rc;
 	s->phase = DONE;
-	s->force_reason = HOSTED_FORCE_NONE;
+	s->vm->vcpu.request = HOSTED_FORCE_NONE;
 }
 
 #endif

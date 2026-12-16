@@ -108,12 +108,25 @@
 	.equ HOST_FPSIMD_SAVED, 504
 	.equ HOST_PAN, 512
 	.equ GUEST_PAN, 520
-	.equ HOST_ICC_SRE, 528
-	.equ GUEST_ICC_SRE, 536
+	.equ HOST_CNTKCTL_EL1, 528
+	.equ GUEST_CNTKCTL_EL1, 536
 	.equ HOST_DIT, 544
 	.equ GUEST_DIT, 552
 	.equ HOST_SSBS, 560
 	.equ GUEST_SSBS, 568
+	.equ HOST_CSSELR_EL1, 576
+	.equ GUEST_CSSELR_EL1, 584
+	.equ HOST_CONTEXTIDR_EL1, 592
+	.equ GUEST_CONTEXTIDR_EL1, 600
+	.equ HOST_PAR_EL1, 608
+	.equ GUEST_PAR_EL1, 616
+	.equ HOST_AFSR0_EL1, 624
+	.equ GUEST_AFSR0_EL1, 632
+	.equ HOST_AFSR1_EL1, 640
+	.equ GUEST_AFSR1_EL1, 648
+	.equ HOST_AMAIR_EL1, 656
+	.equ GUEST_AMAIR_EL1, 664
+	.equ EVENT_HINT, 672
 	.equ HOSTED_CALL_HOST_IRQ, 27
 
 	/* x19-x30: six pairs; keep the host stack 16-byte aligned. */
@@ -161,12 +174,24 @@
 	str	x10, [x9, #\world\()_MAIR_EL1]
 	mrs	x10, S3_0_C4_C2_3
 	str	x10, [x9, #\world\()_PAN]
-	mrs	x10, S3_0_C12_C12_5
-	str	x10, [x9, #\world\()_ICC_SRE]
+	mrs	x10, cntkctl_el1
+	str	x10, [x9, #\world\()_CNTKCTL_EL1]
 	mrs	x10, S3_3_C4_C2_5
 	str	x10, [x9, #\world\()_DIT]
 	mrs	x10, S3_3_C4_C2_6
 	str	x10, [x9, #\world\()_SSBS]
+	mrs	x10, csselr_el1
+	str	x10, [x9, #\world\()_CSSELR_EL1]
+	mrs	x10, contextidr_el1
+	str	x10, [x9, #\world\()_CONTEXTIDR_EL1]
+	mrs	x10, par_el1
+	str	x10, [x9, #\world\()_PAR_EL1]
+	mrs	x10, afsr0_el1
+	str	x10, [x9, #\world\()_AFSR0_EL1]
+	mrs	x10, afsr1_el1
+	str	x10, [x9, #\world\()_AFSR1_EL1]
+	mrs	x10, amair_el1
+	str	x10, [x9, #\world\()_AMAIR_EL1]
 	.endm
 
 	.macro load_el1 world
@@ -204,12 +229,24 @@
 9:
 	ldr	x10, [x9, #\world\()_PAN]
 	msr	S3_0_C4_C2_3, x10
-	ldr	x10, [x9, #\world\()_ICC_SRE]
-	msr	S3_0_C12_C12_5, x10
+	ldr	x10, [x9, #\world\()_CNTKCTL_EL1]
+	msr	cntkctl_el1, x10
 	ldr	x10, [x9, #\world\()_DIT]
 	msr	S3_3_C4_C2_5, x10
 	ldr	x10, [x9, #\world\()_SSBS]
 	msr	S3_3_C4_C2_6, x10
+	ldr	x10, [x9, #\world\()_CSSELR_EL1]
+	msr	csselr_el1, x10
+	ldr	x10, [x9, #\world\()_CONTEXTIDR_EL1]
+	msr	contextidr_el1, x10
+	ldr	x10, [x9, #\world\()_PAR_EL1]
+	msr	par_el1, x10
+	ldr	x10, [x9, #\world\()_AFSR0_EL1]
+	msr	afsr0_el1, x10
+	ldr	x10, [x9, #\world\()_AFSR1_EL1]
+	msr	afsr1_el1, x10
+	ldr	x10, [x9, #\world\()_AMAIR_EL1]
+	msr	amair_el1, x10
 	.endm
 
 switch_blob_start:
@@ -261,9 +298,7 @@ switch_guest_call:
 	ldr	x10, [x9, #IN_PROBE]
 	cbnz	x10, .Lguest_fpsimd_save_done
 	mrs	x10, cpacr_el1
-	and	x10, x10, #0x300000
-	cmp	x10, #0x300000
-	b.ne	.Lguest_fpsimd_save_done
+	tbz	x10, #20, .Lguest_fpsimd_save_done
 	ldr	x12, [x9, #FPSIMD_SAVE_PTR]
 	cbz	x12, .Lguest_fpsimd_save_done
 	bl	.Lhosted_fpsimd_save
@@ -305,9 +340,7 @@ switch_guest_call:
 	ldr	x10, [x9, #IN_PROBE]
 	cbnz	x10, .Lhosted_host_fpsimd_load_done
 	mrs	x10, cpacr_el1
-	and	x10, x10, #0x300000
-	cmp	x10, #0x300000
-	b.ne	.Lhosted_host_fpsimd_load_done
+	tbz	x10, #20, .Lhosted_host_fpsimd_load_done
 	ldr	x12, [x9, #HOST_FPSIMD_SAVE_PTR]
 	cbz	x12, .Lhosted_host_fpsimd_load_done
 	ldr	x10, [x9, #HOST_FPSIMD_SAVED]
@@ -326,17 +359,16 @@ switch_guest_call:
 	cbnz	x10, 2f
 	/* back to the guest: its TTBR, vectors, platform/TLS state and SP */
 	/* A sleeping worker may now borrow a different mm or ASID. */
-	save_el1 HOST
+	bl	.Lsave_host_el1
 	mrs	x10, ttbr1_el1
 	str	x10, [x9, #HOST_TTBR]
 	dsb	sy
-	/* Preserve the host FPSIMD state before loading the guest's. */
+	/* FPEN[0] permits EL1 use even when EL0 still traps. */
+	str	xzr, [x9, #HOST_FPSIMD_SAVED]
 	ldr	x10, [x9, #IN_PROBE]
 	cbnz	x10, .Lhosted_host_fpsimd_save_done
 	mrs	x10, cpacr_el1
-	and	x10, x10, #0x300000
-	cmp	x10, #0x300000
-	b.ne	.Lhosted_host_fpsimd_save_done
+	tbz	x10, #20, .Lhosted_host_fpsimd_save_done
 	ldr	x12, [x9, #HOST_FPSIMD_SAVE_PTR]
 	cbz	x12, .Lhosted_host_fpsimd_save_done
 	bl	.Lhosted_fpsimd_save
@@ -432,7 +464,7 @@ switch_host_enter:
 	mrs	x10, daif
 	msr	daifset, #0xf
 	str	x10, [x9, #HOST_DAIF]
-	save_el1 HOST
+	bl	.Lsave_host_el1
 	mrs	x10, ttbr1_el1
 	str	x10, [x9, #HOST_TTBR]
 	mrs	x10, vbar_el1
@@ -511,9 +543,7 @@ switch_host_enter:
 	ldr	x10, [x9, #HOST_CPACR_EL1]
 	msr	cpacr_el1, x10
 	isb
-	and	x11, x10, #0x300000
-	cmp	x11, #0x300000
-	b.ne	.Lhosted_initial_fpsimd_save_done
+	tbz	x10, #20, .Lhosted_initial_fpsimd_save_done
 	ldr	x12, [x9, #HOST_FPSIMD_SAVE_PTR]
 	cbz	x12, .Lhosted_initial_fpsimd_save_done
 	bl	.Lhosted_fpsimd_save
@@ -536,12 +566,16 @@ switch_host_enter:
 	/* Initial guest PSTATE: no privileged user access override. */
 	str	xzr, [x9, #GUEST_PAN]
 	msr	S3_0_C4_C2_3, xzr
-	/* Do not let the probe's host GIC SRE value become an uninitialised
-	 * guest world value.  The guest never owns a GIC, but the switch state
-	 * still carries ICC_SRE_EL1 explicitly. */
-	ldr	x10, [x9, #HOST_ICC_SRE]
-	str	x10, [x9, #GUEST_ICC_SRE]
-	msr	S3_0_C12_C12_5, x10
+	/* Start with private EL1 state and trap EL0 counter access to the
+	 * guest kernel. ICC_SRE_EL1 and all physical GIC state stay host-only.
+	 */
+	msr	cntkctl_el1, xzr
+	msr	csselr_el1, xzr
+	msr	contextidr_el1, xzr
+	msr	par_el1, xzr
+	msr	afsr0_el1, xzr
+	msr	afsr1_el1, xzr
+	msr	amair_el1, xzr
 	/* Initial guest speculation/timing controls: do not inherit host policy. */
 	str	xzr, [x9, #GUEST_DIT]
 	str	xzr, [x9, #GUEST_SSBS]
@@ -563,6 +597,11 @@ switch_host_enter:
 	dsb	sy
 	isb
 	br	x10
+
+/* Both callers have already spilled their return address. */
+.Lsave_host_el1:
+	save_el1 HOST
+	ret
 
 /* Generic FPSIMD save/load helpers.  x12 points at the 0x210-byte
  * save area; x10/x11 are scratch and x30 is the normal call link. */

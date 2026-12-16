@@ -68,3 +68,27 @@ pages = (end - start) // page
 require(pages >= required, f"early page table budget too small ({pages} pages, need {required})")
 print(f"Image {size} bytes, extent {extent}, entry +{entry:#x}, root +{root:#x}, "
       f"early page tables {pages} pages (need {required})")
+
+# The loader masks physical IRQs across the ELR/SPSR commit. Only restore
+# the final register pairs, LR and SP before ERET in the supported profile.
+returns = {"ret_to_kernel", "ret_to_user"}
+image = args.image.read_bytes()
+for line in args.map.read_text().splitlines():
+    parts = line.split()
+    if len(parts) != 3 or parts[2] not in returns:
+        continue
+    start = int(parts[0], 16) - base
+    require(0 <= start <= len(image) - 256, "invalid exception return address")
+    words = struct.unpack_from("<64I", image, start)
+    gate = (0x91400BDE, 0x910403DE, 0xD63F03C0)  # +0x2000, +0x100, BLR x30
+    end = words.index(0xD69F03E0) if 0xD69F03E0 in words else 0
+    nops = 2 if parts[2] == "ret_to_user" else 1
+    tail = gate + (0xA94A57F4, 0xA94B5FF6, 0xF9407BFE)
+    pos = end - nops - 1
+    require(pos >= len(tail) and words[pos-len(tail):pos] == tail and
+            words[pos] & 0xFFC003FF == 0x910003FF and
+            words[pos+1:end] == (0xD503201F,) * nops,
+            f"unverified IRQ-masked return path in {parts[2]}")
+    returns.remove(parts[2])
+require(not returns, f"missing exception return symbols {returns}")
+print("Verified EL0 and EL1 return gates and fixed tails")

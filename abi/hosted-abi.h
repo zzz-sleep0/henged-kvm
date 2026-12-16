@@ -35,7 +35,7 @@
  * The entry is page aligned, sits at offset 0 of the loader's 4-page shared
  * blob (mapped at the same VA->PA in both page tables), and is passed to the
  * guest in x2 at __hosted_entry.  Calls are synchronous, never nested, and
- * only IDLE and YIELD may sleep, on the pinned host worker stack.
+ * waits and yields run on the pinned host worker stack.
  *
  * Ledger
  * ------
@@ -80,7 +80,13 @@
 #define HOSTED_CALL_EMUEL2_WFE		30	/* guest executed WFE           */
 #define HOSTED_CALL_EMUEL2_WFI		31	/* guest executed WFI           */
 #define HOSTED_CALL_EMUEL2_SMCCC	32	/* arg0 = guest VA of smccc frame */
-#define HOSTED_CALL_LAST		33
+/* WFE/WFI take an absolute counter deadline in arg0 if arg1 == 1. */
+#define HOSTED_CALL_EVENT_POLL		33	/* arg0 = logical IRQ enabled */
+#define HOSTED_CALL_EVENT_EOI		34	/* arg0 = completed event bit */
+#define HOSTED_CALL_TLBI		35	/* one vCPU, full local invalidation */
+#define HOSTED_CALL_ICACHE		36	/* local instruction cache */
+#define HOSTED_CALL_SEV			37	/* set virtual event latch */
+#define HOSTED_CALL_LAST		38
 
 /* HOSTED_CALL_EMUEL2_SMCCC frame kind and version values. */
 #define HOSTED_EMUEL2_SMCCC_HVC		0
@@ -123,7 +129,12 @@
 #define HOSTED_TIME_REALTIME	1
 #define HOSTED_TIME_FREQ	2
 
-/* TIMER replaces the single deadline. IDLE consumes a due event once. */
+/* Read-only hint relative to hosted_hc_va. Only IDLE/POLL can claim it. */
+#define HOSTED_EVENT_HINT_OFF	0x1ea0
+/* Loader return gate at hc_va + 2 pages + 0x100. x21=PC, x22=PSTATE. */
+#define HOSTED_RETURN_PAGE	0x2000
+#define HOSTED_RETURN_OFFSET	0x100
+/* TIMER replaces the deadline and unclaimed event. EOI retires a claim. */
 #define HOSTED_TIMER_MAX_NS	0x7fffffffUL
 #define HOSTED_EVENT_TIMER	1
 /* TRACE may return this event bit for a loader-requested no-hostcall spin. */

@@ -5,8 +5,8 @@
 KVM/arm64 relies on EL2 traps (WFx, HVC/SMC, sysreg traps, stage-2 aborts).
 This guest runs beside the host at EL1, so those operations cannot remain raw
 in the guest text.  This audit is intentionally offline and deterministic:
-it scans the linked Image against System.map and reports every WFI/WFE and
-HVC/SMC occurrence with its enclosing symbol.
+it scans the linked Image against System.map and reports execution traps and
+broadcast operations with its enclosing symbol.
 """
 import argparse
 import bisect
@@ -19,8 +19,10 @@ from pathlib import Path
 # AArch64 fixed-word instructions.
 WFI = 0xD503207F
 WFE = 0xD503205F
-WFIT = 0xD50321FF
-WFET = 0xD50321DF
+WFIT = 0xD5031020
+WFET = 0xD5031000
+SEV = 0xD503209F
+IC_IALLUIS = 0xD508711F
 
 
 def is_hvc(word):
@@ -29,6 +31,30 @@ def is_hvc(word):
 
 def is_smc(word):
     return (word & 0xFFE0001F) == 0xD4000003
+
+
+def classify(word):
+    if word == WFI:
+        return "wfi"
+    if word == WFE:
+        return "wfe"
+    if word & 0xFFFFFFE0 == WFIT:
+        return "wfit"
+    if word & 0xFFFFFFE0 == WFET:
+        return "wfet"
+    if word == SEV:
+        return "sev"
+    if word == IC_IALLUIS:
+        return "ic-ialluis"
+    # EL1 TLBI uses CRn=8. CRm 0..3 encode outer/inner-shareable
+    # operations, including the range forms. Permit local maintenance.
+    if word & 0xFFFFFC00 == 0xD5088000:
+        return "tlbi-broadcast"
+    if is_hvc(word):
+        return "hvc"
+    if is_smc(word):
+        return "smc"
+    return None
 
 
 def load_symbols(path):
@@ -122,19 +148,7 @@ def main():
         scanned += hi - lo
         for offset in range(lo, hi - 3, 4):
             word = struct.unpack_from("<I", data, offset)[0]
-            op = None
-            if word == WFI:
-                op = "wfi"
-            elif word == WFE:
-                op = "wfe"
-            elif word == WFIT:
-                op = "wfit"
-            elif word == WFET:
-                op = "wfet"
-            elif is_hvc(word):
-                op = "hvc"
-            elif is_smc(word):
-                op = "smc"
+            op = classify(word)
             if op is None:
                 continue
             name = enclosing(symbols, addresses, text + offset)
@@ -144,7 +158,7 @@ def main():
 
     print(f"scanned {scanned} executable bytes in {len(merged)} ranges: "
           f"{total} raw pseudo-EL2 instructions")
-    for op in ("wfi", "wfe", "wfit", "wfet", "hvc", "smc"):
+    for op in sorted(counts):
         if counts[op]:
             print(f"  {op}: {counts[op]}")
     print("by symbol:")

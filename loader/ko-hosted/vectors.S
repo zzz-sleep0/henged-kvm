@@ -1,4 +1,6 @@
 /* guest exception vectors: 16 slots x 128 bytes, copied to shared page +0x800 */
+#include "../../abi/hosted-abi.h"
+
 	.section .text
 	.global vec_blob_start
 	.global vec_blob_end
@@ -151,4 +153,19 @@ irq_stub_blob_start:
 	.balign	8
 irq_stub_call_ptr:
 	.quad	0
+	/* Fixed, non-sleeping second entry on the IRQ page. An IRQ taken
+	 * between programming ELR and ERET would destroy the return frame.
+	 * Keep the mask across RET and the last guest register loads only.
+	 * The saved logical I bit never controls physical IRQ delivery.
+	 */
+	.org irq_stub_blob_start + HOSTED_RETURN_OFFSET
+	.global hosted_return_gate
+hosted_return_gate:
+	bic	x22, x22, #HOSTED_PSR_I_BIT
+	orr	x22, x22, #HOSTED_PSR_A_BIT
+	orr	x22, x22, #HOSTED_PSR_F_BIT
+	msr	daifset, #2
+	msr	elr_el1, x21
+	msr	spsr_el1, x22
+	ret
 irq_stub_blob_end:

@@ -1,13 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/*
- * KO-side EL1 probe runtime.
- *
- * This is deliberately the smallest switch: four private shared pages, one
- * private empty TTBR0 root and a hand-built TTBR1 tree for the shared stub.
- * The guest program only performs HELLO and EXIT calls.  No Linux image is
- * mapped yet, so this can validate state save/restore, hostcall delivery and
- * the __nocfi/KallRecon path without touching the guest kernel.
- */
+/* ARM64 execution and hostcall dispatch for probes and the Linux vCPU. */
 #include <linux/compiler_types.h>
 #include <linux/delay.h>
 #include <linux/errno.h>
@@ -26,7 +18,7 @@
 #include <asm/sysreg.h>
 
 #include "hosted-abi.h"
-#include "force.h"
+#include "vm.h"
 #include "ledger.h"
 #include "rootfs.h"
 #include "runtime.h"
@@ -38,14 +30,12 @@
 #define PROBE_GUEST_IMAGE_OFF (2ULL << 20)
 
 #define PROBE_PAGE_SIZE 4096UL
-#define PROBE_SHARED_PAGES 4U
 /* Reserved in shared page 1 above the probe program and console message. */
 #define PROBE_FPSIMD_OFF 0x1800UL
 #define PROBE_HOST_FPSIMD_OFF 0x1400UL
 #define PROBE_SDATA_OFF 0x1c00UL
 #define PROBE_FPSIMD_SIZE 0x210UL
 #define PROBE_MAX_TABLES 32U
-#define PROBE_IRQ_STUB_OFF 0x2000UL
 #define PROBE_PA_MASK 0x0000fffffffff000ULL
 #define PROBE_PTE_TABLE 0x3ULL
 #define PROBE_PTE_TYPE_PAGE 0x3ULL
@@ -126,27 +116,25 @@ struct sdata {
 	u64 host_fpsimd_saved;
 	u64 host_pan;
 	u64 guest_pan;
-	u64 host_icc_sre;
-	u64 guest_icc_sre;
+	u64 host_cntkctl_el1;
+	u64 guest_cntkctl_el1;
 	u64 host_dit;
 	u64 guest_dit;
 	u64 host_ssbs;
 	u64 guest_ssbs;
-};
-
-enum {
-	GUEST_EXIT_NONE,
-	GUEST_EXIT_REQUESTED,
-	GUEST_EXIT_FAULT,
-	GUEST_EXIT_REJECTED,
-	GUEST_EXIT_FAILED,
-	GUEST_EXIT_RESET,
-	GUEST_EXIT_STOPPED,
-	GUEST_EXIT_CHECKPOINT,
-	GUEST_EXIT_PREEMPTED,
-	GUEST_EXIT_FORCED_RESET,
-	GUEST_EXIT_REVOKED,
-	GUEST_EXIT_VBAR,
+	u64 host_csselr_el1;
+	u64 guest_csselr_el1;
+	u64 host_contextidr_el1;
+	u64 guest_contextidr_el1;
+	u64 host_par_el1;
+	u64 guest_par_el1;
+	u64 host_afsr0_el1;
+	u64 guest_afsr0_el1;
+	u64 host_afsr1_el1;
+	u64 guest_afsr1_el1;
+	u64 host_amair_el1;
+	u64 guest_amair_el1;
+	u64 event_hint;
 };
 
 static_assert(__builtin_offsetof(struct sdata, handler) == 88, "sdata handler");
@@ -169,10 +157,10 @@ static_assert(__builtin_offsetof(struct sdata, host_pan) == 512,
 	      "sdata host pan");
 static_assert(__builtin_offsetof(struct sdata, guest_pan) == 520,
 	      "sdata guest pan");
-static_assert(__builtin_offsetof(struct sdata, host_icc_sre) == 528,
-	      "sdata host icc sre");
-static_assert(__builtin_offsetof(struct sdata, guest_icc_sre) == 536,
-	      "sdata guest icc sre");
+static_assert(__builtin_offsetof(struct sdata, host_cntkctl_el1) == 528,
+	      "sdata host cntkctl");
+static_assert(__builtin_offsetof(struct sdata, guest_cntkctl_el1) == 536,
+	      "sdata guest cntkctl");
 static_assert(__builtin_offsetof(struct sdata, host_dit) == 544,
 	      "sdata host dit");
 static_assert(__builtin_offsetof(struct sdata, guest_dit) == 552,
@@ -181,7 +169,11 @@ static_assert(__builtin_offsetof(struct sdata, host_ssbs) == 560,
 	      "sdata host ssbs");
 static_assert(__builtin_offsetof(struct sdata, guest_ssbs) == 568,
 	      "sdata guest ssbs");
-static_assert(sizeof(struct sdata) == 576, "sdata size");
+static_assert(sizeof(struct sdata) == 680, "sdata size");
+static_assert(PROBE_SDATA_OFF + __builtin_offsetof(struct sdata, event_hint) ==
+	      HOSTED_EVENT_HINT_OFF, "event hint ABI");
+static_assert(PROBE_SDATA_OFF + sizeof(struct sdata) <= HOSTED_RETURN_PAGE,
+	      "switch data must fit in shared page 1");
 
 extern char switch_blob_start[], switch_blob_end[];
 extern char switch_sdata_ptr[], switch_host_enter[], switch_guest_call[];
@@ -199,91 +191,16 @@ struct probe_alloc {
 	struct sdata *sd;
 };
 
-struct linux_boot_ctx {
-	bool active;
-	const struct hosted_map *ram;
-	u64 text_va;
-	u64 image_gpa;
-	u64 image_size;
-	u64 entry_va;
-	u64 map_va;
-	u64 fdt_va;
-	u64 fdt_gpa;
-	u64 fdt_size;
-	u64 hc_va;
-	u64 shared_hpa[PROBE_SHARED_PAGES];
-	bool vbar_seen;
-};
-
-static struct linux_boot_ctx boot_ctx;
-
-static char probe_detail[32] = "unknown";
-static bool probe_ping_seen;
-static u64 probe_progress;
-static u64 host_irq_count;
-static bool trace1_seen;
-static u64 guest_masked_calls;
-static u64 last_guest_daif;
-static bool host_irq_vector_logged;
-static bool guest_irq_path_logged;
 #define HOSTED_IRQ_VECTOR_MAGIC 0x51a7ULL
-static u64 guest_fp_saved_calls;
-static u64 last_guest_cpacr;
-static bool last_fpsimd_saved;
-static bool host_after_exec;
-static unsigned int host_after_exec_irq_logs;
-static unsigned int host_after_exec_idle_logs;
-static u64 counter_hz, timer_deadline;
-static bool timer_armed;
 
-u64 hosted_guest_progress(void)
-{
-	return READ_ONCE(probe_progress);
-}
+/* switch.S supplies only sdata. One synchronous switch on CPU0 owns this
+ * binding until control returns. Never put a kernel pointer in guest RAM.
+ */
+static struct hosted_vcpu *active_vcpu;
 
-u32 hosted_guest_trace1_seen(void)
+static void set_probe_detail(struct hosted_vcpu *vcpu, const char *detail)
 {
-	return READ_ONCE(trace1_seen);
-}
-
-u64 hosted_host_irq_count(void)
-{
-	return READ_ONCE(host_irq_count);
-}
-
-u64 hosted_guest_masked_calls(void)
-{
-	return READ_ONCE(guest_masked_calls);
-}
-
-u64 hosted_last_guest_daif(void)
-{
-	return READ_ONCE(last_guest_daif);
-}
-
-u64 hosted_guest_fp_saved_calls(void)
-{
-	return READ_ONCE(guest_fp_saved_calls);
-}
-
-u64 hosted_last_guest_cpacr(void)
-{
-	return READ_ONCE(last_guest_cpacr);
-}
-
-u32 hosted_last_fpsimd_saved(void)
-{
-	return READ_ONCE(last_fpsimd_saved);
-}
-
-static void set_probe_detail(const char *detail)
-{
-	strscpy(probe_detail, detail, sizeof(probe_detail));
-}
-
-const char *hosted_probe_detail(void)
-{
-	return probe_detail;
+	strscpy(vcpu->detail, detail, sizeof(vcpu->detail));
 }
 
 static u64 hosted_counter(void)
@@ -294,13 +211,13 @@ static u64 hosted_counter(void)
 	return ticks;
 }
 
-static u64 hosted_clock_read(u64 which)
+static u64 hosted_clock_read(struct hosted_vcpu *vcpu, u64 which)
 {
 	switch (which) {
 	case HOSTED_TIME_COUNTER:
 		return hosted_counter();
 	case HOSTED_TIME_FREQ:
-		return counter_hz;
+		return vcpu->arch.events.hz;
 	case HOSTED_TIME_REALTIME:
 		return HOSTED_ENOSYS;
 	default:
@@ -308,50 +225,23 @@ static u64 hosted_clock_read(u64 which)
 	}
 }
 
-static long hosted_arm_timer(u64 ns)
+static long hosted_idle_host(struct hosted_vcpu *vcpu, struct sdata *sd,
+			     u64 max_ns, bool claim, bool timed, u64 deadline)
 {
-	if (!counter_hz || counter_hz > 0xffffffffULL || ns > HOSTED_TIMER_MAX_NS)
-		return HOSTED_ERANGE;
-	timer_armed = ns != 0;
-	if (timer_armed)
-		timer_deadline = hosted_counter() +
-			(ns * counter_hz + 999999999ULL) / 1000000000ULL;
-	return HOSTED_OK;
-}
+	struct hosted_events *ev = &vcpu->arch.events;
+	u64 ns;
 
-static long hosted_idle_host(struct sdata *sd, u64 max_ns, bool poll_timer)
-{
-	u64 ms;
-
-	if (!counter_hz || (sd->host_daif & (1UL << 7)))
+	if (!ev->hz || (sd->host_daif & HOSTED_PSR_I_BIT))
 		return HOSTED_EBUSY;
-	if (!max_ns || max_ns > 20000000ULL)
-		max_ns = 20000000ULL;
-	if (poll_timer && timer_armed) {
-		s64 ticks = (s64)(timer_deadline - hosted_counter());
-		u64 ns;
-
-		if (ticks <= 0)
-			goto deliver;
-		ns = ((u64)ticks * 1000000000ULL + counter_hz - 1) / counter_hz;
-		if (ns < max_ns)
-			max_ns = ns;
-	}
-	ms = (max_ns + 999999ULL) / 1000000ULL;
-	if (!ms)
-		ms = 1;
-	asm volatile("msr daif, %0\n\tisb" :: "r"(sd->host_daif) : "memory");
-	msleep(ms);
-	asm volatile("msr daifset, #0xf\n\tisb" ::: "memory");
-	if (!poll_timer || !timer_armed ||
-	    (s64)(timer_deadline - hosted_counter()) > 0)
-		return HOSTED_OK;
-deliver:
-	timer_armed = false;
-	return HOSTED_EVENT_TIMER;
+	/* switch.S has already restored the host DAIF and stack. */
+	ns = hosted_wait_ns(ev, hosted_counter(), max_ns, timed, deadline);
+	if (ns)
+		msleep((ns + 999999ULL) / 1000000ULL);
+	hosted_events_update(ev, hosted_counter());
+	return claim ? hosted_events_claim(ev, 1) : HOSTED_OK;
 }
 
-static void hosted_serve_physical_irq(void)
+static void hosted_serve_physical_irq(struct hosted_vcpu *vcpu)
 {
 	unsigned long flags;
 
@@ -362,11 +252,11 @@ static void hosted_serve_physical_irq(void)
 	local_irq_save(flags);
 	local_irq_enable();
 	isb();
-	host_irq_count++;
-	if (host_irq_count == 1)
+	vcpu->arch.host_irq_count++;
+	if (vcpu->arch.host_irq_count == 1)
 		pr_info("hosted: first physical host IRQ serviced\n");
-	else if (!(host_irq_count & 0x3ff))
-		pr_info("hosted: serviced %llu host IRQs\n", host_irq_count);
+	else if (!(vcpu->arch.host_irq_count & 0x3ff))
+		pr_info("hosted: serviced %llu host IRQs\n", vcpu->arch.host_irq_count);
 	/*
 	 * The guest is a host task while it runs.  A host timer/device IRQ is
 	 * also a host scheduling point: make room for the host scheduler and
@@ -572,9 +462,9 @@ static int probe_check_guest_map(const struct hosted_map *ram, u64 root_hpa,
 	return leaf == (expected_hpa & PROBE_PA_MASK) ? 0 : -EIO;
 }
 
-static int probe_validate_ttbr(u64 root_gpa, u64 *root_hpa)
+static int probe_validate_ttbr(struct hosted_vcpu *vcpu, u64 root_gpa, u64 *root_hpa)
 {
-	const struct linux_boot_ctx *ctx = &boot_ctx;
+	const struct linux_boot_ctx *ctx = &vcpu->arch.boot;
 	u64 root;
 	u64 off;
 	unsigned int i;
@@ -622,14 +512,14 @@ static int probe_validate_ttbr(u64 root_gpa, u64 *root_hpa)
 	return 0;
 }
 
-static long hosted_linux_set_ttbr(struct sdata *sd, u64 root_gpa)
+static long hosted_linux_set_ttbr(struct hosted_vcpu *vcpu, struct sdata *sd, u64 root_gpa)
 {
 	u64 root_hpa;
 	int rc;
 
-	if (!boot_ctx.active)
+	if (!vcpu->arch.boot.active)
 		return HOSTED_ENOSYS;
-	rc = probe_validate_ttbr(root_gpa, &root_hpa);
+	rc = probe_validate_ttbr(vcpu, root_gpa, &root_hpa);
 	if (rc) {
 		pr_err("hosted: guest TTBR %#llx rejected rc=%d\n", root_gpa, rc);
 		sd->exit_reason = GUEST_EXIT_REJECTED;
@@ -640,9 +530,12 @@ static long hosted_linux_set_ttbr(struct sdata *sd, u64 root_gpa)
 	return HOSTED_TTBR_ACK;
 }
 
-static void hosted_force_exit(struct sdata *sd)
+static bool hosted_force_exit(struct hosted_vcpu *vcpu, struct sdata *sd)
 {
-	unsigned int reason = hosted_force_reason();
+	enum hosted_force_reason reason = hosted_pending_request(vcpu);
+
+	if (reason == HOSTED_FORCE_NONE)
+		return false;
 
 	if (reason == HOSTED_FORCE_RESET) {
 		pr_info("hosted: forced reset at call=%llu\n", sd->call_id);
@@ -655,9 +548,10 @@ static void hosted_force_exit(struct sdata *sd)
 		sd->exit_reason = GUEST_EXIT_STOPPED;
 	}
 	sd->exit_flag = 1;
+	return true;
 }
 
-static bool hosted_vhw_call_denied(u64 call_id)
+static bool hosted_vhw_call_denied(struct hosted_vcpu *vcpu, u64 call_id)
 {
 	unsigned int dev;
 
@@ -665,9 +559,14 @@ static bool hosted_vhw_call_denied(u64 call_id)
 	case HOSTED_CALL_TIME:
 		dev = HOSTED_VHW_TIME;
 		break;
-	case HOSTED_CALL_TIMER:
 	case HOSTED_CALL_IDLE:
+	case HOSTED_CALL_EVENT_POLL:
+	case HOSTED_CALL_EVENT_EOI:
+		return hosted_vhw_is_revoked(&vcpu->vm->vhw, HOSTED_VHW_TIMER) ||
+		       hosted_vhw_is_revoked(&vcpu->vm->vhw, HOSTED_VHW_IRQ);
+	case HOSTED_CALL_TIMER:
 	case HOSTED_CALL_YIELD:
+	case HOSTED_CALL_EMUEL2_WFI:
 		dev = HOSTED_VHW_TIMER;
 		break;
 	case HOSTED_CALL_CONSOLE:
@@ -679,6 +578,8 @@ static bool hosted_vhw_call_denied(u64 call_id)
 	case HOSTED_CALL_IRQ_SET:
 		dev = HOSTED_VHW_IRQ;
 		break;
+	case HOSTED_CALL_TLBI:
+	case HOSTED_CALL_ICACHE:
 	case HOSTED_CALL_SET_TTBR:
 	case HOSTED_CALL_MEMORY:
 		dev = HOSTED_VHW_MEMORY;
@@ -686,7 +587,7 @@ static bool hosted_vhw_call_denied(u64 call_id)
 	default:
 		return false;
 	}
-	return hosted_vhw_is_revoked(dev);
+	return hosted_vhw_is_revoked(&vcpu->vm->vhw, dev);
 }
 
 /*
@@ -702,17 +603,6 @@ static bool hosted_vhw_call_denied(u64 call_id)
  * calls fail closed with SMCCC_RET_NOT_SUPPORTED instead of touching host
  * firmware.
  */
-static long emuel2_host_wfi(struct sdata *sd)
-{
-	/*
-	 * The guest currently reaches WFI only from panic/park paths and no
-	 * normal idle path.  Bound the wait so a park path cannot block the
-	 * host worker forever; the host scheduler still gets a scheduling
-	 * point and the loader remains responsive to a stop request.
-	 */
-	return hosted_idle_host(sd, 0, false);
-}
-
 /*
  * KVM traps WFE/WFI/HVC/SMC independently of the guest's logical IRQ mask,
  * so these emuel2 exits are valid with guest DAIF.I set.  The loader still
@@ -721,7 +611,7 @@ static long emuel2_host_wfi(struct sdata *sd)
 static bool hosted_emuel2_may_mask_irqs(u64 call_id)
 {
 	return call_id >= HOSTED_CALL_EMUEL2_WFE &&
-	       call_id < HOSTED_CALL_LAST;
+	       call_id <= HOSTED_CALL_EMUEL2_SMCCC;
 }
 
 static long emuel2_host_smccc(struct sdata *sd, u64 frame_va)
@@ -749,24 +639,26 @@ static long emuel2_host_smccc(struct sdata *sd, u64 frame_va)
 
 static void host_handler(struct sdata *sd)
 {
+	struct hosted_vcpu *vcpu = READ_ONCE(active_vcpu);
 	u64 a0 = sd->arg0, a1 = sd->arg1, a2 = sd->arg2;
+	struct hosted_events *ev = &vcpu->arch.events;
 	u64 daif = 0;
 
-	/* Guest physical DAIF is sampled before switch_guest_call masks it.
-	 * After TRACE 1 arms IRQ handoff, the only call allowed to arrive with
-	 * physical I still set is the IRQ vector's HOST_IRQ handoff. */
+	/* The IRQ handoff and emulated traps can arrive with DAIF.I set.
+	 * switch_guest_call samples physical DAIF before masking it.
+	 */
 	if (!sd->in_probe) {
 		daif = READ_ONCE(sd->guest_daif);
-		last_guest_daif = daif;
-		last_guest_cpacr = READ_ONCE(sd->guest_cpacr_el1);
-		last_fpsimd_saved = READ_ONCE(sd->fpsimd_saved) != 0;
-		if (last_fpsimd_saved)
-			guest_fp_saved_calls++;
+		vcpu->arch.last_guest_daif = daif;
+		vcpu->arch.last_guest_cpacr = READ_ONCE(sd->guest_cpacr_el1);
+		vcpu->arch.last_fpsimd_saved = READ_ONCE(sd->fpsimd_saved) != 0;
+		if (vcpu->arch.last_fpsimd_saved)
+			vcpu->arch.guest_fp_saved_calls++;
 		if (sd->guest_irq_enable &&
 		    sd->call_id != HOSTED_CALL_HOST_IRQ &&
 		    !hosted_emuel2_may_mask_irqs(sd->call_id) &&
 		    (daif & HOSTED_PSR_I_BIT)) {
-			u64 n = ++guest_masked_calls;
+			u64 n = ++vcpu->arch.guest_masked_calls;
 
 			if (n <= 16)
 				pr_err("hosted: guest IRQ masked at call=%llu arg=%#llx daif=%#llx lr=%#llx\n",
@@ -774,10 +666,8 @@ static void host_handler(struct sdata *sd)
 		}
 	}
 
-	if (hosted_stopping()) {
-		hosted_force_exit(sd);
+	if (hosted_force_exit(vcpu, sd))
 		return;
-	}
 	if (!sd->in_probe && sd->guest_vbar &&
 	    sd->guest_vbar_save != sd->guest_vbar) {
 		pr_err("hosted: guest VBAR changed from %#llx to %#llx\n",
@@ -786,40 +676,42 @@ static void host_handler(struct sdata *sd)
 		sd->exit_flag = 1;
 		return;
 	}
-	if (hosted_vhw_call_denied(sd->call_id)) {
+	if (hosted_vhw_call_denied(vcpu, sd->call_id)) {
 		sd->retval = HOSTED_EPERM;
 		goto after_switch;
 	}
+	if (ev->armed)
+		hosted_events_update(ev, hosted_counter());
 	sd->retval = HOSTED_OK;
 	switch (sd->call_id) {
 	case HOSTED_CALL_STAGE_OLD:
 	case HOSTED_CALL_STAGE:
-		probe_progress = a0;
+		vcpu->arch.probe_progress = a0;
 		pr_info("hosted: guest stage=%#llx\n", a0);
 		if (hosted_boot_checkpoint && a0 >= 0x100 &&
 		    a0 == hosted_boot_checkpoint)
 			sd->exit_reason = GUEST_EXIT_CHECKPOINT;
 		break;
 	case HOSTED_CALL_TRACE:
-		probe_progress = a0;
+		vcpu->arch.probe_progress = a0;
 		pr_info("hosted: guest trace=%llu\n", a0);
 		if (a0 == 0x208 || a0 == 0x210)
-			host_after_exec = true;
+			vcpu->arch.host_after_exec = true;
 		sd->retval = 0;
-		if (boot_ctx.active && a0 == 1)
-			trace1_seen = true;
-		if (boot_ctx.active && a0 == 1 && !boot_ctx.vbar_seen) {
-			boot_ctx.vbar_seen = true;
+		if (vcpu->arch.boot.active && a0 == 1)
+			vcpu->arch.trace1_seen = true;
+		if (vcpu->arch.boot.active && a0 == 1 && !vcpu->arch.boot.vbar_seen) {
+			vcpu->arch.boot.vbar_seen = true;
 			pr_info("hosted: guest VBAR remains loader-owned at %#llx\n",
 				sd->guest_vbar);
 		}
-		if (boot_ctx.active && a0 == 1)
+		if (vcpu->arch.boot.active && a0 == 1)
 			sd->guest_irq_enable = 1;
-		if (boot_ctx.active && a0 == 1 && hosted_guest_spin) {
+		if (vcpu->arch.boot.active && a0 == 1 && hosted_guest_spin) {
 			sd->retval = HOSTED_EVENT_SPIN;
 			pr_info("hosted: guest spin requested at trace=1\n");
 		}
-		if (boot_ctx.active && a0 == 1 && hosted_guest_vhw &&
+		if (vcpu->arch.boot.active && a0 == 1 && hosted_guest_vhw &&
 		    !hosted_guest_spin) {
 			sd->retval = HOSTED_EVENT_VHW;
 			pr_info("hosted: guest vhw test requested at trace=1\n");
@@ -829,35 +721,62 @@ static void host_handler(struct sdata *sd)
 		break;
 	case HOSTED_CALL_HELLO:
 		if (a0 == 0x4243 || a0 == 0x45)
-			probe_ping_seen = true;
+			vcpu->arch.probe_ping_seen = true;
 		sd->retval = 0x600d;
 		break;
 	case HOSTED_CALL_FAULT:
 		sd->exit_reason = GUEST_EXIT_FAULT;
 		break;
 	case HOSTED_CALL_SET_TTBR:
-		sd->retval = hosted_linux_set_ttbr(sd, a0);
+		sd->retval = hosted_linux_set_ttbr(vcpu, sd, a0);
 		break;
 	case HOSTED_CALL_IDLE:
-		if (host_after_exec && host_after_exec_idle_logs < 4) {
+		if (vcpu->arch.host_after_exec && vcpu->arch.host_after_exec_idle_logs < 4) {
 			pr_info("hosted: guest idle after exec max_ns=%#llx\n",
 				(unsigned long long)a0);
-			host_after_exec_idle_logs++;
+			vcpu->arch.host_after_exec_idle_logs++;
 		}
-		sd->retval = hosted_idle_host(sd, a0, true);
+		sd->retval = hosted_idle_host(vcpu, sd, a0, true, false, 0);
 		break;
 	case HOSTED_CALL_YIELD:
-		sd->retval = hosted_idle_host(sd, 1000000ULL, false);
+		sd->retval = hosted_idle_host(vcpu, sd, 1000000ULL, false, false, 0);
 		break;
 	case HOSTED_CALL_EMUEL2_WFE:
-		/* KVM: WFE is a yield hint, not a halt. */
-		pr_info_once("hosted: guest emuel2 WFE\n");
-		cond_resched();
+		if (a1 > 1 || a2)
+			sd->retval = HOSTED_EINVAL;
+		else if (!hosted_wfe_ready(ev, hosted_counter(), a1, a0))
+			cond_resched();
 		break;
 	case HOSTED_CALL_EMUEL2_WFI:
-		/* KVM: WFI waits for the next event/interrupt. */
-		pr_info_once("hosted: guest emuel2 WFI\n");
-		sd->retval = emuel2_host_wfi(sd);
+		if (a1 > 1 || a2)
+			sd->retval = HOSTED_EINVAL;
+		else
+			sd->retval = hosted_idle_host(vcpu, sd, 0, false, a1, a0);
+		break;
+	case HOSTED_CALL_SEV:
+		if (a0 || a1 || a2)
+			sd->retval = HOSTED_EINVAL;
+		else
+			ev->event_latch = true;
+		break;
+	case HOSTED_CALL_TLBI:
+		/* Both edges of switch.S invalidate the local EL1 TLB.
+		 * This covers the sole vCPU without an IS/OS broadcast.
+		 */
+		if (a0 || a1 || a2)
+			sd->retval = HOSTED_EINVAL;
+		break;
+	case HOSTED_CALL_ICACHE:
+		if (a0 || a1 || a2)
+			sd->retval = HOSTED_EINVAL;
+		else
+			asm volatile("dsb sy\n\tic iallu\n\tdsb sy\n\tisb" ::: "memory");
+		break;
+	case HOSTED_CALL_EVENT_POLL:
+		sd->retval = a1 || a2 ? HOSTED_EINVAL : hosted_events_claim(ev, a0);
+		break;
+	case HOSTED_CALL_EVENT_EOI:
+		sd->retval = a1 || a2 ? HOSTED_EINVAL : hosted_events_eoi(ev, a0);
 		break;
 	case HOSTED_CALL_EMUEL2_SMCCC:
 		pr_info_once("hosted: guest emuel2 SMCCC\n");
@@ -871,45 +790,46 @@ static void host_handler(struct sdata *sd)
 		sd->exit_reason = GUEST_EXIT_REQUESTED;
 		break;
 	case HOSTED_CALL_TIME:
-		sd->retval = hosted_clock_read(a0);
+		sd->retval = hosted_clock_read(vcpu, a0);
 		break;
 	case HOSTED_CALL_IRQ_SET:
-		if (a0 > 1)
+		if (a0 > 1 || a1 || a2)
 			sd->retval = HOSTED_EINVAL;
+		else
+			ev->irq_masked = !a0;
 		break;
 	case HOSTED_CALL_TIMER:
-		sd->retval = hosted_arm_timer(a0);
+		sd->retval = hosted_timer_arm(ev, hosted_counter(), a0);
 		break;
 	case HOSTED_CALL_RESET:
-		hosted_vhw_reset();
+		hosted_vhw_reset(&vcpu->vm->vhw);
 		sd->exit_reason = GUEST_EXIT_RESET;
 		break;
 	case HOSTED_CALL_FAIL:
 		sd->exit_reason = GUEST_EXIT_FAILED;
 		break;
 	case HOSTED_CALL_HOST_IRQ:
-		if (boot_ctx.active) {
-			if (!host_irq_vector_logged) {
+		if (vcpu->arch.boot.active) {
+			if (!vcpu->arch.host_irq_vector_logged) {
 				pr_info("hosted: loader irq daif host=%#llx guest=%#llx spsr=%#llx elr=%#llx\n",
 					(unsigned long long)sd->host_daif,
 					(unsigned long long)sd->guest_daif,
 					(unsigned long long)a0,
 					(unsigned long long)a1);
-				host_irq_vector_logged = true;
+				vcpu->arch.host_irq_vector_logged = true;
 			}
-			if (a2 != HOSTED_IRQ_VECTOR_MAGIC && !guest_irq_path_logged) {
+			if (a2 != HOSTED_IRQ_VECTOR_MAGIC && !vcpu->arch.guest_irq_path_logged) {
 				pr_err("hosted: physical IRQ used guest handoff path\n");
-				guest_irq_path_logged = true;
+				vcpu->arch.guest_irq_path_logged = true;
 			}
-			if (host_after_exec && host_after_exec_irq_logs < 8) {
+			if (vcpu->arch.host_after_exec && vcpu->arch.host_after_exec_irq_logs < 8) {
 				pr_info("hosted: guest irq spsr=%#llx elr=%#llx\n",
 					(unsigned long long)a0,
 					(unsigned long long)a1);
-				host_after_exec_irq_logs++;
+				vcpu->arch.host_after_exec_irq_logs++;
 			}
-			hosted_serve_physical_irq();
-			if (hosted_stopping())
-				hosted_force_exit(sd);
+			hosted_serve_physical_irq(vcpu);
+			hosted_force_exit(vcpu, sd);
 		} else {
 			pr_info("hosted: forced guest IRQ at elr=%#llx spsr=%#llx\n",
 				sd->guest_elr_el1, sd->guest_spsr_el1);
@@ -919,7 +839,7 @@ static void host_handler(struct sdata *sd)
 	case HOSTED_CALL_VHW:
 		if (a0 >= HOSTED_VHW_COUNT)
 			sd->retval = HOSTED_EINVAL;
-		else if (hosted_vhw_is_revoked(a0))
+		else if (hosted_vhw_is_revoked(&vcpu->vm->vhw, a0))
 			sd->retval = HOSTED_EPERM;
 		else
 			sd->retval = HOSTED_OK;
@@ -952,10 +872,10 @@ static void host_handler(struct sdata *sd)
 		break;
 	}
 	case HOSTED_CALL_BLOCK: {
-		const void *data = hosted_rootfs_data();
+		const void *data = hosted_rootfs_data(&vcpu->vm->rootfs);
 
 		if (a0 == HOSTED_BLOCK_QUERY) {
-			sd->retval = data ? hosted_rootfs_blocks() :
+			sd->retval = data ? hosted_rootfs_blocks(&vcpu->vm->rootfs) :
 					    (u64)HOSTED_ENOSYS;
 			break;
 		}
@@ -971,15 +891,15 @@ static void host_handler(struct sdata *sd)
 			sd->retval = HOSTED_EINVAL;
 			break;
 		}
-		if (a1 >= hosted_rootfs_blocks()) {
+		if (a1 >= hosted_rootfs_blocks(&vcpu->vm->rootfs)) {
 			sd->retval = HOSTED_ERANGE;
 			break;
 		}
-		if (!boot_ctx.active || !boot_ctx.ram) {
+		if (!vcpu->arch.boot.active || !vcpu->arch.boot.ram) {
 			sd->retval = HOSTED_EBUSY;
 			break;
 		}
-		if (probe_guest_write(boot_ctx.ram, a2,
+		if (probe_guest_write(vcpu->arch.boot.ram, a2,
 				      (const char *)data +
 				      a1 * HOSTED_BLOCK_SIZE,
 				      HOSTED_BLOCK_SIZE)) {
@@ -995,8 +915,12 @@ static void host_handler(struct sdata *sd)
 	}
 after_switch:
 	if (sd->exit_reason != GUEST_EXIT_NONE) {
-		timer_armed = false;
 		sd->exit_flag = 1;
+	} else {
+		/* A physical IRQ or host scheduling may have crossed a deadline. */
+		if (ev->armed)
+			hosted_events_update(ev, hosted_counter());
+		WRITE_ONCE(sd->event_hint, ev->pending && !ev->active && !ev->irq_masked);
 	}
 	hosted_ledger_record(sd->call_id, a0, a1, a2, (s64)sd->retval);
 }
@@ -1213,7 +1137,7 @@ static int probe_setup(struct probe_alloc *a, u64 extra_va, u64 extra_pa,
 
 	if (blob_size > 0x800 || vec_size != 0x800 || fwd_vec_size != 0x800 ||
 	    !irq_stub_size || irq_stub_size > PROBE_PAGE_SIZE ||
-	    PROBE_IRQ_STUB_OFF + irq_stub_size >
+	    HOSTED_RETURN_PAGE + irq_stub_size >
 		    PROBE_SHARED_PAGES * PROBE_PAGE_SIZE ||
 	    irq_call_off + sizeof(u64) > irq_stub_size || (irq_call_off & 7))
 		return -EINVAL;
@@ -1239,9 +1163,9 @@ static int probe_setup(struct probe_alloc *a, u64 extra_va, u64 extra_pa,
 	call_va = va + (u64)(switch_guest_call - switch_blob_start);
 	if (fwd_stub) {
 		memcpy((char *)a->map + 0x800, fwd_vec_blob_start, fwd_vec_size);
-		memcpy((char *)a->map + PROBE_IRQ_STUB_OFF,
+		memcpy((char *)a->map + HOSTED_RETURN_PAGE,
 		       irq_stub_blob_start, irq_stub_size);
-		*(u64 *)((char *)a->map + PROBE_IRQ_STUB_OFF + irq_call_off) =
+		*(u64 *)((char *)a->map + HOSTED_RETURN_PAGE + irq_call_off) =
 			call_va;
 		for (i = 0; i < 16; i++) {
 			/*
@@ -1250,7 +1174,7 @@ static int probe_setup(struct probe_alloc *a, u64 extra_va, u64 extra_pa,
 			 * vector stubs.
 			 */
 			u64 target = (i & 3) == 1 ?
-				va + PROBE_IRQ_STUB_OFF : fwd_stub + i * 16;
+				va + HOSTED_RETURN_PAGE : fwd_stub + i * 16;
 
 			*(u64 *)((char *)a->map + 0x800 + i * 0x80 + 16) =
 				target;
@@ -1374,44 +1298,48 @@ static int probe_publish_map(const struct hosted_map *ram, u64 text,
 	return rc;
 }
 
-static int probe_prepare(void)
+static int probe_prepare(struct hosted_vcpu *vcpu)
 {
-	set_probe_detail("in-progress");
-	probe_ping_seen = false;
-	probe_progress = 0;
-	trace1_seen = false;
-	guest_masked_calls = 0;
-	last_guest_daif = 0;
-	guest_fp_saved_calls = 0;
-	last_guest_cpacr = 0;
-	last_fpsimd_saved = false;
-	timer_armed = false;
-	counter_hz = read_sysreg(cntfrq_el0);
-	if (!counter_hz || counter_hz > 0xffffffffULL) {
-		set_probe_detail("bad-counter-frequency");
+	set_probe_detail(vcpu, "in-progress");
+	vcpu->arch.probe_ping_seen = false;
+	vcpu->arch.probe_progress = 0;
+	vcpu->arch.trace1_seen = false;
+	vcpu->arch.guest_masked_calls = 0;
+	vcpu->arch.last_guest_daif = 0;
+	vcpu->arch.guest_fp_saved_calls = 0;
+	vcpu->arch.last_guest_cpacr = 0;
+	vcpu->arch.last_fpsimd_saved = false;
+	vcpu->arch.host_irq_vector_logged = false;
+	vcpu->arch.guest_irq_path_logged = false;
+	vcpu->arch.host_after_exec = false;
+	vcpu->arch.host_after_exec_irq_logs = 0;
+	vcpu->arch.host_after_exec_idle_logs = 0;
+	vcpu->arch.events = (struct hosted_events){ .hz = read_sysreg(cntfrq_el0) };
+	if (!vcpu->arch.events.hz || vcpu->arch.events.hz > 0xffffffffULL) {
+		set_probe_detail(vcpu, "bad-counter-frequency");
 		return -EINVAL;
 	}
 	if (!hosted_symbols_state()->ready) {
-		set_probe_detail("no-symbols");
+		set_probe_detail(vcpu, "no-symbols");
 		return -ENODATA;
 	}
 	if (hosted_symbols_prepare_runtime()) {
-		set_probe_detail(hosted_runtime_missing());
+		set_probe_detail(vcpu, hosted_runtime_missing());
 		return -ENOENT;
 	}
 	if (smp_processor_id() != 0) {
-		set_probe_detail("not-cpu0");
+		set_probe_detail(vcpu, "not-cpu0");
 		return -EOPNOTSUPP;
 	}
-	if (hosted_stopping()) {
-		set_probe_detail("cancelled");
+	if (hosted_pending_request(vcpu) != HOSTED_FORCE_NONE) {
+		set_probe_detail(vcpu, "cancelled");
 		return -ECANCELED;
 	}
 	return 0;
 }
 
-static int probe_flush_and_enter(struct probe_alloc *a, bool dry, bool boot,
-				 bool irq_probe)
+static int probe_flush_and_enter(struct hosted_vcpu *vcpu, struct probe_alloc *a,
+				 bool dry, bool boot, bool irq_probe)
 {
 	hosted_dcache_clean((u64)a->map,
 			    (u64)a->map + PROBE_SHARED_PAGES * PROBE_PAGE_SIZE);
@@ -1420,164 +1348,171 @@ static int probe_flush_and_enter(struct probe_alloc *a, bool dry, bool boot,
 	pr_info("hosted: probe entry=%#llx ttbr=%#llx dry=%d\n",
 		a->sd->guest_entry, a->sd->guest_ttbr, dry);
 	if (dry) {
-		set_probe_detail("dry-ok");
+		set_probe_detail(vcpu, "dry-ok");
 		return 0;
 	}
 	a->sd->exit_reason = GUEST_EXIT_NONE;
 	a->sd->exit_flag = 0;
+	if (hosted_run_begin(vcpu)) {
+		set_probe_detail(vcpu, "cancelled");
+		return -ECANCELED;
+	}
 	hosted_migrate_disable();
+	WRITE_ONCE(active_vcpu, vcpu);
 	probe_switch_enter((switch_enter_fn)((char *)a->map +
 			    (switch_host_enter - switch_blob_start)),
 			   a->sd->guest_ttbr, a->sd->guest_entry);
+	WRITE_ONCE(active_vcpu, NULL);
 	hosted_migrate_enable();
-	if (a->sd->exit_flag != 1) {
-		set_probe_detail("no-exit");
+	hosted_run_end(vcpu, a->sd->exit_flag, a->sd->exit_reason);
+	if (vcpu->exit_reason == GUEST_EXIT_INVALID) {
+		set_probe_detail(vcpu, "no-exit");
 		return -EIO;
 	}
 	if (irq_probe) {
-		if (a->sd->exit_reason == GUEST_EXIT_PREEMPTED) {
-			set_probe_detail("preempted");
+		if (vcpu->exit_reason == GUEST_EXIT_PREEMPTED) {
+			set_probe_detail(vcpu, "preempted");
 			return 0;
 		}
-		if (a->sd->exit_reason == GUEST_EXIT_STOPPED) {
-			set_probe_detail("stopped");
+		if (vcpu->exit_reason == GUEST_EXIT_STOPPED) {
+			set_probe_detail(vcpu, "stopped");
 			return 0;
 		}
-		if (a->sd->exit_reason == GUEST_EXIT_VBAR) {
-			set_probe_detail("vbar-changed");
+		if (vcpu->exit_reason == GUEST_EXIT_VBAR) {
+			set_probe_detail(vcpu, "vbar-changed");
 			return -EACCES;
 		}
-		if (a->sd->exit_reason == GUEST_EXIT_FAULT) {
-			set_probe_detail("fault");
+		if (vcpu->exit_reason == GUEST_EXIT_FAULT) {
+			set_probe_detail(vcpu, "fault");
 			return -EFAULT;
 		}
-		if (a->sd->exit_reason == GUEST_EXIT_REQUESTED) {
-			set_probe_detail("irq-not-taken");
+		if (vcpu->exit_reason == GUEST_EXIT_REQUESTED) {
+			set_probe_detail(vcpu, "irq-not-taken");
 			return -EIO;
 		}
-		set_probe_detail("irq-rejected");
+		set_probe_detail(vcpu, "irq-rejected");
 		return -EIO;
 	}
 	if (boot) {
-		if (a->sd->exit_reason == GUEST_EXIT_REJECTED) {
-			set_probe_detail("ttbr-rejected");
+		if (vcpu->exit_reason == GUEST_EXIT_REJECTED) {
+			set_probe_detail(vcpu, "ttbr-rejected");
 			return -EACCES;
 		}
-		if (a->sd->exit_reason == GUEST_EXIT_FAILED) {
-			set_probe_detail("guest-failed");
+		if (vcpu->exit_reason == GUEST_EXIT_FAILED) {
+			set_probe_detail(vcpu, "guest-failed");
 			return -ENOENT;
 		}
-		if (a->sd->exit_reason == GUEST_EXIT_STOPPED) {
-			set_probe_detail("stopped");
+		if (vcpu->exit_reason == GUEST_EXIT_STOPPED) {
+			set_probe_detail(vcpu, "stopped");
 			return -ECANCELED;
 		}
-		if (a->sd->exit_reason == GUEST_EXIT_FORCED_RESET) {
-			set_probe_detail("forced-reset");
+		if (vcpu->exit_reason == GUEST_EXIT_FORCED_RESET) {
+			set_probe_detail(vcpu, "forced-reset");
 			return -EINTR;
 		}
-		if (a->sd->exit_reason == GUEST_EXIT_REVOKED) {
-			set_probe_detail("revoked");
+		if (vcpu->exit_reason == GUEST_EXIT_REVOKED) {
+			set_probe_detail(vcpu, "revoked");
 			return -EPERM;
 		}
-		if (a->sd->exit_reason == GUEST_EXIT_VBAR) {
-			set_probe_detail("vbar-changed");
+		if (vcpu->exit_reason == GUEST_EXIT_VBAR) {
+			set_probe_detail(vcpu, "vbar-changed");
 			return -EACCES;
 		}
-		if (a->sd->exit_reason == GUEST_EXIT_CHECKPOINT) {
-			set_probe_detail("checkpoint");
+		if (vcpu->exit_reason == GUEST_EXIT_CHECKPOINT) {
+			set_probe_detail(vcpu, "checkpoint");
 			return 0;
 		}
-		if (a->sd->exit_reason == GUEST_EXIT_PREEMPTED) {
-			set_probe_detail("preempted");
+		if (vcpu->exit_reason == GUEST_EXIT_PREEMPTED) {
+			set_probe_detail(vcpu, "preempted");
 			return 0;
 		}
-		if (a->sd->exit_reason == GUEST_EXIT_FAULT) {
-			set_probe_detail("fault");
+		if (vcpu->exit_reason == GUEST_EXIT_FAULT) {
+			set_probe_detail(vcpu, "fault");
 			return -EFAULT;
 		}
-		if (a->sd->exit_reason == GUEST_EXIT_REQUESTED) {
-			set_probe_detail("boot-exit");
+		if (vcpu->exit_reason == GUEST_EXIT_REQUESTED) {
+			set_probe_detail(vcpu, "boot-exit");
 			return 0;
 		}
-		if (a->sd->exit_reason == GUEST_EXIT_RESET) {
-			set_probe_detail("guest-reset");
+		if (vcpu->exit_reason == GUEST_EXIT_RESET) {
+			set_probe_detail(vcpu, "guest-reset");
 			return 0;
 		}
-		set_probe_detail("boot-no-exit");
+		set_probe_detail(vcpu, "boot-no-exit");
 		return -EIO;
 	}
-	if (a->sd->exit_reason == GUEST_EXIT_REQUESTED && probe_ping_seen) {
-		set_probe_detail("ok");
+	if (vcpu->exit_reason == GUEST_EXIT_REQUESTED && vcpu->arch.probe_ping_seen) {
+		set_probe_detail(vcpu, "ok");
 		return 0;
 	}
-	if (a->sd->exit_reason == GUEST_EXIT_VBAR) {
-		set_probe_detail("vbar-changed");
+	if (vcpu->exit_reason == GUEST_EXIT_VBAR) {
+		set_probe_detail(vcpu, "vbar-changed");
 		return -EACCES;
 	}
-	if (a->sd->exit_reason == GUEST_EXIT_FAULT) {
-		set_probe_detail("fault");
+	if (vcpu->exit_reason == GUEST_EXIT_FAULT) {
+		set_probe_detail(vcpu, "fault");
 		return -EFAULT;
 	}
-	set_probe_detail("rejected");
+	set_probe_detail(vcpu, "rejected");
 	return -EIO;
 }
 
-int hosted_probe(bool dry)
+int hosted_probe(struct hosted_vcpu *vcpu, bool dry)
 {
 	struct probe_alloc a = {};
 	u64 va = 0, call_va;
 	int rc;
 
-	rc = probe_prepare();
+	rc = probe_prepare(vcpu);
 	if (rc)
 		return rc;
 	rc = probe_setup(&a, 0, 0, &va, 0);
 	if (rc) {
-		if (!strcmp(probe_detail, "in-progress"))
-			set_probe_detail("setup-failed");
+		if (!strcmp(vcpu->detail, "in-progress"))
+			set_probe_detail(vcpu, "setup-failed");
 		goto out;
 	}
 	call_va = va + (u64)(switch_guest_call - switch_blob_start);
 	probe_emit_program(a.map, call_va);
 	a.sd->guest_entry = va + PROBE_PAGE_SIZE;
-	rc = probe_flush_and_enter(&a, dry, false, false);
+	rc = probe_flush_and_enter(vcpu, &a, dry, false, false);
 out:
 	probe_release(&a);
 	if (rc) {
-		pr_err("hosted: probe failed rc=%d detail=%s\n", rc, probe_detail);
+		pr_err("hosted: probe failed rc=%d detail=%s\n", rc, vcpu->detail);
 		hosted_ledger_dump(16);
 	} else {
 		pr_info("hosted: probe %s complete calls=%llu refused=%llu progress=%#llx\n",
 			dry ? "dry" : "run", hosted_ledger_calls(),
-			hosted_ledger_refusals(), probe_progress);
+			hosted_ledger_refusals(), vcpu->arch.probe_progress);
 	}
 	return rc;
 }
 
-int hosted_irq_probe(void)
+int hosted_irq_probe(struct hosted_vcpu *vcpu)
 {
 	struct probe_alloc a = {};
 	u64 va = 0, call_va;
 	int rc;
 
-	rc = probe_prepare();
+	rc = probe_prepare(vcpu);
 	if (rc)
 		return rc;
 	rc = probe_setup(&a, 0, 0, &va, 0);
 	if (rc) {
-		if (!strcmp(probe_detail, "in-progress"))
-			set_probe_detail("setup-failed");
+		if (!strcmp(vcpu->detail, "in-progress"))
+			set_probe_detail(vcpu, "setup-failed");
 		goto out;
 	}
 	call_va = va + (u64)(switch_guest_call - switch_blob_start);
 	probe_emit_spin_program(a.map, call_va);
 	a.sd->guest_entry = va + PROBE_PAGE_SIZE;
 	a.sd->guest_irq_enable = 1;
-	rc = probe_flush_and_enter(&a, false, false, true);
+	rc = probe_flush_and_enter(vcpu, &a, false, false, true);
 out:
 	probe_release(&a);
 	if (rc) {
-		pr_err("hosted: irq probe failed rc=%d detail=%s\n", rc, probe_detail);
+		pr_err("hosted: irq probe failed rc=%d detail=%s\n", rc, vcpu->detail);
 		hosted_ledger_dump(16);
 	} else {
 		pr_info("hosted: irq probe complete calls=%llu refused=%llu\n",
@@ -1630,11 +1565,13 @@ static int probe_find_sym(const char *buf, size_t size, const char *name,
 	return -ENOENT;
 }
 
-int hosted_linux_probe(bool dry, bool boot, const struct hosted_map *ram,
-		       const struct firmware *image,
-		       const struct firmware *symbols,
-		       const struct firmware *dtb)
+int hosted_linux_probe(struct hosted_vcpu *vcpu, bool dry, bool boot)
 {
+	const struct guest_files *files = &vcpu->vm->files;
+	const struct hosted_map *ram = &files->ram;
+	const struct firmware *image = files->refs[GUEST_IMAGE];
+	const struct firmware *symbols = files->refs[GUEST_SYMBOLS];
+	const struct firmware *dtb = files->refs[GUEST_DTB];
 	struct probe_alloc a = {};
 	struct linux_boot_ctx ctx = {};
 	u64 text, end, entry, entry_pa, gpa, image_hpa, va, vec_stub;
@@ -1644,7 +1581,8 @@ int hosted_linux_probe(bool dry, bool boot, const struct hosted_map *ram,
 	const struct page *dummy;
 	int rc;
 
-	if (!ram || !image || !symbols || !image->data || !symbols->data ||
+	set_probe_detail(vcpu, "invalid-image");
+	if (!image || !symbols || !image->data || !symbols->data ||
 	    !image->size || !symbols->size || !hosted_map_valid(ram))
 		return -EINVAL;
 	if (boot && (!dtb || !dtb->data || !dtb->size))
@@ -1692,14 +1630,14 @@ int hosted_linux_probe(bool dry, bool boot, const struct hosted_map *ram,
 		fdt_size = dtb->size;
 	}
 
-	rc = probe_prepare();
+	rc = probe_prepare(vcpu);
 	if (rc)
 		return rc;
 	extra_va = boot ? 0 : entry;
 	rc = probe_setup(&a, extra_va, entry_pa, &va, vec_stub);
 	if (rc) {
-		if (!strcmp(probe_detail, "in-progress"))
-			set_probe_detail("setup-failed");
+		if (!strcmp(vcpu->detail, "in-progress"))
+			set_probe_detail(vcpu, "setup-failed");
 		goto out;
 	}
 	if (boot) {
@@ -1709,30 +1647,30 @@ int hosted_linux_probe(bool dry, bool boot, const struct hosted_map *ram,
 		rc = probe_map_guest_range(&a, ram, image_gpa, text,
 					   end - text, PROBE_PTE_ATTR);
 		if (rc) {
-			set_probe_detail("image-map-failed");
+			set_probe_detail(vcpu, "image-map-failed");
 			goto out;
 		}
 		rc = probe_map_guest_range(&a, ram, fdt_gpa, PROBE_FDT_VA,
 					   fdt_size, PROBE_PTE_ATTR);
 		if (rc) {
-			set_probe_detail("fdt-map-failed");
+			set_probe_detail(vcpu, "fdt-map-failed");
 			goto out;
 		}
 		rc = probe_publish_map(ram, text, image_gpa, map_va);
 		if (rc) {
-			set_probe_detail("map-publish-failed");
+			set_probe_detail(vcpu, "map-publish-failed");
 			goto out;
 		}
 		if ((probe_walk_leaf(a.sd->guest_ttbr, entry) & PROBE_PA_MASK) !=
 		    entry_pa) {
-			set_probe_detail("entry-map-failed");
+			set_probe_detail(vcpu, "entry-map-failed");
 			rc = -EIO;
 			goto out;
 		}
 		if (hosted_gpa_to_hpa(ram, map_gpa, &expected) ||
 		    (probe_walk_leaf(a.sd->guest_ttbr, map_va) & PROBE_PA_MASK) !=
 		    (expected & PROBE_PA_MASK)) {
-			set_probe_detail("map-map-failed");
+			set_probe_detail(vcpu, "map-map-failed");
 			rc = -EIO;
 			goto out;
 		}
@@ -1749,7 +1687,7 @@ int hosted_linux_probe(bool dry, bool boot, const struct hosted_map *ram,
 		ctx.hc_va = va;
 		for (i = 0; i < PROBE_SHARED_PAGES; i++)
 			ctx.shared_hpa[i] = page_to_phys(a.shared[i]);
-		boot_ctx = ctx;
+		vcpu->arch.boot = ctx;
 		probe_guest_cache(ram, image_gpa, end - text);
 		a.sd->guest_entry = entry;
 		a.sd->guest_arg0 = ram->base + PROBE_GUEST_DTB_OFF;
@@ -1775,19 +1713,19 @@ int hosted_linux_probe(bool dry, bool boot, const struct hosted_map *ram,
 					    (u64)page_address(dummy) + PROBE_PAGE_SIZE);
 		}
 	}
-	rc = probe_flush_and_enter(&a, dry, boot, false);
+	rc = probe_flush_and_enter(vcpu, &a, dry, boot, false);
 out:
-	memset(&boot_ctx, 0, sizeof(boot_ctx));
+	memset(&vcpu->arch.boot, 0, sizeof(vcpu->arch.boot));
 	probe_release(&a);
 	if (rc) {
 		pr_err("hosted: linux %s failed rc=%d detail=%s\n",
-		       boot ? "boot" : "probe", rc, probe_detail);
+		       boot ? "boot" : "probe", rc, vcpu->detail);
 		hosted_ledger_dump(16);
 	} else {
 		pr_info("hosted: linux %s %s complete calls=%llu refused=%llu progress=%#llx\n",
 			boot ? "boot" : "probe", dry ? "dry" : "run",
 			hosted_ledger_calls(), hosted_ledger_refusals(),
-			probe_progress);
+			vcpu->arch.probe_progress);
 	}
 	return rc;
 }

@@ -22,33 +22,30 @@ static const char * const vhw_names[HOSTED_VHW_COUNT] = {
 	[HOSTED_VHW_BLOCK] = "block",
 };
 
-static u32 revoked_mask;
-static u64 reset_count;
-static u64 revocations[HOSTED_VHW_COUNT];
 static DEFINE_SPINLOCK(vhw_lock);
 
-void hosted_vhw_init(void)
+void hosted_vhw_init(struct hosted_vhw *vhw)
 {
 	unsigned long flags;
 
 	spin_lock_irqsave(&vhw_lock, flags);
-	revoked_mask = 0;
-	reset_count = 0;
-	memset(revocations, 0, sizeof(revocations));
+	vhw->revoked_mask = 0;
+	vhw->reset_count = 0;
+	memset(vhw->revocations, 0, sizeof(vhw->revocations));
 	spin_unlock_irqrestore(&vhw_lock, flags);
 }
 
-void hosted_vhw_reset(void)
+void hosted_vhw_reset(struct hosted_vhw *vhw)
 {
 	unsigned long flags;
 
 	spin_lock_irqsave(&vhw_lock, flags);
-	revoked_mask = 0;
-	reset_count++;
+	vhw->revoked_mask = 0;
+	vhw->reset_count++;
 	spin_unlock_irqrestore(&vhw_lock, flags);
 }
 
-int hosted_vhw_revoke(const char *name)
+int hosted_vhw_revoke(struct hosted_vhw *vhw, const char *name)
 {
 	unsigned int i;
 	int rc = -ENODEV;
@@ -58,11 +55,11 @@ int hosted_vhw_revoke(const char *name)
 	for (i = 0; i < HOSTED_VHW_COUNT; i++) {
 		if (strcmp(name, vhw_names[i]))
 			continue;
-		if (revoked_mask & (1U << i))
+		if (vhw->revoked_mask & (1U << i))
 			rc = -EALREADY;
 		else {
-			revoked_mask |= 1U << i;
-			revocations[i]++;
+			vhw->revoked_mask |= 1U << i;
+			vhw->revocations[i]++;
 			rc = 0;
 		}
 		break;
@@ -71,35 +68,35 @@ int hosted_vhw_revoke(const char *name)
 	return rc;
 }
 
-bool hosted_vhw_is_revoked(unsigned int dev)
+bool hosted_vhw_is_revoked(struct hosted_vhw *vhw, unsigned int dev)
 {
 	unsigned long flags;
 	bool revoked;
 
 	spin_lock_irqsave(&vhw_lock, flags);
-	revoked = dev < HOSTED_VHW_COUNT && (revoked_mask & (1U << dev));
+	revoked = dev < HOSTED_VHW_COUNT && (vhw->revoked_mask & (1U << dev));
 	spin_unlock_irqrestore(&vhw_lock, flags);
 	return revoked;
 }
 
-u32 hosted_vhw_revoked_mask(void)
+u32 hosted_vhw_revoked_mask(struct hosted_vhw *vhw)
 {
 	unsigned long flags;
 	u32 mask;
 
 	spin_lock_irqsave(&vhw_lock, flags);
-	mask = revoked_mask;
+	mask = vhw->revoked_mask;
 	spin_unlock_irqrestore(&vhw_lock, flags);
 	return mask;
 }
 
-u64 hosted_vhw_reset_count(void)
+u64 hosted_vhw_reset_count(struct hosted_vhw *vhw)
 {
 	unsigned long flags;
 	u64 count;
 
 	spin_lock_irqsave(&vhw_lock, flags);
-	count = reset_count;
+	count = vhw->reset_count;
 	spin_unlock_irqrestore(&vhw_lock, flags);
 	return count;
 }

@@ -99,7 +99,7 @@ static int enqueue(void)
 	return queue_rc;
 }
 
-#define command(text) submit(&state, text, sizeof(text) - 1, enqueue)
+#define command(text) control_write(&state, text, sizeof(text) - 1, NULL, enqueue)
 
 static void acquire(struct guest_files *pending, unsigned int count)
 {
@@ -112,9 +112,66 @@ static void acquire(struct guest_files *pending, unsigned int count)
 	}
 }
 
+static void test_vm_lifecycle(void)
+{
+	struct hosted_vm vm = { .vcpu.vm = &vm };
+	struct preflight_state state = { .vm = &vm };
+	struct guest_files pending = {};
+
+	assert(hosted_vm_state(&vm) == HOSTED_VM_EMPTY);
+	assert(command("v1 1 stage") == -ESTALE);
+	assert(command("v1 18446744073709551616 stage") == -EINVAL);
+	assert(command("v1  stage") == -EINVAL);
+	assert(command("v1 0 ") == -EINVAL);
+	assert(!command("v1 0 stage"));
+	assert(state.sequence == 1 && hosted_vm_state(&vm) == HOSTED_VM_EMPTY);
+	acquire(&pending, GUEST_FILE_COUNT);
+	finish(&state, &pending, 0);
+	assert(hosted_vm_state(&vm) == HOSTED_VM_STAGED);
+	assert(!command("populate"));
+	acquire_ram(&pending.ram, true);
+	finish(&state, &pending, 0);
+	assert(hosted_vm_state(&vm) == HOSTED_VM_READY);
+	assert(command("v1 1 release") == -ESTALE);
+	assert(!command("v1 2 linux boot dry"));
+	finish(&state, &pending, 0);
+	assert(vm.vcpu.state == HOSTED_VCPU_IDLE && !vm.vcpu.runs);
+
+	assert(!command("v1 3 linux boot"));
+	state.phase = RUNNING;
+	assert(!running_guest(&state));
+	hosted_vcpu_enter(&vm.vcpu);
+	assert(running_guest(&state) && vm.vcpu.runs == 1);
+	vm.vcpu.arch.events.armed = true;
+	vm.vcpu.request = HOSTED_FORCE_RESET;
+	assert(!running_guest(&state) && command("stop") == -EALREADY);
+	hosted_vcpu_exit(&vm.vcpu, 1, GUEST_EXIT_FORCED_RESET);
+	assert(!vm.vcpu.arch.events.armed);
+	assert(vm.vcpu.exit_reason == GUEST_EXIT_FORCED_RESET && state.phase == RUNNING);
+	vm.vcpu.request = HOSTED_FORCE_NONE;
+	hosted_vcpu_enter(&vm.vcpu);
+	assert(vm.vcpu.exit_reason == GUEST_EXIT_NONE && vm.vcpu.runs == 2);
+	assert(!command("v1 4 stop"));
+	assert(vm.vcpu.request == HOSTED_FORCE_STOP && !running_guest(&state));
+	hosted_vcpu_exit(&vm.vcpu, 1, GUEST_EXIT_STOPPED);
+	finish(&state, &pending, 0);
+	assert(state.rc == -ECANCELED && vm.vcpu.state == HOSTED_VCPU_EXITED);
+	assert(vm.vcpu.request == HOSTED_FORCE_NONE && vm.vcpu.exit_reason == GUEST_EXIT_STOPPED);
+	assert(!command("release"));
+	assert(hosted_vm_state(&vm) == HOSTED_VM_EMPTY && !ram_held && !held);
+	assert(vm.vcpu.runs == 2 && vm.vcpu.exit_reason == GUEST_EXIT_STOPPED);
+	hosted_vcpu_enter(&vm.vcpu);
+	hosted_vcpu_exit(&vm.vcpu, 1, ~0ULL);
+	assert(vm.vcpu.exit_reason == GUEST_EXIT_INVALID);
+	hosted_vcpu_enter(&vm.vcpu);
+	hosted_vcpu_exit(&vm.vcpu, 0, GUEST_EXIT_FORCED_RESET);
+	assert(vm.vcpu.exit_reason == GUEST_EXIT_INVALID);
+}
+
 static void test_shutdown_after_stage(void)
 {
-	struct preflight_state state = {};
+	struct hosted_vm vm = {};
+	struct preflight_state state = { .vm = &vm };
 	struct guest_files pending = {};
 	unsigned int i;
 
@@ -134,18 +191,19 @@ static void test_shutdown_after_stage(void)
 	assert(command("stop") == -ESHUTDOWN);
 	assert(state.phase == DONE && state.op == OP_STAGE && !state.rc);
 	for (i = 0; i < GUEST_FILE_COUNT; i++)
-		assert(!pending.refs[i] && state.staged.refs[i] == &inputs[i]);
+		assert(!pending.refs[i] && vm.files.refs[i] == &inputs[i]);
 
 	/* The exit path owns the committed references after closing admission. */
-	drop_files(&state.staged);
+	drop_files(&vm.files);
 	assert(!held);
 	for (i = 0; i < GUEST_FILE_COUNT; i++)
-		assert(!state.staged.refs[i]);
+		assert(!vm.files.refs[i]);
 }
 
 static void test_populate(bool unload)
 {
-	struct preflight_state state = {};
+	struct hosted_vm vm = {};
+	struct preflight_state state = { .vm = &vm };
 	struct guest_files pending = {};
 	unsigned int i, releases = ram_releases;
 
@@ -177,11 +235,11 @@ static void test_populate(bool unload)
 	state.phase = RUNNING;
 	acquire_ram(&pending.ram, true);
 	assert(!command("stop") && state.phase == STOPPING);
-	assert(state.force_reason == HOSTED_FORCE_STOP);
+	assert(vm.vcpu.request == HOSTED_FORCE_NONE);
 	finish(&state, &pending, 0);
 	assert(state.rc == -ECANCELED && !ram_held && held == 7);
-	assert(state.force_reason == HOSTED_FORCE_NONE);
-	assert(ram_releases == releases + 3 && !state.staged.ram.g2h);
+	assert(vm.vcpu.request == HOSTED_FORCE_NONE);
+	assert(ram_releases == releases + 3 && !vm.files.ram.g2h);
 
 	assert(!command("populate\n"));
 	state.phase = RUNNING;
@@ -191,22 +249,22 @@ static void test_populate(bool unload)
 	assert(command("populate") == -EALREADY);
 	assert(!command("check"));
 	finish(&state, &pending, 0);
-	assert(!state.rc && ram_held && held == 7 && hosted_map_valid(&state.staged.ram));
-	assert(state.staged.ram.count == 1 && state.staged.ram.g2h == forward);
+	assert(!state.rc && ram_held && held == 7 && hosted_map_valid(&vm.files.ram));
+	assert(vm.files.ram.count == 1 && vm.files.ram.g2h == forward);
 	for (i = 0; i < GUEST_FILE_COUNT; i++)
-		assert(!pending.refs[i] && state.staged.refs[i] == &inputs[i]);
+		assert(!pending.refs[i] && vm.files.refs[i] == &inputs[i]);
 	if (unload) {
 		state.closing = true;
 		assert(command("populate") == -ESHUTDOWN);
-		drop_files(&state.staged);
+		drop_files(&vm.files);
 	} else {
 		assert(!command("release"));
 		assert(command("populate") == -ENODATA);
 	}
 	assert(!ram_held && !held && ram_releases == releases + 4);
-	assert(!state.staged.ram.g2h && !state.staged.ram.h2g && !state.staged.ram.count);
+	assert(!vm.files.ram.g2h && !vm.files.ram.h2g && !vm.files.ram.count);
 	for (i = 0; i < GUEST_FILE_COUNT; i++)
-		assert(!state.staged.refs[i]);
+		assert(!vm.files.refs[i]);
 }
 
 static const struct guest_file files[] = { { .size = 4 }, { .size = 3 }, { .size = 2 } };
@@ -214,7 +272,8 @@ static const struct guest_file files[] = { { .size = 4 }, { .size = 3 }, { .size
 
 static void test_upload(void)
 {
-	struct preflight_state state = {};
+	struct hosted_vm vm = {};
+	struct preflight_state state = { .vm = &vm };
 	struct guest_files pending = {};
 	struct file first = {}, other = {};
 	unsigned int i;
@@ -252,16 +311,16 @@ static void test_upload(void)
 		assert(pending.refs[i]->size == files[i].size);
 	}
 	finish(&state, &pending, 0);
-	assert(!state.rc && !pending.upload && state.staged.upload == allocation);
-	assert(!memcmp(state.staged.refs[0]->data, "abcd", 4));
-	assert(!memcmp(state.staged.refs[1]->data, "efg", 3));
-	assert(!memcmp(state.staged.refs[2]->data, "hi", 2));
+	assert(!state.rc && !pending.upload && vm.files.upload == allocation);
+	assert(!memcmp(vm.files.refs[0]->data, "abcd", 4));
+	assert(!memcmp(vm.files.refs[1]->data, "efg", 3));
+	assert(!memcmp(vm.files.refs[2]->data, "hi", 2));
 	assert(chunk(first, 0, "x") == -EALREADY);
 	assert(!command("release") && !allocation);
 
 	for (i = 0; i < 3; i++) {
 		assert(!chunk(first, 0, "abcdefghi"));
-		assert(!submit(&state, i ? "stage" : "verify", i ? 5 : 6, enqueue));
+		assert(!control_write(&state, i ? "stage" : "verify", i ? 5 : 6, NULL, enqueue));
 		if (i == 1)
 			assert(!command("stop"));
 		take_upload(&state, &pending);
@@ -269,7 +328,7 @@ static void test_upload(void)
 			pending.refs[0] = &pending.upload->views[0];
 		finish(&state, &pending, i == 2 ? -EBADMSG : 0);
 		assert(state.rc == (i == 2 ? -EBADMSG : i ? -ECANCELED : 0));
-		assert(!allocation && !first.refs && !state.staged.refs[0]);
+		assert(!allocation && !first.refs && !vm.files.refs[0]);
 	}
 	assert(!chunk(first, 0, "x") && !command("release"));
 	assert(!first.refs && !allocation && !state.incoming);
@@ -285,7 +344,8 @@ static void test_upload(void)
 
 static void test_probe_commands(void)
 {
-	struct preflight_state state = {};
+	struct hosted_vm vm = {};
+	struct preflight_state state = { .vm = &vm };
 	struct guest_files pending = {};
 
 	queue_rc = 0;
@@ -305,7 +365,8 @@ static void test_probe_commands(void)
 
 int main(void)
 {
-	struct preflight_state state = {};
+	struct hosted_vm vm = {};
+	struct preflight_state state = { .vm = &vm };
 	struct guest_files pending = {};
 	unsigned int i;
 
@@ -326,10 +387,10 @@ int main(void)
 	assert(state.phase == QUEUED && state.rc == -EINPROGRESS);
 	assert(command("stage") == -EBUSY);
 	assert(!command("linux stop") && cancelled(&state));
-	assert(state.force_reason == HOSTED_FORCE_STOP);
+	assert(vm.vcpu.request == HOSTED_FORCE_NONE);
 	finish(&state, &pending, 0);
 	assert(state.phase == DONE && state.rc == -ECANCELED);
-	assert(state.force_reason == HOSTED_FORCE_NONE);
+	assert(vm.vcpu.request == HOSTED_FORCE_NONE);
 
 	for (i = 0; i <= GUEST_FILE_COUNT; i++) {
 		assert(!command("stage") && state.op == OP_STAGE);
@@ -338,12 +399,12 @@ int main(void)
 		assert(!command("stop") && state.phase == STOPPING);
 		assert(command("release") == -EBUSY);
 		finish(&state, &pending, 0);
-		assert(!held && !state.staged.refs[0] && state.rc == -ECANCELED);
+		assert(!held && !vm.files.refs[0] && state.rc == -ECANCELED);
 	}
 	assert(!command("stage"));
 	acquire(&pending, 2);
 	finish(&state, &pending, -EBADMSG);
-	assert(!held && !state.staged.refs[0] && state.rc == -EBADMSG);
+	assert(!held && !vm.files.refs[0] && state.rc == -EBADMSG);
 	queue_rc = -EBUSY;
 	assert(command("verify") == -EBUSY && state.rc == -EBADMSG);
 	queue_rc = 0;
@@ -362,9 +423,9 @@ int main(void)
 	assert(!command("check") && state.verified == 0);
 	assert(command("release") == -EBUSY);
 	finish(&state, &pending, -EOPNOTSUPP);
-	assert(state.staged.refs[0] && held == 7);
+	assert(vm.files.refs[0] && held == 7);
 	assert(!command("release") && state.phase == DONE && !state.rc);
-	assert(!held && !state.staged.refs[0]);
+	assert(!held && !vm.files.refs[0]);
 	assert(!command("stage"));
 	acquire(&pending, GUEST_FILE_COUNT);
 	state.closing = true;
@@ -376,6 +437,7 @@ int main(void)
 	test_upload();
 	test_populate(false);
 	test_populate(true);
+	test_vm_lifecycle();
 	puts("PASS KO commands, admission, upload, cancellation, staging, RAM population, release and shutdown");
 	return 0;
 }

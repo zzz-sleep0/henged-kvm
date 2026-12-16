@@ -1,7 +1,6 @@
 # Hosted Guest System-State Contract
 
-This contract covers the single-worker implementation. Basic Linux boot has
-been verified on the test device; broader device validation remains.
+This contract covers the single-worker implementation. Validation of an older guest does not cover the 0031 return gate.
 
 ## Execution model
 
@@ -18,13 +17,14 @@ single worker stays on CPU0 across host calls.
 
 The guest profile keeps KPTI, SDEI, Spectre-BHB hardening, suspend,
 hibernation and CPU PM disabled; `check-hosted-config.py` requires those
-settings so no compiled path replaces the loader-owned VBAR.  Once the loader
-arms guest IRQ handoff at TRACE 1, it clears physical I before returning to
-the guest, including from a HOST_IRQ handoff.  Guest exception returns force
-I=0 and A/F=1; the guest IRQ entry is only a context/handoff trampoline and
-cannot retain a host IRQ mask or choose to handle a host IRQ itself.  Exception
-entry clears A/F from the saved guest pstate, so the physical masks never leak
-into user signal frames.
+settings so no compiled path replaces the loader-owned VBAR.  After TRACE 1, a normal call returns with physical IRQs enabled.
+The loader keeps IRQs masked through its physical IRQ stub until ERET.
+The EL0 and EL1 synchronous return paths use a separate BLR to the loader
+at shared offset 0x2100. It forces I=0 and A/F=1 in the return PSTATE,
+masks IRQs and writes ELR and SPSR together. The guest finishes the fixed
+register restore and ERET sequence checked in the linked Image. This closes
+the nested IRQ window between writing ELR and returning. Both sides must
+use the same ABI. A corrupt stack or mapping can still defeat handoff.
 
 The guest owns private page tables, guest memory, guest scheduler state, guest TLS and guest exception state. The host owns its current task, host page tables, host exception vectors, host per-CPU state, real IRQ/timer state and loader lifecycle.
 
@@ -55,19 +55,20 @@ operation.
 | CPACR_EL1 and MDSCR_EL1 | shared architecture | clear at initial guest entry, save and restore per context |
 | TTBR0_EL1 | shared architecture | private empty root at guest entry, refresh worker roots after host calls |
 | ESR_EL1, FAR_EL1, ELR_EL1, SPSR_EL1 | shared architecture | preserve exception state across host calls |
-| CNTFRQ_EL0, CNTVCT_EL0, CNTKCTL_EL1 | host | guest kernel uses HOSTED_CALL_TIME; direct reads/writes are compiled out; vDSO hardware-counter path is disabled and falls back to syscalls; CNTFRQ trap emulation returns the hosted frequency |
+| CSSELR, CONTEXTIDR, PAR, AFSR0/1, AMAIR, CNTKCTL | shared architecture | separate EL1 snapshots, initialized to zero on guest entry. Guest EL0 counter reads trap into the guest TIME wrapper |
+| CNTFRQ_EL0, CNTVCT_EL0 | host | guest kernel uses HOSTED_CALL_TIME; direct reads/writes are compiled out; vDSO hardware-counter path is disabled and falls back to syscalls; CNTFRQ trap emulation returns the hosted frequency |
 | FPMR / FP8 | host | guest feature and HWCAP disabled; FPMR reads/writes compiled out; FP/SIMD context remains Q0-Q31/FPCR/FPSR only |
 | OSLAR_EL1, OSDLR_EL1 | host | guest debug-lock clear is a no-op under CONFIG_HOSTED |
 | MPAM1_EL1, MPAM0_EL1, MPAMSM_EL1, MPAMIDR_EL1 | host | guest MPAM capability is forced off and the CPU-info/CPU-feature MPAM reads and enables are compiled out under CONFIG_HOSTED |
 | CurrentEL | host | check for EL1 before mapping or running |
 | PSTATE.PAN | shared architecture | save/restore via the PAN register; clear for initial guest entry |
 | PSTATE.DIT, PSTATE.SSBS | shared architecture | save/restore via the DIT/SSBS system registers; clear for initial guest entry |
-| ICC_SRE_EL1 | shared architecture | save/restore around switches; the guest GICv3 CPUIF capability is disabled and `gic_enable_sre()` is compiled out under CONFIG_HOSTED |
+| ICC_SRE_EL1 | host | no switch access, the guest GICv3 CPUIF capability is disabled and `gic_enable_sre()` is compiled out under CONFIG_HOSTED |
 | FP/SIMD (Q0-Q31, FPCR, FPSR) | shared architecture | save/restore host and guest around every switch; initialize guest hardware state from a zeroed save area |
 | PAC, SVE, SME, BTI and MTE data | host | guest config disables PAC/BTI/SVE/SME/MTE; PAC keys and SVE/SME data are not exchanged |
 | Kernel-mode NEON | host | guest config disables kernel-mode NEON; user FPSIMD state uses the switch-saved FP/SIMD context |
 
-The switch state block is 576 bytes (72 words). Its runtime VA is carried in a
+The switch state block is 680 bytes (85 words). Its runtime VA is carried in a
 literal at the end of `switch_blob` and patched by the loader; the block itself
 is at shared page 1 offset 0x1c00, alongside the host and guest FPSIMD save
 areas. `guest_irq_enable` is loader policy for the probe vector, not

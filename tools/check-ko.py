@@ -74,6 +74,7 @@ class Module:
         names = self.contents(sh.link, SHT_STRTAB)
         imports = set()
         entries = {"init_module", "cleanup_module"}
+        layout = {}
         symbols = self.contents(index, SHT_SYMTAB)
         for offset, info, _, target, value, size in SYMBOL.iter_unpack(symbols):
             if info >> 4 != STB_GLOBAL:  # Exclude local and weak symbols.
@@ -81,6 +82,9 @@ class Module:
             name = string_at(names, offset)
             if not target:
                 imports.add(name)
+            elif name in {"switch_blob_start", "switch_blob_end", "switch_guest_call",
+                          "irq_stub_blob_start", "irq_stub_blob_end", "hosted_return_gate"}:
+                layout[name] = (target, value)
             elif name in entries and (info & 15) == STT_FUNC:
                 code = self.contents(target, SHT_PROGBITS)
                 executable = SHF_ALLOC | SHF_EXECINSTR
@@ -89,6 +93,16 @@ class Module:
                     entries.remove(name)
         if entries:
             raise ValueError(f"missing module function(s) {', '.join(sorted(entries))}")
+        if len(layout) != 6:
+            raise ValueError("missing hosted switch or IRQ page symbols")
+        for prefix, entry, delta, limit in (
+                ("switch", "switch_guest_call", 0, 0x800),
+                ("irq_stub", "hosted_return_gate", 0x100, 0x1000)):
+            section, start = layout[prefix + "_blob_start"]
+            last, end = layout[prefix + "_blob_end"]
+            if (last != section or not delta < end - start <= limit or
+                    layout[entry] != (section, start + delta)):
+                raise ValueError(f"bad {prefix} code size or {entry} offset")
         return imports
 
 

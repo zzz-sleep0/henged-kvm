@@ -2,7 +2,7 @@
 #ifndef HOSTED_UPLOAD_H
 #define HOSTED_UPLOAD_H
 
-enum { GUEST_IMAGE, GUEST_SYMBOLS, GUEST_DTB, GUEST_FILE_COUNT };
+#include "vm.h"
 
 /* Fixed layout checked in the final ELF by scripts/bundle-ko.py. */
 struct guest_file {

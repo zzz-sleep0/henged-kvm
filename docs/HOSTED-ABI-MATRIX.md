@@ -18,7 +18,7 @@ The control interface submits work separately under RCU.
 | 16 | STAGE | Boot stage | Update progress |
 | 17 | EXIT | Reason | Finish the guest |
 | 18 | TIME | 0 counter, 1 realtime, 2 frequency | Virtual counter ticks, optional Unix ns, or ticks per second |
-| 19 | IRQ_SET | 0 or 1 | Legacy notification, no physical mask change |
+| 19 | IRQ_SET | 0 or 1 | Virtual delivery gate independent of physical DAIF |
 | 20 | CONSOLE | Guest VA and length | Bounded copy of guest console bytes; invalid length or unreadable VA returns EINVAL |
 | 21 | SMP_CPU | CPU and entry | EPERM |
 | 22 | TIMER | Relative ns, zero cancels | Replace the single software deadline, no physical timer programming |
@@ -26,11 +26,16 @@ The control interface submits work separately under RCU.
 | 24 | RESET | Reboot or poweroff | End the guest, leave the phone running |
 | 25 | FAIL | Fatal reason | Unwind to the worker without resuming the guest |
 | 27 | HOST_IRQ | Physical IRQ trap | Guest IRQ entry hands a host IRQ to the loader; the loader services it, clears physical I, and resumes or stops the guest |
-| 28 | VHW | Device id (memory=0, time=1, timer=2, console=3, irq=4) | 0 while present, EPERM while denied/revoked, EINVAL outside 0..4 |
+| 28 | VHW | Device id (memory=0, time=1, timer=2, console=3, irq=4, block=5) | 0 while present, EPERM while denied/revoked, EINVAL outside 0..5 |
 | 29 | BLOCK | op, block, gpa | Read-only rootfs block access with an exact-size guest bounce buffer |
-| 30 | EMUEL2_WFE | None | Guest WFE trap replacement; loader yields/schedules and returns success |
-| 31 | EMUEL2_WFI | None | Guest WFI trap replacement; loader waits for an event/interrupt and returns status |
+| 30 | EMUEL2_WFE | Deadline, timed flag | Consume SEV or yield unless the wait is over |
+| 31 | EMUEL2_WFI | Deadline, timed flag | Bounded wait, never claims the timer |
 | 32 | EMUEL2_SMCCC | Guest VA of `hosted_emuel2_smccc_frame` | Loader copies/validates the frame and fills result/quirk state; unsupported calls return x0 = `SMCCC_RET_NOT_SUPPORTED` |
+| 33 | EVENT_POLL | Logical IRQ enable | Claim a pending virtual timer when delivery is enabled |
+| 34 | EVENT_EOI | Timer bit | Retire one active event, reject duplicate EOI |
+| 35 | TLBI | None | Reuse local EL1 invalidation at both switch edges |
+| 36 | ICACHE | None | Local IALLU on the pinned CPU |
+| 37 | SEV | None | Set the single-vCPU event latch |
 | 0xffff | EXIT_OLD | Legacy reason | Terminal probe exit |
 
 ## Return values and timing
@@ -63,10 +68,15 @@ therefore explicit loader calls, named with the `emuel2_` prefix:
   hosted profile.
 
 TIMER accepts up to 2,147,483,647 ns. It rounds up to a counter tick and
-leaves an existing deadline intact on a range error. IDLE consumes a due
-deadline once and returns HOSTED_EVENT_TIMER. The host scheduler can wake
-late. The guest handles the event with its logical IRQ mask set and supplies
-a kernel-mode register frame for tick accounting. TIME reads cannot invoke
+leaves an existing deadline intact on a range error. Expiry latches a pending bit.
+IDLE and EVENT_POLL claim it once. The loader publishes a hint at shared
+offset 0x1ea0 so the return-to-user path normally avoids a world switch.
+The handler uses the actual user frame, or a synthetic idle frame, and
+sends EVENT_EOI before IRQ exit. A new expiry can wait behind an active
+event. A pure user loop without polling points can still delay the guest
+tick. Host IRQs can still return control to the loader.
+WFxT takes an absolute TIME counter value with the timed flag set to one.
+TIME reads cannot invoke
 callbacks. The guest's direct delay loops use a software busy loop; kernel
 CNTFRQ/CNTVCT direct reads and CNTKCTL writes are compiled out, and the vDSO
 does not read the architectural counter. HOST_IRQ is a physical host IRQ trap

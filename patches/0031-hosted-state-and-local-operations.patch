@@ -1,0 +1,394 @@
+diff --git a/include/linux/hosted-abi.h b/include/linux/hosted-abi.h
+--- a/include/linux/hosted-abi.h
++++ b/include/linux/hosted-abi.h
+@@ -35,7 +35,7 @@
+  * The entry is page aligned, sits at offset 0 of the loader's 4-page shared
+  * blob (mapped at the same VA->PA in both page tables), and is passed to the
+  * guest in x2 at __hosted_entry.  Calls are synchronous, never nested, and
+- * only IDLE and YIELD may sleep, on the pinned host worker stack.
++ * waits and yields run on the pinned host worker stack.
+  *
+  * Ledger
+  * ------
+@@ -80,7 +80,13 @@
+ #define HOSTED_CALL_EMUEL2_WFE		30	/* guest executed WFE           */
+ #define HOSTED_CALL_EMUEL2_WFI		31	/* guest executed WFI           */
+ #define HOSTED_CALL_EMUEL2_SMCCC	32	/* arg0 = guest VA of smccc frame */
+-#define HOSTED_CALL_LAST		33
++/* WFE/WFI take an absolute counter deadline in arg0 if arg1 == 1. */
++#define HOSTED_CALL_EVENT_POLL		33	/* arg0 = logical IRQ enabled */
++#define HOSTED_CALL_EVENT_EOI		34	/* arg0 = completed event bit */
++#define HOSTED_CALL_TLBI		35	/* one vCPU, full local invalidation */
++#define HOSTED_CALL_ICACHE		36	/* local instruction cache */
++#define HOSTED_CALL_SEV			37	/* set virtual event latch */
++#define HOSTED_CALL_LAST		38
+ 
+ /* HOSTED_CALL_EMUEL2_SMCCC frame kind and version values. */
+ #define HOSTED_EMUEL2_SMCCC_HVC		0
+@@ -123,7 +129,12 @@
+ #define HOSTED_TIME_REALTIME	1
+ #define HOSTED_TIME_FREQ	2
+ 
+-/* TIMER replaces the single deadline. IDLE consumes a due event once. */
++/* Read-only hint relative to hosted_hc_va. Only IDLE/POLL can claim it. */
++#define HOSTED_EVENT_HINT_OFF	0x1ea0
++/* Loader return gate at hc_va + 2 pages + 0x100. x21=PC, x22=PSTATE. */
++#define HOSTED_RETURN_PAGE	0x2000
++#define HOSTED_RETURN_OFFSET	0x100
++/* TIMER replaces the deadline and unclaimed event. EOI retires a claim. */
+ #define HOSTED_TIMER_MAX_NS	0x7fffffffUL
+ #define HOSTED_EVENT_TIMER	1
+ /* TRACE may return this event bit for a loader-requested no-hostcall spin. */
+diff --git a/arch/arm64/include/asm/emuel2.h b/arch/arm64/include/asm/emuel2.h
+--- a/arch/arm64/include/asm/emuel2.h
++++ b/arch/arm64/include/asm/emuel2.h
+@@ -13,6 +13,11 @@
+  */
+ void emuel2_wfe(void);
+ void emuel2_wfi(void);
++void emuel2_wfet(unsigned long deadline);
++void emuel2_wfit(unsigned long deadline);
++void emuel2_sev(void);
++void emuel2_tlbi(void);
++void emuel2_icache(void);
+ 
+ #endif /* __ASSEMBLER__ */
+ 
+diff --git a/arch/arm64/include/asm/barrier.h b/arch/arm64/include/asm/barrier.h
+--- a/arch/arm64/include/asm/barrier.h
++++ b/arch/arm64/include/asm/barrier.h
+@@ -19,13 +19,14 @@
+ #define __nops(n)	".rept	" #n "\nnop\n.endr\n"
+ #define nops(n)		asm volatile(__nops(n))
+ 
++#ifdef CONFIG_HOSTED
++#define sev()		emuel2_sev()
++#define wfe()		do { emuel2_wfe(); } while (0)
++#define wfet(val)	emuel2_wfet(val)
++#define wfi()		do { emuel2_wfi(); } while (0)
++#define wfit(val)	emuel2_wfit(val)
++#else
+ #define sev()		asm volatile("sev" : : : "memory")
+-#ifdef CONFIG_HOSTED
+-#define wfe()		do { emuel2_wfe(); } while (0)
+-#define wfet(val)	do { (void)(val); emuel2_wfe(); } while (0)
+-#define wfi()		do { emuel2_wfi(); } while (0)
+-#define wfit(val)	do { (void)(val); emuel2_wfi(); } while (0)
+-#else
+ #define wfe()		asm volatile("wfe" : : : "memory")
+ #define wfet(val)	asm volatile("msr s0_3_c1_c0_0, %0"	\
+ 				     : : "r" (val) : "memory")
+diff --git a/arch/arm64/include/asm/tlbflush.h b/arch/arm64/include/asm/tlbflush.h
+--- a/arch/arm64/include/asm/tlbflush.h
++++ b/arch/arm64/include/asm/tlbflush.h
+@@ -29,6 +29,15 @@
+  * not. The macros handles invoking the asm with or without the
+  * register argument as appropriate.
+  */
++#ifdef CONFIG_HOSTED
++#include <asm/emuel2.h>
++
++/* No other CPU caches this VM's translations. The switch already
++ * invalidates the entire local EL1 TLB in both directions.
++ */
++#define __TLBI_0(op, arg) emuel2_tlbi()
++#define __TLBI_1(op, arg) do { (void)(arg); emuel2_tlbi(); } while (0)
++#else
+ #define __TLBI_0(op, arg) asm (ARM64_ASM_PREAMBLE			       \
+ 			       "tlbi " #op "\n"				       \
+ 			    : : )
+@@ -36,6 +45,8 @@
+ #define __TLBI_1(op, arg) asm (ARM64_ASM_PREAMBLE			       \
+ 			       "tlbi " #op ", %x0\n"			       \
+ 			    : : "rZ" (arg))
++
++#endif
+ 
+ #define __TLBI_N(op, arg, n, ...) __TLBI_##n(op, arg)
+ 
+@@ -499,6 +510,12 @@
+ 	u64 addr = start, end = start + pages * PAGE_SIZE;
+ 	int scale = 3;
+ 
++#ifdef CONFIG_HOSTED
++	/* One switch already invalidates every local translation. */
++	if (pages)
++		emuel2_tlbi();
++	return;
++#endif
+ 	while (addr != end) {
+ 		int num;
+ 
+diff --git a/arch/arm64/include/asm/cacheflush.h b/arch/arm64/include/asm/cacheflush.h
+--- a/arch/arm64/include/asm/cacheflush.h
++++ b/arch/arm64/include/asm/cacheflush.h
+@@ -9,6 +9,9 @@
+ #define __ASM_CACHEFLUSH_H
+ 
+ #include <linux/kgdb.h>
++#ifdef CONFIG_HOSTED
++#include <asm/emuel2.h>
++#endif
+ #include <linux/mm.h>
+ 
+ /*
+@@ -137,7 +140,11 @@
+ 	if (alternative_has_cap_unlikely(ARM64_HAS_CACHE_DIC))
+ 		return;
+ 
++#ifdef CONFIG_HOSTED
++	emuel2_icache();
++#else
+ 	asm("ic	ialluis");
++#endif
+ 	dsb(ish);
+ }
+ 
+diff --git a/arch/arm64/include/asm/assembler.h b/arch/arm64/include/asm/assembler.h
+--- a/arch/arm64/include/asm/assembler.h
++++ b/arch/arm64/include/asm/assembler.h
+@@ -420,10 +420,12 @@
+  * 	Corrupts:	tmp1, tmp2
+  */
+ 	.macro invalidate_icache_by_line start, end, tmp1, tmp2, fixup
++#ifndef CONFIG_HOSTED
+ alternative_if ARM64_WORKAROUND_NXP_ERR050104
+ 	ic	ialluis
+ 	b	.Licache_done\@
+ alternative_else_nop_endif
++#endif
+ 	icache_line_size \tmp1, \tmp2
+ 	sub	\tmp2, \tmp1, #1
+ 	bic	\tmp2, \start, \tmp2
+diff --git a/arch/arm64/kernel/entry.S b/arch/arm64/kernel/entry.S
+--- a/arch/arm64/kernel/entry.S
++++ b/arch/arm64/kernel/entry.S
+@@ -9,6 +9,9 @@
+ 
+ #include <linux/arm-smccc.h>
+ #include <linux/init.h>
++#ifdef CONFIG_HOSTED
++#include <linux/hosted-abi.h>
++#endif
+ #include <linux/linkage.h>
+ 
+ #include <asm/alternative.h>
+@@ -453,12 +456,10 @@
+ 	 */
+ 	and	x0, x22, #PSR_I_BIT
+ 	str_l	x0, hosted_irq_mask, x1
+-	bic	x22, x22, #PSR_I_BIT
+-	orr	x22, x22, #PSR_F_BIT
+-	orr	x22, x22, #PSR_A_BIT
+-#endif
++#else
+ 	msr	elr_el1, x21			// set up the return data
+ 	msr	spsr_el1, x22
++#endif
+ 	ldp	x0, x1, [sp, #16 * 0]
+ 	ldp	x2, x3, [sp, #16 * 1]
+ 	ldp	x4, x5, [sp, #16 * 2]
+@@ -469,8 +470,10 @@
+ 	ldp	x14, x15, [sp, #16 * 7]
+ 	ldp	x16, x17, [sp, #16 * 8]
+ 	ldp	x18, x19, [sp, #16 * 9]
++#ifndef CONFIG_HOSTED
+ 	ldp	x20, x21, [sp, #16 * 10]
+ 	ldp	x22, x23, [sp, #16 * 11]
++#endif
+ 	ldp	x24, x25, [sp, #16 * 12]
+ 	ldp	x26, x27, [sp, #16 * 13]
+ 	ldp	x28, x29, [sp, #16 * 14]
+@@ -492,6 +495,18 @@
+ #endif
+ 	.endif
+ 
++#ifdef CONFIG_HOSTED
++	/*
++	 * A physical IRQ can overwrite ELR/SPSR until the loader commits
++	 * both with IRQs masked. Only the fixed restore tail may follow.
++	 */
++	ldr_l	x30, hosted_hc_va
++	add	x30, x30, #HOSTED_RETURN_PAGE
++	add	x30, x30, #HOSTED_RETURN_OFFSET
++	blr	x30
++	ldp	x20, x21, [sp, #16 * 10]
++	ldp	x22, x23, [sp, #16 * 11]
++#endif
+ 	ldr	lr, [sp, #S_LR]
+ 	add	sp, sp, #PT_REGS_SIZE		// restore sp
+ 
+diff --git a/arch/arm64/include/asm/hosted.h b/arch/arm64/include/asm/hosted.h
+--- a/arch/arm64/include/asm/hosted.h
++++ b/arch/arm64/include/asm/hosted.h
+@@ -70,7 +70,10 @@
+ void __init hosted_console_init(void);
+ void __init hosted_init_IRQ(void);
+ void __init hosted_time_init(void);
+-void hosted_timer_interrupt(void);
++struct pt_regs;
++void hosted_timer_interrupt(struct pt_regs *regs);
++void hosted_poll_events(struct pt_regs *regs);
++void hosted_timer_eoi(void);
+ #endif
+ 
+ #endif /* __ASM_HOSTED_H */
+diff --git a/arch/arm64/kernel/hosted.c b/arch/arm64/kernel/hosted.c
+--- a/arch/arm64/kernel/hosted.c
++++ b/arch/arm64/kernel/hosted.c
+@@ -25,12 +25,15 @@
+ #include <linux/init.h>
+ #include <linux/kernel.h>
+ #include <linux/processor.h>
++#include <linux/irqflags.h>
++#include <linux/preempt.h>
+ #include <linux/psci.h>
+ #include <linux/types.h>
+ 
+ #include <asm/barrier.h>
+ #include <asm/emuel2.h>
+ #include <asm/hosted.h>
++#include <asm/hypervisor.h>
+ #include <asm/page.h>
+ #include <asm/sysreg.h>
+ 
+@@ -77,7 +80,9 @@
+ 		return (u64)HOSTED_ENOSYS;
+ 
+ 	dsb(sy);
+-	return fn(id, a0, a1, a2);
++	id = fn(id, a0, a1, a2);
++	barrier();
++	return id;
+ }
+ 
+ /*
+@@ -174,8 +179,65 @@
+ 	if (events < 0)
+ 		hosted_fail(HOSTED_STOP_FAULT);
+ 	if (events & HOSTED_EVENT_TIMER)
+-		hosted_timer_interrupt();
++		hosted_timer_interrupt(NULL);
+ #endif
++}
++
++/* Poll before the final exit work check, never from a raw IRQ restore. */
++void hosted_poll_events(struct pt_regs *regs)
++{
++	u64 base = READ_ONCE(hosted_hc_va);
++	s64 events;
++
++	/* One vCPU. The loader publishes this hint before resuming us. */
++	if (!base || !READ_ONCE(*(u64 *)(base + HOSTED_EVENT_HINT_OFF)))
++		return;
++	if (irqs_disabled() || in_atomic())
++		return;
++	preempt_disable();
++	events = hosted_call(HOSTED_CALL_EVENT_POLL, 1, 0, 0);
++	if (events < 0)
++		hosted_fail(HOSTED_STOP_FAULT);
++	if (events & HOSTED_EVENT_TIMER)
++		hosted_timer_interrupt(regs);
++	preempt_enable_no_resched();
++}
++
++static void hosted_checked_call(u64 call)
++{
++	if (hosted_call(call, 0, 0, 0) != HOSTED_OK)
++		hosted_fail(HOSTED_STOP_FAULT);
++}
++
++void hosted_timer_eoi(void)
++{
++	if (hosted_call(HOSTED_CALL_EVENT_EOI, HOSTED_EVENT_TIMER, 0, 0))
++		hosted_fail(HOSTED_STOP_FAULT);
++}
++
++void emuel2_tlbi(void)
++{
++	hosted_checked_call(HOSTED_CALL_TLBI);
++}
++
++void emuel2_icache(void)
++{
++	hosted_checked_call(HOSTED_CALL_ICACHE);
++}
++
++void emuel2_sev(void)
++{
++	hosted_checked_call(HOSTED_CALL_SEV);
++}
++
++void emuel2_wfet(unsigned long deadline)
++{
++	hosted_call(HOSTED_CALL_EMUEL2_WFE, deadline, 1, 0);
++}
++
++void emuel2_wfit(unsigned long deadline)
++{
++	hosted_call(HOSTED_CALL_EMUEL2_WFI, deadline, 1, 0);
+ }
+ 
+ void hosted_yield(void)
+diff --git a/arch/arm64/machine/time.c b/arch/arm64/machine/time.c
+--- a/arch/arm64/machine/time.c
++++ b/arch/arm64/machine/time.c
+@@ -1,7 +1,7 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ /* Single-vCPU clock and one-shot events. The loader owns the physical timer.
+  * TIME reads never dispatch callbacks, even under the timekeeper lock.
+- * Only a return from IDLE may deliver an expired event.
++ * IDLE and explicit return-to-user polls may deliver an expired event.
+  */
+ #include <linux/clockchips.h>
+ #include <linux/clocksource.h>
+@@ -64,21 +64,19 @@
+ 	.irq = -1,
+ };
+ 
+-/* The idle loop has preemption disabled and logical IRQs enabled. Provide
+- * the kernel-mode frame used by tick accounting and run pending softirqs
+- * through the standard IRQ exit path. No GIC access or physical IRQ here.
+- */
+-void hosted_timer_interrupt(void)
++/* Preserve the interrupted mode for tick accounting. Idle has no frame. */
++void hosted_timer_interrupt(struct pt_regs *regs)
+ {
+-	struct pt_regs regs = { .pstate = PSR_MODE_EL1h };
++	struct pt_regs idle = { .pstate = PSR_MODE_EL1h };
+ 	struct pt_regs *old;
+ 
+ 	if (unlikely(irqs_disabled() || !hosted_event.event_handler))
+ 		hosted_fail(HOSTED_STOP_FAULT);
+ 	local_irq_disable();
+-	old = set_irq_regs(&regs);
++	old = set_irq_regs(regs ? regs : &idle);
+ 	irq_enter();
+ 	hosted_event.event_handler(&hosted_event);
++	hosted_timer_eoi();
+ 	irq_exit();
+ 	set_irq_regs(old);
+ 	local_irq_enable();
+diff --git a/arch/arm64/kernel/entry-common.c b/arch/arm64/kernel/entry-common.c
+--- a/arch/arm64/kernel/entry-common.c
++++ b/arch/arm64/kernel/entry-common.c
+@@ -144,6 +144,9 @@
+ 
+ static __always_inline void arm64_syscall_exit_to_user_mode(struct pt_regs *regs)
+ {
++#ifdef CONFIG_HOSTED
++	hosted_poll_events(regs);
++#endif
+ 	local_irq_disable();
+ 	syscall_exit_to_user_mode_prepare(regs);
+ 	local_daif_mask();
+@@ -159,6 +162,9 @@
+  */
+ static __always_inline void arm64_exit_to_user_mode(struct pt_regs *regs)
+ {
++#ifdef CONFIG_HOSTED
++	hosted_poll_events(regs);
++#endif
+ 	local_irq_disable();
+ 	irqentry_exit_to_user_mode_prepare(regs);
+ 	local_daif_mask();

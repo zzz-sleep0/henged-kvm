@@ -47,8 +47,8 @@ def check_layout(runtime, switch):
         sys.exit("switch_blob must end with the switch_sdata_ptr literal")
     for required in ("FPSIMD_SAVE_PTR", "FPSIMD_SAVED",
                      "HOST_FPSIMD_SAVE_PTR", "HOST_FPSIMD_SAVED",
-                     "HOST_PAN", "GUEST_PAN", "HOST_ICC_SRE",
-                     "GUEST_ICC_SRE", "HOST_DIT", "GUEST_DIT",
+                     "HOST_PAN", "GUEST_PAN", "HOST_CNTKCTL_EL1",
+                     "GUEST_CNTKCTL_EL1", "HOST_DIT", "GUEST_DIT",
                      "HOST_SSBS", "GUEST_SSBS"):
         if required not in fields:
             sys.exit(f"missing required switch state {required}")
@@ -91,11 +91,20 @@ def check_switch(runtime, switch, main):
                 "tpidr_el1", "sp_el0", "daif", "ttbr0_el1", "cpacr_el1",
                 "elr_el1", "spsr_el1", "far_el1", "esr_el1", "mdscr_el1",
                 "tcr_el1", "sctlr_el1", "mair_el1",
-                "s3_0_c4_c2_3", "s3_0_c12_c12_5",
+                "s3_0_c4_c2_3", "cntkctl_el1",
+                "csselr_el1", "contextidr_el1", "par_el1", "afsr0_el1",
+                "afsr1_el1", "amair_el1",
                 "s3_3_c4_c2_5", "s3_3_c4_c2_6"}
     for op, actual in (("mrs", reads), ("msr", writes)):
         if required - actual:
             sys.exit(f"missing {op} for {sorted(required - actual)}")
+
+    if {"s3_0_c12_c12_5", "icc_sre_el1"} & (reads | writes):
+        sys.exit("physical GIC SRE must remain host-owned")
+    for world in ("HOST", "GUEST"):
+        for op in ("save", "load"):
+            if not re.search(rf"^\s*{op}_el1\s+{world}\s*$", switch, re.M):
+                sys.exit(f"missing {op} for {world}")
 
     # The probe flag must branch past the guest SP store, even if register
     # allocation or the number of the local forward label changes.
@@ -139,7 +148,12 @@ def main():
     abi = abi_macros(args.root / "abi/hosted-abi.h")
     for name, value in (("HOSTED_CALL_FAIL", "25"),
                         ("HOSTED_CALL_BLOCK", "29"),
-                        ("HOSTED_CALL_LAST", "33")):
+                        ("HOSTED_CALL_EVENT_POLL", "33"),
+                        ("HOSTED_CALL_EVENT_EOI", "34"),
+                        ("HOSTED_CALL_TLBI", "35"),
+                        ("HOSTED_CALL_ICACHE", "36"),
+                        ("HOSTED_CALL_SEV", "37"),
+                        ("HOSTED_CALL_LAST", "38")):
         if abi.get(name) != value:
             sys.exit(f"ABI must define {name}={value}")
     if args.linux:

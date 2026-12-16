@@ -3,6 +3,7 @@
 #define HOSTED_ROOTFS_H
 
 #include <linux/types.h>
+#include "vm.h"
 
 /*
  * Optional read-only rootfs backing store for the hosted block device.
@@ -10,10 +11,10 @@
  * memory, and block hostcalls only copy from it so they may run with guest
  * interrupts disabled.
  */
-int hosted_rootfs_reserve(u64 bytes);
-int hosted_rootfs_upload(loff_t pos, const char *buf, size_t len);
-void hosted_rootfs_release(void);
-u64 hosted_rootfs_blocks(void);
-const void *hosted_rootfs_data(void);
+int hosted_rootfs_reserve(struct hosted_rootfs *rootfs, u64 bytes);
+int hosted_rootfs_upload(struct hosted_rootfs *rootfs, loff_t pos, const char *buf, size_t len);
+void hosted_rootfs_release(struct hosted_rootfs *rootfs);
+u64 hosted_rootfs_blocks(struct hosted_rootfs *rootfs);
+const void *hosted_rootfs_data(struct hosted_rootfs *rootfs);
 
 #endif /* HOSTED_ROOTFS_H */

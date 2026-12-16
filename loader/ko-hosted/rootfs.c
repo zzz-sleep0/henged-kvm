@@ -22,20 +22,15 @@
 #define HOSTED_ROOTFS_MAX_BYTES	(2ULL << 30)
 
 static DEFINE_MUTEX(rootfs_lock);
-static void *rootfs_data;
-static u64 rootfs_expected;
-static u64 rootfs_uploaded;
-static u64 rootfs_blocks;
-static bool rootfs_ready;
 
-int hosted_rootfs_reserve(u64 bytes)
+int hosted_rootfs_reserve(struct hosted_rootfs *rootfs, u64 bytes)
 {
 	void *buf;
 	u64 padded;
 
 	if (!bytes)
 		return 0;
-	if (rootfs_data)
+	if (rootfs->data)
 		return -EALREADY;
 	if (bytes > HOSTED_ROOTFS_MAX_BYTES)
 		return -EFBIG;
@@ -46,65 +41,65 @@ int hosted_rootfs_reserve(u64 bytes)
 		return -ENOMEM;
 	memset((char *)buf + bytes, 0, padded - bytes);
 
-	rootfs_data = buf;
-	rootfs_expected = bytes;
-	rootfs_uploaded = 0;
-	rootfs_blocks = padded / HOSTED_BLOCK_SIZE;
-	rootfs_ready = false;
+	rootfs->data = buf;
+	rootfs->expected = bytes;
+	rootfs->uploaded = 0;
+	rootfs->blocks = padded / HOSTED_BLOCK_SIZE;
+	rootfs->ready = false;
 	return 0;
 }
 
-int hosted_rootfs_upload(loff_t pos, const char *buf, size_t len)
+int hosted_rootfs_upload(struct hosted_rootfs *rootfs, loff_t pos, const char *buf, size_t len)
 {
 	int rc = 0;
 
-	if (!rootfs_data)
+	if (!rootfs->data)
 		return -ENODATA;
 
 	mutex_lock(&rootfs_lock);
-	if (rootfs_ready) {
+	if (rootfs->ready) {
 		rc = -EBUSY;
 		goto out;
 	}
-	if (pos < 0 || (u64)pos != rootfs_uploaded || !len ||
-	    len > rootfs_expected - rootfs_uploaded) {
+	if (pos < 0 || (u64)pos != rootfs->uploaded || !len ||
+	    len > rootfs->expected - rootfs->uploaded) {
 		rc = -EINVAL;
 		goto out;
 	}
-	memcpy((char *)rootfs_data + pos, buf, len);
-	rootfs_uploaded += len;
-	if (rootfs_uploaded == rootfs_expected) {
-		smp_store_release(&rootfs_ready, true);
+	memcpy((char *)rootfs->data + pos, buf, len);
+	rootfs->uploaded += len;
+	if (rootfs->uploaded == rootfs->expected) {
+		smp_store_release(&rootfs->ready, true);
 		pr_info("hosted_guest: rootfs ready bytes=%llu blocks=%llu\n",
-			rootfs_expected, rootfs_blocks);
+			rootfs->expected, rootfs->blocks);
 	}
 out:
 	mutex_unlock(&rootfs_lock);
 	return rc;
 }
 
-void hosted_rootfs_release(void)
+void hosted_rootfs_release(struct hosted_rootfs *rootfs)
 {
 	mutex_lock(&rootfs_lock);
-	vfree(rootfs_data);
-	rootfs_data = NULL;
-	rootfs_expected = 0;
-	rootfs_uploaded = 0;
-	rootfs_blocks = 0;
-	rootfs_ready = false;
+	vfree(rootfs->data);
+	rootfs->data = NULL;
+	rootfs->expected = 0;
+	rootfs->uploaded = 0;
+	rootfs->blocks = 0;
+	rootfs->ready = false;
 	mutex_unlock(&rootfs_lock);
 }
 
-u64 hosted_rootfs_blocks(void)
+u64 hosted_rootfs_blocks(struct hosted_rootfs *rootfs)
 {
-	if (!smp_load_acquire(&rootfs_ready))
+	if (!smp_load_acquire(&rootfs->ready))
 		return 0;
-	return rootfs_blocks;
+	return rootfs->blocks;
 }
 
-const void *hosted_rootfs_data(void)
+const void *hosted_rootfs_data(struct hosted_rootfs *rootfs)
 {
-	if (!smp_load_acquire(&rootfs_ready))
+	if (!smp_load_acquire(&rootfs->ready))
 		return NULL;
-	return rootfs_data;
+	return rootfs->data;
 }
