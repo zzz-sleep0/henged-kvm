@@ -48,12 +48,6 @@ put_line() {
     [ "${#1}" -le 512 ] || fail 'Line too long'
     printf '%s\r' "$1" 1<>keys
 }
-detach_console() {
-    kill "$reader" 2>/dev/null || :
-    wait "$reader" 2>/dev/null || :
-    if [ -n "$saved" ]; then stty "$saved"; fi
-    echo 'Detached. Back in Android.'
-}
 case "${1:-}" in
 start)
     [ ! -d /sys/module/hosted_guest ] || fail 'Backend already loaded'
@@ -98,19 +92,9 @@ reset) [ -f owner ] || fail 'Start first'; ./hosted reset ;;
 log) tail -45 console ;;
 console)
     check_input
-    echo 'Guest hvc0, line mode. Type .exit on a line by itself to detach.'
-    saved=
-    if [ -t 0 ]; then saved=$(stty -g); fi
-    tail -n 8 -f console &
-    reader=$!
-    trap detach_console EXIT
-    trap 'exit 1' INT TERM HUP
-    if [ -n "$saved" ]; then stty -echo; fi
-    while IFS= read -r line; do
-        [ "$line" != .exit ] || break
-        check_input
-        put_line "$line"
-    done
+    echo 'Guest hvc0. Type .exit on a line by itself or Ctrl-] to detach.'
+    ./hosted console
+    printf '\nDetached. Back in Android.\n'
     ;;
 send)
     check_input

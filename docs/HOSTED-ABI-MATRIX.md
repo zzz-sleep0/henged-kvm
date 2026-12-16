@@ -31,19 +31,24 @@ The control interface submits work separately under RCU.
 | 30 | EMUEL2_WFE | Deadline, timed flag | Consume SEV or yield unless the wait is over |
 | 31 | EMUEL2_WFI | Deadline, timed flag | Bounded wait, never claims the timer |
 | 32 | EMUEL2_SMCCC | Guest VA of `hosted_emuel2_smccc_frame` | Loader copies/validates the frame and fills result/quirk state; unsupported calls return x0 = `SMCCC_RET_NOT_SUPPORTED` |
-| 33 | EVENT_POLL | Logical IRQ enable | Claim a pending virtual timer when delivery is enabled |
+| 33 | EVENT_POLL | Logical IRQ enable | Claim eligible timer and console RX events |
 | 34 | EVENT_EOI | Timer bit | Retire one active event, reject duplicate EOI |
 | 35 | TLBI | None | Reuse local EL1 invalidation at both switch edges |
 | 36 | ICACHE | None | Local IALLU on the pinned CPU |
 | 37 | SEV | None | Set the single-vCPU event latch |
+| 38 | CONSOLE_RX | None | Nonblocking read, 0 for empty, byte + 1 for input. The ledger redacts the byte. |
 | 0xffff | EXIT_OLD | Legacy reason | Terminal probe exit |
 
 ## Return values and timing
 
-IDs 0 through 6 and 0xffff are stable. The current highest assigned ID is 32;
-`HOSTED_CALL_LAST` is 33. Unknown calls return HOSTED_ENOSYS. The negative
+IDs 0 through 6 and 0xffff are stable. The current highest assigned ID is 38.
+`HOSTED_CALL_LAST` is 39. Unknown calls return HOSTED_ENOSYS. The negative
 codes in the ABI are distinct from Linux errno.
-Each call records its signed return value once. Positive payloads count as
+IDLE and EVENT_POLL may return timer (bit 0) and console RX (bit 3)
+together. RX wakes khvcd and does not require EOI. Only a timer claim
+sets active. The RX queue retains its bytes until the driver consumes them.
+
+Each call records its signed return value once except for console input data. Positive payloads count as
 success. A failure report accepted by the worker can have a zero ABI result
 and a failed operation status.
 

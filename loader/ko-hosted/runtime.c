@@ -228,6 +228,26 @@ static u64 hosted_clock_read(struct hosted_vcpu *vcpu, u64 which)
 
 static bool hosted_force_exit(struct hosted_vcpu *vcpu, struct sdata *sd);
 
+static bool hosted_rx_ready(struct hosted_vcpu *vcpu)
+{
+	struct hosted_vm *vm = vcpu->vm;
+
+	return hosted_io_rx_pending(vm->io) &&
+	       !hosted_vhw_is_revoked(&vm->vhw, HOSTED_VHW_CONSOLE);
+}
+
+static long hosted_claim_events(struct hosted_vcpu *vcpu, u64 enabled)
+{
+	struct hosted_events *ev = &vcpu->arch.events;
+	/* A simultaneous timer claim sets active, so sample the gate first. */
+	bool deliver = enabled == 1 && hosted_events_enabled(ev);
+	long events = hosted_events_claim(ev, enabled);
+
+	if (deliver && hosted_rx_ready(vcpu) && hosted_io_claim_rx(vcpu->vm->io))
+		events |= HOSTED_EVENT_CONSOLE_RX;
+	return events;
+}
+
 static long hosted_idle_host(struct hosted_vcpu *vcpu, struct sdata *sd,
 			     u64 max_ns, bool claim, bool timed, u64 deadline)
 {
@@ -243,13 +263,15 @@ static long hosted_idle_host(struct hosted_vcpu *vcpu, struct sdata *sd,
 		 * IRQ delivery on the vCPU, including expiry during a kick.
 		 */
 		wait_event_hrtimeout(vcpu->wait,
-				     READ_ONCE(vcpu->request) != HOSTED_FORCE_NONE,
+				     READ_ONCE(vcpu->request) != HOSTED_FORCE_NONE ||
+				     (claim && hosted_events_enabled(ev) &&
+				      hosted_rx_ready(vcpu)),
 				     ns_to_ktime(ns));
 		if (hosted_force_exit(vcpu, sd))
 			return HOSTED_OK;
 	}
 	hosted_events_update(ev, hosted_counter());
-	return claim ? hosted_events_claim(ev, 1) : HOSTED_OK;
+	return claim ? hosted_claim_events(vcpu, 1) : HOSTED_OK;
 }
 
 static void hosted_serve_physical_irq(struct hosted_vcpu *vcpu)
@@ -785,7 +807,7 @@ static void host_handler(struct sdata *sd)
 			asm volatile("dsb sy\n\tic iallu\n\tdsb sy\n\tisb" ::: "memory");
 		break;
 	case HOSTED_CALL_EVENT_POLL:
-		sd->retval = a1 || a2 ? HOSTED_EINVAL : hosted_events_claim(ev, a0);
+		sd->retval = a1 || a2 ? HOSTED_EINVAL : hosted_claim_events(vcpu, a0);
 		break;
 	case HOSTED_CALL_EVENT_EOI:
 		sd->retval = a1 || a2 ? HOSTED_EINVAL : hosted_events_eoi(ev, a0);
@@ -951,7 +973,8 @@ after_switch:
 		/* A physical IRQ or host scheduling may have crossed a deadline. */
 		if (ev->armed)
 			hosted_events_update(ev, hosted_counter());
-		WRITE_ONCE(sd->event_hint, ev->pending && !ev->active && !ev->irq_masked);
+		WRITE_ONCE(sd->event_hint, hosted_events_enabled(ev) &&
+			   (ev->pending || hosted_rx_ready(vcpu)));
 	}
 	/* Do not persist console input bytes in diagnostics. */
 	hosted_ledger_record(sd->call_id, a0, a1, a2,

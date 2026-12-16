@@ -17,5 +17,7 @@ void hosted_io_end(struct hosted_io *io);
 u64 hosted_io_capacity(struct hosted_io *io);
 const void *hosted_io_read_block(struct hosted_vcpu *vcpu, u64 block);
 void hosted_io_tx(struct hosted_io *io, const char *buf, unsigned int len);
+bool hosted_io_rx_pending(struct hosted_io *io);
+bool hosted_io_claim_rx(struct hosted_io *io);
 long hosted_io_rx(struct hosted_io *io);
 #endif

@@ -22,11 +22,16 @@ int main(void)
 	assert(hosted_events_claim(&ev, 2) == HOSTED_EINVAL);
 	assert(!hosted_events_claim(&ev, 0));
 	ev.irq_masked = true;
+	assert(!hosted_events_enabled(&ev));
 	assert(!hosted_events_claim(&ev, 1));
 	assert(ev.pending && !hosted_wait_ns(&ev, 10, 0, false, 0));
 	ev.irq_masked = false;
+	assert(hosted_events_enabled(&ev));
 	assert(hosted_events_claim(&ev, 1) == HOSTED_EVENT_TIMER);
 	assert(!hosted_events_claim(&ev, 1));
+	assert(!hosted_events_enabled(&ev));
+	assert(hosted_events_eoi(&ev, HOSTED_EVENT_CONSOLE_RX) == HOSTED_EINVAL);
+	assert(ev.active);
 	assert(hosted_events_eoi(&ev, 2) == HOSTED_EINVAL);
 
 	/* The handler reprograms the clock before acknowledging the first IRQ. */

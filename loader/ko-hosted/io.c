@@ -2,6 +2,7 @@
 /* One exclusive VMM fd. The CPU0 worker retains its switch frame during I/O.
  * Lock order: control -> io. Never hold either over userspace or a wait.
  */
+#include <linux/atomic.h>
 #include <linux/fs.h>
 #include <linux/kfifo.h>
 #include <linux/miscdevice.h>
@@ -18,6 +19,7 @@ struct hosted_io {
 	wait_queue_head_t poll;
 	struct hosted_vm *vm;
 	bool opened, started, live;
+	atomic_t rx_kick;
 	enum io_phase phase;
 	u64 blocks, serial, index, dropped;
 	DECLARE_KFIFO(tx, u8, 65536);
@@ -42,6 +44,7 @@ static int io_open(struct inode *inode, struct file *file)
 		io->started = false;
 		kfifo_reset(&io->tx);
 		kfifo_reset(&io->rx);
+		atomic_set(&io->rx_kick, 0);
 		file->private_data = io;
 	}
 	mutex_unlock(&io->lock);
@@ -78,6 +81,7 @@ void hosted_io_reset(struct hosted_io *io)
 {
 	mutex_lock(&io->lock);
 	kfifo_reset(&io->rx);
+	atomic_set(&io->rx_kick, 0);
 	kfifo_reset(&io->tx);
 	mutex_unlock(&io->lock);
 }
@@ -103,6 +107,17 @@ void hosted_io_tx(struct hosted_io *io, const char *buf, unsigned int len)
 	io->dropped += len - kfifo_in(&io->tx, buf, len);
 	mutex_unlock(&io->lock);
 	wake_up(&io->poll);
+}
+
+/* This edge only schedules khvcd. It never consumes input or owns EOI. */
+bool hosted_io_rx_pending(struct hosted_io *io)
+{
+	return io && atomic_read(&io->rx_kick);
+}
+
+bool hosted_io_claim_rx(struct hosted_io *io)
+{
+	return atomic_xchg(&io->rx_kick, 0);
 }
 
 long hosted_io_rx(struct hosted_io *io)
@@ -230,8 +245,11 @@ static ssize_t io_write(struct file *file, const char __user *buf, size_t count,
 			rc = -EINVAL;
 		else if (kfifo_avail(&io->rx) < h.len)
 			rc = -EAGAIN;
-		else
+		else {
 			kfifo_in(&io->rx, payload, h.len);
+			atomic_set(&io->rx_kick, 1);
+			wake_up(&io->vm->vcpu.wait);
+		}
 	} else if ((h.type == HIO_DATA && h.len == HIO_BLOCK_SIZE) ||
 		   (h.type == HIO_ERROR && !h.len)) {
 		if (io->phase != IO_SENT || h.id != io->serial || h.block != io->index) {

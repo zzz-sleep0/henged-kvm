@@ -34,11 +34,17 @@ static inline void hosted_events_update(struct hosted_events *ev, hosted_u64 now
 	}
 }
 
+/* Timer and console notifications share the logical interrupt gate. */
+static inline bool hosted_events_enabled(const struct hosted_events *ev)
+{
+	return !ev->irq_masked && !ev->active;
+}
+
 static inline long hosted_events_claim(struct hosted_events *ev, hosted_u64 enabled)
 {
 	if (enabled > 1)
 		return HOSTED_EINVAL;
-	if (!enabled || ev->irq_masked || !ev->pending || ev->active)
+	if (!enabled || !hosted_events_enabled(ev) || !ev->pending)
 		return HOSTED_OK;
 	ev->pending = false;
 	ev->active = true;

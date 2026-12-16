@@ -116,6 +116,13 @@ int main(int argc, char **argv)
 	const char *action;
 	int disk = -1, io = -1;
 
+	if (argc == 2 && !strcmp(argv[1], "console")) {
+		if (console_attach()) {
+			perror("console");
+			return EXIT_FAILURE;
+		}
+		return 0;
+	}
 	if (argc == 4 && !strcmp(argv[1], "--device")) {
 		device = argv[2];
 		argv += 2;
@@ -133,7 +140,7 @@ int main(int argc, char **argv)
 			return EXIT_FAILURE;
 		}
 	} else if (argc != 2)
-		fail("Usage: hosted [--device DIR] status|prepare|start|stop|reset|release|machine IMAGE", NULL);
+		fail("Usage: hosted [--device DIR] status|prepare|start|stop|reset|release|console|machine IMAGE", NULL);
 	action = argv[1];
 	if (chdir(device)) {
 		perror(device);
