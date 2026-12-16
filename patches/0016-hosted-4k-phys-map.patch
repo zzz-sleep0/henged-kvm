@@ -1,6 +1,6 @@
 diff --git a/arch/arm64/include/asm/hosted-mem.h b/arch/arm64/include/asm/hosted-mem.h
 new file mode 100644
-index 0000000..39da9ef
+index 000000000..39da9efb3
 --- /dev/null
 +++ b/arch/arm64/include/asm/hosted-mem.h
 @@ -0,0 +1,34 @@
@@ -39,7 +39,7 @@ index 0000000..39da9ef
 +
 +#endif /* __ASM_HOSTED_MEM_H */
 diff --git a/arch/arm64/include/asm/pgtable.h b/arch/arm64/include/asm/pgtable.h
-index a474c9f..cde93e8 100644
+index a474c9fb4..cde93e8b9 100644
 --- a/arch/arm64/include/asm/pgtable.h
 +++ b/arch/arm64/include/asm/pgtable.h
 @@ -39,6 +39,9 @@
@@ -97,7 +97,7 @@ index a474c9f..cde93e8 100644
  }
  #endif
 diff --git a/arch/arm64/kernel/hosted.c b/arch/arm64/kernel/hosted.c
-index eacb0a7..bf542db 100644
+index efdf991c9..61b83e2d4 100644
 --- a/arch/arm64/kernel/hosted.c
 +++ b/arch/arm64/kernel/hosted.c
 @@ -33,9 +33,29 @@
@@ -131,7 +131,7 @@ index eacb0a7..bf542db 100644
  
  /*
 diff --git a/arch/arm64/kernel/pi/map_range.c b/arch/arm64/kernel/pi/map_range.c
-index 9c2ccde..8b143da 100644
+index 9c2ccde8e..8b143dab9 100644
 --- a/arch/arm64/kernel/pi/map_range.c
 +++ b/arch/arm64/kernel/pi/map_range.c
 @@ -40,6 +40,9 @@ void __init map_range(phys_addr_t *pte, u64 start, u64 end, phys_addr_t pa,
@@ -156,7 +156,7 @@ index 9c2ccde..8b143da 100644
  			 * This chunk needs a finer grained mapping. Create a
  			 * table mapping if necessary and recurse.
 diff --git a/arch/arm64/kernel/vmlinux.lds.S b/arch/arm64/kernel/vmlinux.lds.S
-index af236b8..5dbe2a5 100644
+index af236b846..5dbe2a5b2 100644
 --- a/arch/arm64/kernel/vmlinux.lds.S
 +++ b/arch/arm64/kernel/vmlinux.lds.S
 @@ -383,6 +383,15 @@ SECTIONS
@@ -176,7 +176,7 @@ index af236b8..5dbe2a5 100644
  	__pecoff_data_size = ABSOLUTE(. - __initdata_begin);
  	_end = .;
 diff --git a/arch/arm64/mm/mmu.c b/arch/arm64/mm/mmu.c
-index 75af74a..c17c322 100644
+index 75af74a45..c17c32224 100644
 --- a/arch/arm64/mm/mmu.c
 +++ b/arch/arm64/mm/mmu.c
 @@ -488,6 +488,9 @@ static int __create_pgd_mapping_locked(pgd_t *pgdir, phys_addr_t phys,
@@ -200,7 +200,7 @@ index 75af74a..c17c322 100644
  	if (bbml3)
 diff --git a/include/linux/hosted-memory.h b/include/linux/hosted-memory.h
 new file mode 100644
-index 0000000..94f770b
+index 000000000..94f770b00
 --- /dev/null
 +++ b/include/linux/hosted-memory.h
 @@ -0,0 +1,141 @@

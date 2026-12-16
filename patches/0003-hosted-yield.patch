@@ -1,5 +1,5 @@
 diff --git a/arch/arm64/kernel/Makefile b/arch/arm64/kernel/Makefile
-index fc5d1a0..5a9120c 100644
+index fc5d1a0c3..5a9120c93 100644
 --- a/arch/arm64/kernel/Makefile
 +++ b/arch/arm64/kernel/Makefile
 @@ -37,7 +37,7 @@ obj-y			:= debug-monitors.o entry.o irq.o fpsimd.o		\
@@ -12,7 +12,7 @@ index fc5d1a0..5a9120c 100644
  obj-$(CONFIG_COMPAT)			+= sys32.o signal32.o			\
  					   sys_compat.o
 diff --git a/arch/arm64/kernel/head.S b/arch/arm64/kernel/head.S
-index 10833de..84c1cee 100644
+index 10833ded1..84c1cee74 100644
 --- a/arch/arm64/kernel/head.S
 +++ b/arch/arm64/kernel/head.S
 @@ -151,6 +151,9 @@ SYM_CODE_START(__hosted_entry)
@@ -26,7 +26,7 @@ index 10833de..84c1cee 100644
  	mov	x0, #1
  	mov	x1, #0x45
 diff --git a/init/main.c b/init/main.c
-index f147803..6349795 100644
+index f14780345..634979575 100644
 --- a/init/main.c
 +++ b/init/main.c
 @@ -26,6 +26,7 @@
@@ -130,7 +130,7 @@ index f147803..6349795 100644
  
  	/*
 diff --git a/kernel/sched/idle.c b/kernel/sched/idle.c
-index 717d566..b93573f 100644
+index 717d566b0..b93573f1e 100644
 --- a/kernel/sched/idle.c
 +++ b/kernel/sched/idle.c
 @@ -12,6 +12,8 @@

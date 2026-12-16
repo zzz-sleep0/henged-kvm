@@ -1,5 +1,5 @@
 diff --git a/drivers/tty/hvc/Kconfig b/drivers/tty/hvc/Kconfig
-index 5866195..7b72638 100644
+index 5866195de..7b72638a6 100644
 --- a/drivers/tty/hvc/Kconfig
 +++ b/drivers/tty/hvc/Kconfig
 @@ -1,5 +1,14 @@
@@ -18,7 +18,7 @@ index 5866195..7b72638 100644
  	bool
  	help
 diff --git a/drivers/tty/hvc/Makefile b/drivers/tty/hvc/Makefile
-index 98880e3..715993d 100644
+index 98880e357..715993def 100644
 --- a/drivers/tty/hvc/Makefile
 +++ b/drivers/tty/hvc/Makefile
 @@ -1,4 +1,5 @@
@@ -29,7 +29,7 @@ index 98880e3..715993d 100644
  obj-$(CONFIG_HVC_OLD_HVSI)	+= hvsi.o
 diff --git a/drivers/tty/hvc/hvc_hosted.c b/drivers/tty/hvc/hvc_hosted.c
 new file mode 100644
-index 0000000..d24fd25
+index 000000000..d24fd2541
 --- /dev/null
 +++ b/drivers/tty/hvc/hvc_hosted.c
 @@ -0,0 +1,61 @@

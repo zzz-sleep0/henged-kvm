@@ -1,17 +1,17 @@
 diff --git a/arch/arm64/include/asm/hosted.h b/arch/arm64/include/asm/hosted.h
-index ffe9ce8..7c95756 100644
+index 9a7f7367c..ca929fca3 100644
 --- a/arch/arm64/include/asm/hosted.h
 +++ b/arch/arm64/include/asm/hosted.h
-@@ -59,6 +59,7 @@ void hosted_reset(u64 reason) __noreturn;
+@@ -59,6 +59,7 @@ void hosted_reset(u64 reason);
   * CONFIG_HOSTED branches in the generic files call into these.
   */
  #ifdef CONFIG_HOSTED
 +void __init hosted_console_init(void);
  void __init hosted_init_IRQ(void);
- void __init hosted_time_init(void);
- void hosted_timer_interrupt(void);
+ #endif
+ 
 diff --git a/arch/arm64/kernel/setup.c b/arch/arm64/kernel/setup.c
-index 0e74418..ce15786 100644
+index 0e74418a4..ce15786ae 100644
 --- a/arch/arm64/kernel/setup.c
 +++ b/arch/arm64/kernel/setup.c
 @@ -42,6 +42,7 @@
@@ -33,17 +33,17 @@ index 0e74418..ce15786 100644
  
  	dynamic_scs_init();
 diff --git a/arch/arm64/machine/Makefile b/arch/arm64/machine/Makefile
-index 2424288..7c9497d 100644
+index a9fa38f2a..245766438 100644
 --- a/arch/arm64/machine/Makefile
 +++ b/arch/arm64/machine/Makefile
 @@ -10,3 +10,4 @@
  # entries relative to the Makefile that names them.
  
- obj-$(CONFIG_HOSTED)	+= irq.o time.o
+ obj-$(CONFIG_HOSTED)	+= irq.o
 +obj-$(CONFIG_PRINTK)	+= console.o
 diff --git a/arch/arm64/machine/console.c b/arch/arm64/machine/console.c
 new file mode 100644
-index 0000000..8e2ffc7
+index 000000000..8e2ffc724
 --- /dev/null
 +++ b/arch/arm64/machine/console.c
 @@ -0,0 +1,54 @@

@@ -1,5 +1,5 @@
 diff --git a/arch/arm64/include/asm/hosted.h b/arch/arm64/include/asm/hosted.h
-index 7c95756..0f38794
+index ca929fca3..cbef443f0 100644
 --- a/arch/arm64/include/asm/hosted.h
 +++ b/arch/arm64/include/asm/hosted.h
 @@ -47,6 +47,8 @@ u64 hosted_time_freq(void);
@@ -12,7 +12,7 @@ index 7c95756..0f38794
  long hosted_console(const char *buf, unsigned int len);
  long hosted_smp_start(u64 cpu, u64 entry);
 diff --git a/arch/arm64/kernel/entry-common.c b/arch/arm64/kernel/entry-common.c
-index 4d30dbb..3ab9edc
+index 4d30dbbd7..3ab9edc1d 100644
 --- a/arch/arm64/kernel/entry-common.c
 +++ b/arch/arm64/kernel/entry-common.c
 @@ -22,6 +22,7 @@
@@ -48,7 +48,7 @@ index 4d30dbb..3ab9edc
  
  	if (!IS_ENABLED(CONFIG_HOSTED))
 diff --git a/arch/arm64/kernel/entry.S b/arch/arm64/kernel/entry.S
-index 58d470f..dc30e83
+index 58d470f64..dc30e83e5 100644
 --- a/arch/arm64/kernel/entry.S
 +++ b/arch/arm64/kernel/entry.S
 @@ -430,10 +430,11 @@ alternative_else_nop_endif
@@ -66,7 +66,7 @@ index 58d470f..dc30e83
  	msr	elr_el1, x21			// set up the return data
  	msr	spsr_el1, x22
 diff --git a/arch/arm64/kernel/hosted.c b/arch/arm64/kernel/hosted.c
-index bf542db..40fb2ec
+index 61b83e2d4..bbe6cefb1 100644
 --- a/arch/arm64/kernel/hosted.c
 +++ b/arch/arm64/kernel/hosted.c
 @@ -78,6 +78,20 @@ static noinline u64 hosted_call(u64 id, u64 a0, u64 a1, u64 a2)
@@ -87,14 +87,14 @@ index bf542db..40fb2ec
 +		fn(HOSTED_CALL_HOST_IRQ, 0, 0, 0);
 +}
 +
- /* Keep the ABI refusal negative. The wire codes are private to this ABI. */
+ /* A refusal is reported as a negative errno so callers can branch on it. */
  static long hosted_status(u64 rc)
  {
 diff --git a/include/linux/hosted-abi.h b/include/linux/hosted-abi.h
-index dbaff77..5edefef
+index b6769a91c..fef2d4dde 100644
 --- a/include/linux/hosted-abi.h
 +++ b/include/linux/hosted-abi.h
-@@ -74,7 +74,8 @@
+@@ -73,7 +73,8 @@
  #define HOSTED_CALL_MEMORY		23	/* arg0 = bytes, arg1 = flags  */
  #define HOSTED_CALL_RESET		24	/* arg0 = reason               */
  #define HOSTED_CALL_FAIL		25	/* arg0 = reason, never returns */

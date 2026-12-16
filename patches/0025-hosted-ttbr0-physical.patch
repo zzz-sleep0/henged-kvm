@@ -1,0 +1,58 @@
+diff --git a/arch/arm64/include/asm/mmu_context.h b/arch/arm64/include/asm/mmu_context.h
+index 803b68758..52f151c01 100644
+--- a/arch/arm64/include/asm/mmu_context.h
++++ b/arch/arm64/include/asm/mmu_context.h
+@@ -25,6 +25,9 @@
+ #include <asm/cputype.h>
+ #include <asm/sysreg.h>
+ #include <asm/tlbflush.h>
++#ifdef CONFIG_HOSTED
++#include <asm/hosted-mem.h>
++#endif
+ 
+ extern bool rodata_full;
+ 
+@@ -42,7 +45,13 @@ static inline void contextidr_thread_switch(struct task_struct *next)
+  */
+ static inline void cpu_set_reserved_ttbr0_nosync(void)
+ {
+-	unsigned long ttbr = phys_to_ttbr(__pa_symbol(reserved_pg_dir));
++	unsigned long ttbr;
++
++#ifdef CONFIG_HOSTED
++	ttbr = phys_to_ttbr(hosted_guest_to_host_phys(__pa_symbol(reserved_pg_dir)));
++#else
++	ttbr = phys_to_ttbr(__pa_symbol(reserved_pg_dir));
++#endif
+ 
+ 	write_sysreg(ttbr, ttbr0_el1);
+ }
+diff --git a/arch/arm64/mm/context.c b/arch/arm64/mm/context.c
+index 0f4a28b87..57c6a92b7 100644
+--- a/arch/arm64/mm/context.c
++++ b/arch/arm64/mm/context.c
+@@ -14,6 +14,9 @@
+ 
+ #include <asm/cpufeature.h>
+ #include <asm/mmu_context.h>
++#ifdef CONFIG_HOSTED
++#include <asm/hosted-mem.h>
++#endif
+ #include <asm/smp.h>
+ #include <asm/tlbflush.h>
+ 
+@@ -350,7 +353,13 @@ void cpu_do_switch_mm(phys_addr_t pgd_phys, struct mm_struct *mm)
+ {
+ 	unsigned long ttbr1 = read_sysreg(ttbr1_el1);
+ 	unsigned long asid = ASID(mm);
+-	unsigned long ttbr0 = phys_to_ttbr(pgd_phys);
++	unsigned long ttbr0;
++
++#ifdef CONFIG_HOSTED
++	/* TTBR0 holds a host physical address, not a Guest physical address. */
++	pgd_phys = hosted_guest_to_host_phys(pgd_phys);
++#endif
++	ttbr0 = phys_to_ttbr(pgd_phys);
+ 
+ 	/* Skip CNP for the reserved ASID */
+ 	if (system_supports_cnp() && asid)

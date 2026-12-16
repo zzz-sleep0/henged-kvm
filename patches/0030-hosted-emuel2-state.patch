@@ -1,0 +1,1126 @@
+diff --git a/arch/arm64/include/asm/cpufeature.h b/arch/arm64/include/asm/cpufeature.h
+index 7d7b8eb7f..82487aa83 100644
+--- a/arch/arm64/include/asm/cpufeature.h
++++ b/arch/arm64/include/asm/cpufeature.h
+@@ -812,7 +812,8 @@ static __always_inline bool system_supports_tpidr2(void)
+ 
+ static __always_inline bool system_supports_fpmr(void)
+ {
+-	return alternative_has_cap_unlikely(ARM64_HAS_FPMR);
++	return !IS_ENABLED(CONFIG_HOSTED) &&
++	       alternative_has_cap_unlikely(ARM64_HAS_FPMR);
+ }
+ 
+ static __always_inline bool system_supports_cnp(void)
+diff --git a/arch/arm64/include/asm/el2_setup.h b/arch/arm64/include/asm/el2_setup.h
+index 12a500181..131919d50 100644
+--- a/arch/arm64/include/asm/el2_setup.h
++++ b/arch/arm64/include/asm/el2_setup.h
+@@ -518,6 +518,8 @@
+ #endif
+ 
+ .macro finalise_el2_state
++#ifndef CONFIG_HOSTED
++	/* MPAM is host-owned; the guest must not program MPAM2/MPAMHCR/MPAMIDR. */
+ 	check_override id_aa64pfr0, ID_AA64PFR0_EL1_MPAM_SHIFT, .Linit_mpam_\@, .Lmpam_minor_\@, x1, x2
+ .Lmpam_minor_\@:
+ 	check_override id_aa64pfr1, ID_AA64PFR1_EL1_MPAM_frac_SHIFT, .Linit_mpam_\@, .Lskip_mpam_\@, x1, x2
+@@ -531,6 +533,7 @@
+ 	msr_s   SYS_MPAMHCR_EL2, xzr		// clear TRAP_MPAMIDR_EL1 -> EL2
+ 
+ .Lskip_mpam_\@:
++#endif
+ 	check_override id_aa64pfr1, ID_AA64PFR1_EL1_GCS_SHIFT, .Linit_gcs_\@, .Lskip_gcs_\@, x1, x2
+ 
+ .Linit_gcs_\@:
+diff --git a/arch/arm64/include/asm/hosted.h b/arch/arm64/include/asm/hosted.h
+index 676c74852..cbcefc10d 100644
+--- a/arch/arm64/include/asm/hosted.h
++++ b/arch/arm64/include/asm/hosted.h
+@@ -23,7 +23,7 @@ void hosted_idle(u64 max_ns);
+ void hosted_yield(void);
+ /* EL2-trap emulation SMCCC entry point: arg0 is a guest-VA frame. */
+ u64 emuel2_smccc_call(u64 frame_va);
+-void hosted_exit(u64 reason);
++void hosted_exit(u64 reason) __noreturn;
+ 
+ /*
+  * Hand a fatal condition to the loader and never come back.  Unlike
+@@ -59,7 +59,7 @@ long hosted_smp_start(u64 cpu, u64 entry);
+ long hosted_memory_request(u64 bytes, phys_addr_t *out_pa);
+ s64 hosted_block_query(void);
+ long hosted_block_read(u64 block, phys_addr_t gpa);
+-void hosted_reset(u64 reason);
++void hosted_reset(u64 reason) __noreturn;
+ 
+ /*
+  * Machine layer entry points (arch/arm64/machine/).  Each replaces one
+@@ -69,6 +69,8 @@ void hosted_reset(u64 reason);
+ #ifdef CONFIG_HOSTED
+ void __init hosted_console_init(void);
+ void __init hosted_init_IRQ(void);
++void __init hosted_time_init(void);
++void hosted_timer_interrupt(void);
+ #endif
+ 
+-#endif /* __ASM_HOSTED_H */
+\ No newline at end of file
++#endif /* __ASM_HOSTED_H */
+diff --git a/arch/arm64/include/asm/irqflags.h b/arch/arm64/include/asm/irqflags.h
+index a8cb5a5c9..e5d870448 100644
+--- a/arch/arm64/include/asm/irqflags.h
++++ b/arch/arm64/include/asm/irqflags.h
+@@ -5,10 +5,66 @@
+ #ifndef __ASM_IRQFLAGS_H
+ #define __ASM_IRQFLAGS_H
+ 
++#include <linux/compiler.h>
++
+ #include <asm/barrier.h>
+ #include <asm/ptrace.h>
+ #include <asm/sysreg.h>
+ 
++#ifdef CONFIG_HOSTED
++/*
++ * Each guest image has one cooperative vCPU. Its local IRQ mask governs
++ * event delivery at explicit poll points. Keep these primitives inline
++ * and free of hostcalls, logging and per-CPU dependencies so they also
++ * work in early boot and inside raw spinlocks.
++ *
++ * Only PSR_I_BIT is meaningful in saved guest flags. DAIF and the GIC
++ * priority mask remain under host control.
++ */
++extern unsigned long hosted_irq_mask;
++
++static __always_inline unsigned long arch_local_save_flags(void)
++{
++	return READ_ONCE(hosted_irq_mask);
++}
++
++static __always_inline bool arch_irqs_disabled_flags(unsigned long flags)
++{
++	return flags & PSR_I_BIT;
++}
++
++static __always_inline bool arch_irqs_disabled(void)
++{
++	return arch_irqs_disabled_flags(arch_local_save_flags());
++}
++
++static __always_inline void arch_local_irq_restore(unsigned long flags)
++{
++	barrier();
++	WRITE_ONCE(hosted_irq_mask, flags & PSR_I_BIT);
++	barrier();
++}
++
++static __always_inline void arch_local_irq_enable(void)
++{
++	arch_local_irq_restore(0);
++}
++
++static __always_inline void arch_local_irq_disable(void)
++{
++	arch_local_irq_restore(PSR_I_BIT);
++}
++
++static __always_inline unsigned long arch_local_irq_save(void)
++{
++	unsigned long flags = arch_local_save_flags();
++
++	arch_local_irq_disable();
++	return flags;
++}
++
++#else /* !CONFIG_HOSTED */
++
+ /*
+  * Aarch64 has flags for masking: Debug, Asynchronous (serror), Interrupts and
+  * FIQ exceptions, in the 'daif' register. We mask and unmask them in 'daif'
+@@ -196,4 +252,6 @@ static __always_inline void arch_local_irq_restore(unsigned long flags)
+ 	}
+ }
+ 
++#endif /* CONFIG_HOSTED */
++
+ #endif /* __ASM_IRQFLAGS_H */
+diff --git a/arch/arm64/include/asm/vdso/compat_gettimeofday.h b/arch/arm64/include/asm/vdso/compat_gettimeofday.h
+index a03e34b57..296c92063 100644
+--- a/arch/arm64/include/asm/vdso/compat_gettimeofday.h
++++ b/arch/arm64/include/asm/vdso/compat_gettimeofday.h
+@@ -111,6 +111,10 @@ static __always_inline u64 __arch_get_hw_counter(s32 clock_mode,
+ {
+ 	u64 res;
+ 
++#ifdef CONFIG_HOSTED
++	/* The hosted compat vDSO must never read the real architected counter. */
++	return 0;
++#else
+ 	/*
+ 	 * Core checks for mode already, so this raced against a concurrent
+ 	 * update. Return something. Core will do another round and then
+@@ -132,6 +136,7 @@ static __always_inline u64 __arch_get_hw_counter(s32 clock_mode,
+ 	isb();
+ 
+ 	return res;
++#endif
+ }
+ 
+ static __always_inline const struct vdso_time_data *__arch_get_vdso_u_time_data(void)
+diff --git a/arch/arm64/include/asm/vdso/gettimeofday.h b/arch/arm64/include/asm/vdso/gettimeofday.h
+index 96d2eccd4..c6c89d384 100644
+--- a/arch/arm64/include/asm/vdso/gettimeofday.h
++++ b/arch/arm64/include/asm/vdso/gettimeofday.h
+@@ -74,6 +74,10 @@ int clock_getres_fallback(clockid_t _clkid, struct __kernel_timespec *_ts)
+ static __always_inline u64 __arch_get_hw_counter(s32 clock_mode,
+ 						 const struct vdso_time_data *vd)
+ {
++#ifdef CONFIG_HOSTED
++	/* The hosted vDSO must never read the real architected counter. */
++	return 0;
++#else
+ 	/*
+ 	 * Core checks for mode already, so this raced against a concurrent
+ 	 * update. Return something. Core will do another round and then
+@@ -83,6 +87,7 @@ static __always_inline u64 __arch_get_hw_counter(s32 clock_mode,
+ 		return 0;
+ 
+ 	return __arch_counter_get_cntvct();
++#endif
+ }
+ 
+ #if IS_ENABLED(CONFIG_CC_IS_GCC) && IS_ENABLED(CONFIG_PAGE_SIZE_64KB)
+diff --git a/arch/arm64/kernel/cpufeature.c b/arch/arm64/kernel/cpufeature.c
+index 47e17caf8..25a807fc5 100644
+--- a/arch/arm64/kernel/cpufeature.c
++++ b/arch/arm64/kernel/cpufeature.c
+@@ -82,6 +82,7 @@
+ #include <asm/cpufeature.h>
+ #include <asm/cpu_ops.h>
+ #include <asm/fpsimd.h>
++#include <asm/hosted.h>
+ #include <asm/hwcap.h>
+ #include <asm/insn.h>
+ #include <asm/kvm_host.h>
+@@ -1191,6 +1192,7 @@ static __init void detect_system_supports_pseudo_nmi(void)
+ static inline void detect_system_supports_pseudo_nmi(void) { }
+ #endif
+ 
++#ifndef CONFIG_HOSTED
+ static bool detect_ftr_has_mpam(void)
+ {
+ 	u64 pfr0 = read_sanitised_ftr_reg(SYS_ID_AA64PFR0_EL1);
+@@ -1198,6 +1200,7 @@ static bool detect_ftr_has_mpam(void)
+ 
+ 	return id_aa64pfr0_mpam(pfr0) || id_aa64pfr1_mpamfrac(pfr1);
+ }
++#endif
+ 
+ static void __init init_cpu_features(void)
+ {
+@@ -1459,7 +1462,13 @@ u64 __read_sysreg_by_encoding(u32 sys_id)
+ 	read_sysreg_case(SYS_ID_AA64ISAR2_EL1);
+ 	read_sysreg_case(SYS_ID_AA64ISAR3_EL1);
+ 
++#ifdef CONFIG_HOSTED
++	case SYS_CNTFRQ_EL0:
++		val = hosted_time_freq();
++		break;
++#else
+ 	read_sysreg_case(SYS_CNTFRQ_EL0);
++#endif
+ 	read_sysreg_case(SYS_CTR_EL0);
+ 	read_sysreg_case(SYS_DCZID_EL0);
+ 
+@@ -1613,6 +1622,14 @@ static bool has_useable_gicv3_cpuif(const struct arm64_cpu_capabilities *entry,
+ {
+ 	bool has_sre;
+ 
++	/*
++	 * A hosted guest has no GIC CPU interface. The host owns the physical
++	 * GIC and forwards interrupts through the loader; probing ICC_SRE_EL1
++	 * here would access real interrupt-controller state.
++	 */
++	if (IS_ENABLED(CONFIG_HOSTED))
++		return false;
++
+ 	if (!has_cpuid_feature(entry, scope))
+ 		return false;
+ 
+@@ -2388,16 +2405,30 @@ cpucap_panic_on_conflict(const struct arm64_cpu_capabilities *cap)
+ static bool
+ test_has_mpam(const struct arm64_cpu_capabilities *entry, int scope)
+ {
++#ifdef CONFIG_HOSTED
++	(void)entry;
++	(void)scope;
++	/*
++	 * MPAM is host-owned memory-system state.  The guest cannot save,
++	 * restore or virtualise MPAM1/MPAM0/MPAMIDR, so it must not probe
++	 * firmware state or enable MPAM on the shared CPU.
++	 */
++	return false;
++#else
+ 	if (!detect_ftr_has_mpam())
+ 		return false;
+ 
+ 	/* Check firmware actually enabled MPAM on this cpu. */
+ 	return (read_sysreg_s(SYS_MPAM1_EL1) & MPAM1_EL1_MPAMEN);
++#endif
+ }
+ 
+ static void
+ cpu_enable_mpam(const struct arm64_cpu_capabilities *entry)
+ {
++#ifdef CONFIG_HOSTED
++	(void)entry;
++#else
+ 	int cpu = smp_processor_id();
+ 	u64 regval = 0;
+ 
+@@ -2411,23 +2442,38 @@ cpu_enable_mpam(const struct arm64_cpu_capabilities *entry)
+ 
+ 	/* Synchronising the EL0 write is left until the ERET to EL0 */
+ 	write_sysreg_s(regval, SYS_MPAM0_EL1);
++#endif
+ }
+ 
+ static bool
+ test_has_mpam_hcr(const struct arm64_cpu_capabilities *entry, int scope)
+ {
++#ifdef CONFIG_HOSTED
++	(void)entry;
++	(void)scope;
++	return false;
++#else
+ 	u64 idr = read_sanitised_ftr_reg(SYS_MPAMIDR_EL1);
+ 
+ 	return idr & MPAMIDR_EL1_HAS_HCR;
++#endif
+ }
+ 
+ static bool
+ test_has_gicv5_legacy(const struct arm64_cpu_capabilities *entry, int scope)
+ {
++#ifdef CONFIG_HOSTED
++	/*
++	 * The host owns every GIC CPU interface register.  Do not probe the
++	 * real GICv5 ID register from the guest world.
++	 */
++	return false;
++#else
+ 	if (!this_cpu_has_cap(ARM64_HAS_GICV5_CPUIF))
+ 		return false;
+ 
+ 	return !!(read_sysreg_s(SYS_ICC_IDR0_EL1) & ICC_IDR0_EL1_GCIE_LEGACY);
++#endif
+ }
+ 
+ static const struct arm64_cpu_capabilities arm64_features[] = {
+@@ -2977,6 +3023,7 @@ static const struct arm64_cpu_capabilities arm64_features[] = {
+ 		.type = ARM64_CPUCAP_SYSTEM_FEATURE,
+ 		.matches = has_lpa2,
+ 	},
++#ifndef CONFIG_HOSTED
+ 	{
+ 		.desc = "FPMR",
+ 		.type = ARM64_CPUCAP_SYSTEM_FEATURE,
+@@ -2985,6 +3032,7 @@ static const struct arm64_cpu_capabilities arm64_features[] = {
+ 		.cpu_enable = cpu_enable_fpmr,
+ 		ARM64_CPUID_FIELDS(ID_AA64PFR2_EL1, FPMR, IMP)
+ 	},
++#endif
+ #ifdef CONFIG_ARM64_VA_BITS_52
+ 	{
+ 		.capability = ARM64_HAS_VA52,
+@@ -3217,7 +3265,9 @@ static const struct arm64_cpu_capabilities arm64_elf_hwcaps[] = {
+ 	HWCAP_CAP(ID_AA64PFR0_EL1, AdvSIMD, IMP, CAP_HWCAP, KERNEL_HWCAP_ASIMD),
+ 	HWCAP_CAP(ID_AA64PFR0_EL1, AdvSIMD, FP16, CAP_HWCAP, KERNEL_HWCAP_ASIMDHP),
+ 	HWCAP_CAP(ID_AA64PFR0_EL1, DIT, IMP, CAP_HWCAP, KERNEL_HWCAP_DIT),
++#ifndef CONFIG_HOSTED
+ 	HWCAP_CAP(ID_AA64PFR2_EL1, FPMR, IMP, CAP_HWCAP, KERNEL_HWCAP_FPMR),
++#endif
+ 	HWCAP_CAP(ID_AA64ISAR1_EL1, DPB, IMP, CAP_HWCAP, KERNEL_HWCAP_DCPOP),
+ 	HWCAP_CAP(ID_AA64ISAR1_EL1, DPB, DPB2, CAP_HWCAP, KERNEL_HWCAP_DCPODP),
+ 	HWCAP_CAP(ID_AA64ISAR1_EL1, JSCVT, IMP, CAP_HWCAP, KERNEL_HWCAP_JSCVT),
+@@ -3701,6 +3751,7 @@ static void verify_hyp_capabilities(void)
+ 	}
+ }
+ 
++#ifndef CONFIG_HOSTED
+ static void verify_mpam_capabilities(void)
+ {
+ 	u64 cpu_idr = read_cpuid(ID_AA64PFR0_EL1);
+@@ -3730,6 +3781,7 @@ static void verify_mpam_capabilities(void)
+ 		cpu_die_early();
+ 	}
+ }
++#endif
+ 
+ /*
+  * Run through the enabled system capabilities and enable() it on this CPU.
+@@ -3758,8 +3810,10 @@ static void verify_local_cpu_capabilities(void)
+ 	if (is_hyp_mode_available())
+ 		verify_hyp_capabilities();
+ 
++#ifndef CONFIG_HOSTED
+ 	if (system_supports_mpam())
+ 		verify_mpam_capabilities();
++#endif
+ }
+ 
+ void check_local_cpu_capabilities(void)
+diff --git a/arch/arm64/kernel/cpuinfo.c b/arch/arm64/kernel/cpuinfo.c
+index 94e6cd211..730fc1235 100644
+--- a/arch/arm64/kernel/cpuinfo.c
++++ b/arch/arm64/kernel/cpuinfo.c
+@@ -5,6 +5,7 @@
+  * Copyright (C) 2014 ARM Ltd.
+  */
+ #include <asm/arch_timer.h>
++#include <asm/hosted.h>
+ #include <asm/cache.h>
+ #include <asm/cpu.h>
+ #include <asm/cputype.h>
+@@ -452,7 +453,12 @@ static void __cpuinfo_store_cpu_32bit(struct cpuinfo_32bit *info)
+ 
+ static void __cpuinfo_store_cpu(struct cpuinfo_arm64 *info)
+ {
++#ifdef CONFIG_HOSTED
++	info->reg_cntfrq = arm64_ftr_reg_override(SYS_CNTFRQ_EL0,
++						 (u32)hosted_time_freq());
++#else
+ 	info->reg_cntfrq = arm64_ftr_reg_override(SYS_CNTFRQ_EL0, arch_timer_get_cntfrq());
++#endif
+ 	/*
+ 	 * Use the effective value of the CTR_EL0 than the raw value
+ 	 * exposed by the CPU. CTR_EL0.IDC field value must be interpreted
+@@ -488,8 +494,10 @@ static void __cpuinfo_store_cpu(struct cpuinfo_arm64 *info)
+ 	if (IS_ENABLED(CONFIG_ARM64_MTE) && id_aa64pfr1_mte(info->reg_id_aa64pfr1))
+ 		info->reg_gmid = read_cpuid_with_overrides(GMID_EL1);
+ 
++#ifndef CONFIG_HOSTED
+ 	if (id_aa64pfr0_mpam(info->reg_id_aa64pfr0) || id_aa64pfr1_mpamfrac(info->reg_id_aa64pfr1))
+ 		info->reg_mpamidr = read_cpuid_with_overrides(MPAMIDR_EL1);
++#endif
+ 
+ 	if (id_aa64pfr0_32bit_el0(info->reg_id_aa64pfr0))
+ 		__cpuinfo_store_cpu_32bit(&info->aarch32);
+diff --git a/arch/arm64/kernel/debug-monitors.c b/arch/arm64/kernel/debug-monitors.c
+index e271fbac5..f2dfb4032 100644
+--- a/arch/arm64/kernel/debug-monitors.c
++++ b/arch/arm64/kernel/debug-monitors.c
+@@ -125,10 +125,15 @@ NOKPROBE_SYMBOL(disable_debug_monitors);
+  */
+ static int clear_os_lock(unsigned int cpu)
+ {
++#ifdef CONFIG_HOSTED
++	/* OS lock is host debug state; the guest must not touch it. */
++	return 0;
++#else
+ 	write_sysreg(0, osdlr_el1);
+ 	write_sysreg(0, oslar_el1);
+ 	isb();
+ 	return 0;
++#endif
+ }
+ 
+ static int __init debug_monitors_init(void)
+diff --git a/arch/arm64/kernel/entry-common.c b/arch/arm64/kernel/entry-common.c
+index 3ab9edc1d..bb3b2ccc3 100644
+--- a/arch/arm64/kernel/entry-common.c
++++ b/arch/arm64/kernel/entry-common.c
+@@ -265,7 +265,9 @@ static void cortex_a76_erratum_1463225_svc_handler(void)
+ 	reg = read_sysreg(mdscr_el1);
+ 	val = reg | MDSCR_EL1_SS | MDSCR_EL1_KDE;
+ 	write_sysreg(val, mdscr_el1);
++#ifndef CONFIG_HOSTED
+ 	asm volatile("msr daifclr, #8");
++#endif
+ 	isb();
+ 
+ 	/* We will have taken a single-step exception by this point */
+diff --git a/arch/arm64/kernel/entry.S b/arch/arm64/kernel/entry.S
+index 0b7c5e0a3..f1386f9f8 100644
+--- a/arch/arm64/kernel/entry.S
++++ b/arch/arm64/kernel/entry.S
+@@ -446,11 +446,16 @@ alternative_else_nop_endif
+ 	.endif
+ 
+ #ifdef CONFIG_HOSTED
+-	/* Restore the logical guest mask; physical IRQs belong to the loader. */
++	/*
++	 * Restore the logical guest IRQ mask.  The loader owns the physical
++	 * exception masks: normal returns are always I=0, and the guest must
++	 * never take SError/FIQ away from the host.
++	 */
+ 	and	x0, x22, #PSR_I_BIT
+ 	str_l	x0, hosted_irq_mask, x1
+ 	bic	x22, x22, #PSR_I_BIT
+ 	orr	x22, x22, #PSR_F_BIT
++	orr	x22, x22, #PSR_A_BIT
+ #endif
+ 	msr	elr_el1, x21			// set up the return data
+ 	msr	spsr_el1, x22
+@@ -899,7 +904,9 @@ SYM_CODE_END(__bp_harden_el1_vectors)
+  *
+  */
+ SYM_FUNC_START(cpu_switch_to)
++#ifndef CONFIG_HOSTED
+ 	save_and_disable_daif x11
++#endif
+ 	mov	x10, #THREAD_CPU_CONTEXT
+ 	add	x8, x0, x10
+ 	mov	x9, sp
+@@ -923,16 +930,8 @@ SYM_FUNC_START(cpu_switch_to)
+ 	ptrauth_keys_install_kernel x1, x8, x9, x10
+ 	scs_save x0
+ 	scs_load_current
++#ifndef CONFIG_HOSTED
+ 	restore_irq x11
+-#ifdef CONFIG_HOSTED
+-	/*
+-	 * The scheduler enters cpu_switch_to() with physical IRQs masked on
+-	 * this CPU.  The guest's local_irq_restore() only changes the logical
+-	 * mask, so without this the next task would inherit a real DAIF.I=1
+-	 * and could block host timer/device IRQs indefinitely.  Physical IRQ
+-	 * delivery belongs to the loader.
+-	 */
+-	msr	daifclr, #2
+ #endif
+ 	ret
+ SYM_FUNC_END(cpu_switch_to)
+@@ -960,7 +959,9 @@ NOKPROBE(ret_from_fork)
+  * Calls func(regs) using this CPU's irq stack and shadow irq stack.
+  */
+ SYM_FUNC_START(call_on_irq_stack)
++#ifndef CONFIG_HOSTED
+ 	save_and_disable_daif x9
++#endif
+ #ifdef CONFIG_SHADOW_CALL_STACK
+ 	get_current_task x16
+ 	scs_save x16
+@@ -975,10 +976,14 @@ SYM_FUNC_START(call_on_irq_stack)
+ 
+ 	/* Move to the new stack and call the function there */
+ 	add	sp, x16, #IRQ_STACK_SIZE
++#ifndef CONFIG_HOSTED
+ 	restore_irq x9
++#endif
+ 	blr	x1
+ 
++#ifndef CONFIG_HOSTED
+ 	save_and_disable_daif x9
++#endif
+ 	/*
+ 	 * Restore the SP from the FP, and restore the FP and LR from the frame
+ 	 * record.
+@@ -986,7 +991,9 @@ SYM_FUNC_START(call_on_irq_stack)
+ 	mov	sp, x29
+ 	ldp	x29, x30, [sp], #16
+ 	scs_load_current
++#ifndef CONFIG_HOSTED
+ 	restore_irq x9
++#endif
+ 	ret
+ SYM_FUNC_END(call_on_irq_stack)
+ NOKPROBE(call_on_irq_stack)
+diff --git a/arch/arm64/kernel/fpsimd.c b/arch/arm64/kernel/fpsimd.c
+index ecfa21615..d7dcfa270 100644
+--- a/arch/arm64/kernel/fpsimd.c
++++ b/arch/arm64/kernel/fpsimd.c
+@@ -420,8 +420,10 @@ static void task_fpsimd_load(void)
+ 			restore_ffr = system_supports_fa64();
+ 	}
+ 
++#ifndef CONFIG_HOSTED
+ 	if (system_supports_fpmr())
+ 		write_sysreg_s(current->thread.uw.fpmr, SYS_FPMR);
++#endif
+ 
+ 	if (restore_sve_regs) {
+ 		WARN_ON_ONCE(current->thread.fp_type != FP_STATE_SVE);
+@@ -458,8 +460,10 @@ static void fpsimd_save_user_state(void)
+ 	if (test_thread_flag(TIF_FOREIGN_FPSTATE))
+ 		return;
+ 
++#ifndef CONFIG_HOSTED
+ 	if (system_supports_fpmr())
+ 		*(last->fpmr) = read_sysreg_s(SYS_FPMR);
++#endif
+ 
+ 	/*
+ 	 * Save SVE state if it is live.
+diff --git a/arch/arm64/kernel/hosted.c b/arch/arm64/kernel/hosted.c
+index 1d72ad0bb..cba9d9549 100644
+--- a/arch/arm64/kernel/hosted.c
++++ b/arch/arm64/kernel/hosted.c
+@@ -102,10 +102,10 @@ noinstr void hosted_host_irq(void)
+ 		fn(HOSTED_CALL_HOST_IRQ, spsr, elr, 0);
+ }
+ 
+-/* A refusal is reported as a negative errno so callers can branch on it. */
++/* Keep the ABI refusal negative. The wire codes are private to this ABI. */
+ static long hosted_status(u64 rc)
+ {
+-	return (s64)rc < 0 ? -(long)rc : 0;
++	return (s64)rc < 0 ? (long)rc : 0;
+ }
+ 
+ long hosted_vhw_query(unsigned int dev)
+@@ -168,7 +168,14 @@ void hosted_trace(u64 id)
+  */
+ void hosted_idle(u64 max_ns)
+ {
+-	hosted_call(HOSTED_CALL_IDLE, max_ns, 0, 0);
++#ifdef CONFIG_HOSTED
++	s64 events = hosted_call(HOSTED_CALL_IDLE, max_ns, 0, 0);
++
++	if (events < 0)
++		hosted_fail(HOSTED_STOP_FAULT);
++	if (events & HOSTED_EVENT_TIMER)
++		hosted_timer_interrupt();
++#endif
+ }
+ 
+ void hosted_yield(void)
+@@ -203,6 +210,7 @@ u64 emuel2_smccc_call(u64 frame_va)
+ void hosted_exit(u64 reason)
+ {
+ 	hosted_call(HOSTED_CALL_EXIT, reason, 0, 0);
++	hosted_fail(reason);
+ }
+ 
+ /*
+@@ -216,12 +224,12 @@ void hosted_exit(u64 reason)
+  *
+  * If the call does somehow return (a loader that does not implement
+  * HOSTED_CALL_FAIL), fall into a halted loop rather than continue with
+- * inconsistent state.  Architected halt, not a branch: nothing can be
+- * scheduled, and a spurious wakeup must not resume execution mid-fault.
++ * inconsistent state. An old loader can still understand EXIT_OLD.
+  */
+ void hosted_fail(u64 reason)
+ {
+ 	hosted_call(HOSTED_CALL_FAIL, reason, 0, 0);
++	hosted_call(HOSTED_CALL_EXIT_OLD, reason, 0, 0);
+ 
+ 	while (1)
+ 		cpu_relax();
+@@ -311,7 +319,7 @@ long hosted_memory_request(u64 bytes, phys_addr_t *out_pa)
+ 
+ 	rc = hosted_call(HOSTED_CALL_MEMORY, bytes, 0, 0);
+ 	if ((s64)rc < 0)
+-		return -(long)rc;
++		return (long)rc;
+ 	if (out_pa)
+ 		*out_pa = (phys_addr_t)rc;
+ 	return 0;
+@@ -331,6 +339,7 @@ long hosted_block_read(u64 block, phys_addr_t gpa)
+ void hosted_reset(u64 reason)
+ {
+ 	hosted_call(HOSTED_CALL_RESET, reason, 0, 0);
++	hosted_fail(reason);
+ }
+ 
+ /*
+diff --git a/arch/arm64/kernel/process.c b/arch/arm64/kernel/process.c
+index 315ad28cf..b0fec82fe 100644
+--- a/arch/arm64/kernel/process.c
++++ b/arch/arm64/kernel/process.c
+@@ -663,6 +663,14 @@ static void gcs_thread_switch(struct task_struct *next)
+  */
+ static void update_cntkctl_el1(struct task_struct *next)
+ {
++#ifdef CONFIG_HOSTED
++	/*
++	 * CNTKCTL_EL1 is host timer control state.  The hosted guest has no
++	 * EL0 hardware-timer interface to enable or disable; user time comes
++	 * from the software clock event/clocksource path.
++	 */
++	return;
++#else
+ 	struct thread_info *ti = task_thread_info(next);
+ 
+ 	if (test_ti_thread_flag(ti, TIF_TSC_SIGSEGV) ||
+@@ -673,6 +681,7 @@ static void update_cntkctl_el1(struct task_struct *next)
+ 		sysreg_clear_set(cntkctl_el1, ARCH_TIMER_USR_VCT_ACCESS_EN, 0);
+ 	else
+ 		sysreg_clear_set(cntkctl_el1, 0, ARCH_TIMER_USR_VCT_ACCESS_EN);
++#endif
+ }
+ 
+ static void cntkctl_thread_switch(struct task_struct *prev,
+diff --git a/arch/arm64/kernel/time.c b/arch/arm64/kernel/time.c
+index b5855eb74..ac0f2ea53 100644
+--- a/arch/arm64/kernel/time.c
++++ b/arch/arm64/kernel/time.c
+@@ -31,6 +31,7 @@
+ 
+ #include <asm/thread_info.h>
+ #include <asm/paravirt.h>
++#include <asm/hosted.h>
+ 
+ static bool profile_pc_cb(void *arg, unsigned long pc)
+ {
+@@ -54,6 +55,15 @@ EXPORT_SYMBOL(profile_pc);
+ 
+ void __init time_init(void)
+ {
++#ifdef CONFIG_HOSTED
++	/*
++	 * The architected timer belongs to the host: its frequency lives in
++	 * the shared CNTFRQ_EL0 and programming it would retarget host
++	 * events.  Rate and counter come through hostcalls instead.
++	 * See arch/arm64/machine/time.c.
++	 */
++	hosted_time_init();
++#else
+ 	u32 arch_timer_rate;
+ 
+ 	of_clk_init(NULL);
+@@ -69,4 +79,5 @@ void __init time_init(void)
+ 	lpj_fine = arch_timer_rate / HZ;
+ 
+ 	pv_time_init();
++#endif
+ }
+diff --git a/arch/arm64/kernel/traps.c b/arch/arm64/kernel/traps.c
+index d6391ab20..0fc7386fa 100644
+--- a/arch/arm64/kernel/traps.c
++++ b/arch/arm64/kernel/traps.c
+@@ -39,6 +39,7 @@
+ #include <asm/esr.h>
+ #include <asm/exception.h>
+ #include <asm/extable.h>
++#include <asm/hosted.h>
+ #include <asm/insn.h>
+ #include <asm/kprobes.h>
+ #include <asm/text-patching.h>
+@@ -626,7 +627,11 @@ static void cntvct_read_handler(unsigned long esr, struct pt_regs *regs)
+ 	} else {
+ 		int rt = ESR_ELx_SYS64_ISS_RT(esr);
+ 
++#ifdef CONFIG_HOSTED
++		pt_regs_write_reg(regs, rt, hosted_time_counter());
++#else
+ 		pt_regs_write_reg(regs, rt, arch_timer_read_counter());
++#endif
+ 		arm64_skip_faulting_instruction(regs, AARCH64_INSN_SIZE);
+ 	}
+ }
+@@ -638,7 +643,11 @@ static void cntfrq_read_handler(unsigned long esr, struct pt_regs *regs)
+ 	} else {
+ 		int rt = ESR_ELx_SYS64_ISS_RT(esr);
+ 
++#ifdef CONFIG_HOSTED
++		pt_regs_write_reg(regs, rt, hosted_time_freq());
++#else
+ 		pt_regs_write_reg(regs, rt, arch_timer_get_rate());
++#endif
+ 		arm64_skip_faulting_instruction(regs, AARCH64_INSN_SIZE);
+ 	}
+ }
+@@ -735,7 +744,11 @@ static void compat_cntfrq_read_handler(unsigned long esr, struct pt_regs *regs)
+ {
+ 	int reg = (esr & ESR_ELx_CP15_32_ISS_RT_MASK) >> ESR_ELx_CP15_32_ISS_RT_SHIFT;
+ 
++#ifdef CONFIG_HOSTED
++	pt_regs_write_reg(regs, reg, hosted_time_freq());
++#else
+ 	pt_regs_write_reg(regs, reg, arch_timer_get_rate());
++#endif
+ 	arm64_skip_faulting_instruction(regs, 4);
+ }
+ 
+@@ -752,7 +765,11 @@ static void compat_cntvct_read_handler(unsigned long esr, struct pt_regs *regs)
+ {
+ 	int rt = (esr & ESR_ELx_CP15_64_ISS_RT_MASK) >> ESR_ELx_CP15_64_ISS_RT_SHIFT;
+ 	int rt2 = (esr & ESR_ELx_CP15_64_ISS_RT2_MASK) >> ESR_ELx_CP15_64_ISS_RT2_SHIFT;
++#ifdef CONFIG_HOSTED
++	u64 val = hosted_time_counter();
++#else
+ 	u64 val = arch_timer_read_counter();
++#endif
+ 
+ 	pt_regs_write_reg(regs, rt, lower_32_bits(val));
+ 	pt_regs_write_reg(regs, rt2, upper_32_bits(val));
+diff --git a/arch/arm64/lib/delay.c b/arch/arm64/lib/delay.c
+index e278e060e..9e00fa354 100644
+--- a/arch/arm64/lib/delay.c
++++ b/arch/arm64/lib/delay.c
+@@ -32,6 +32,7 @@ static inline unsigned long xloops_to_cycles(unsigned long xloops)
+  * Note that userspace cannot change the offset behind our back either,
+  * as the vcpu mutex is held as long as KVM_RUN is in progress.
+  */
++#ifndef CONFIG_HOSTED
+ static cycles_t notrace __delay_cycles(void)
+ {
+ 	guard(preempt_notrace)();
+@@ -63,6 +64,17 @@ void __delay(unsigned long cycles)
+ 	while ((__delay_cycles() - start) < cycles)
+ 		cpu_relax();
+ }
++#else
++void __delay(unsigned long cycles)
++{
++	/*
++	 * CNTVCT_EL0 and WFxT belong to the host.  The guest has no hardware
++	 * delay counter; a short busy loop is the software-only equivalent.
++	 */
++	while (cycles--)
++		cpu_relax();
++}
++#endif
+ EXPORT_SYMBOL(__delay);
+ 
+ inline void __const_udelay(unsigned long xloops)
+diff --git a/arch/arm64/machine/Makefile b/arch/arm64/machine/Makefile
+index 245766438..7c9497d97 100644
+--- a/arch/arm64/machine/Makefile
++++ b/arch/arm64/machine/Makefile
+@@ -9,5 +9,5 @@
+ # rule there says "../machine/" and not "machine/": kbuild resolves obj-y
+ # entries relative to the Makefile that names them.
+ 
+-obj-$(CONFIG_HOSTED)	+= irq.o
++obj-$(CONFIG_HOSTED)	+= irq.o time.o
+ obj-$(CONFIG_PRINTK)	+= console.o
+diff --git a/arch/arm64/machine/irq.c b/arch/arm64/machine/irq.c
+index ce593c606..428327414 100644
+--- a/arch/arm64/machine/irq.c
++++ b/arch/arm64/machine/irq.c
+@@ -32,10 +32,35 @@
+  *   hardware side - replaced here, because the hardware belongs to the host
+  */
+ 
++#include <linux/export.h>
+ #include <linux/init.h>
+ #include <linux/irq.h>
++#include <linux/ratelimit.h>
+ 
+ #include <asm/hosted.h>
++#include <asm/irqflags.h>
++#include <asm/ptrace.h>
++
++/* IRQ helpers can run before init_IRQ() or per-CPU setup. */
++unsigned long hosted_irq_mask = PSR_I_BIT;
++EXPORT_SYMBOL(hosted_irq_mask);
++
++/*
++ * The host keeps physical IRQs masked during guest execution. This
++ * fallback replaces default_handle_irq(), which would panic on entry.
++ *
++ * If this ever runs, an interrupt was routed to the guest as an architectural
++ * exception by accident.  The guest cannot service it: it owns no interrupt
++ * controller and has no way to acknowledge the source.  So report it once,
++ * refuse to pretend, and return -- the interrupt stays pending at the host,
++ * where it belongs.  A repeated storm is a bug to be fixed, not a reason to
++ * take the host down.
++ */
++static void hosted_handle_irq(struct pt_regs *regs)
++{
++	pr_err_ratelimited("hosted: IRQ taken as an exception at elr=%#lx; not acknowledged, the host owns it\n",
++			   (unsigned long)regs->pc);
++}
+ 
+ /*
+  * A hosted guest receives interrupts as hostcalls, never as architectural
+@@ -63,10 +88,16 @@ static void __init hosted_irqchip(void)
+ /*
+  * Replaces the hardware-facing part of init_IRQ().  The caller keeps the
+  * generic steps that follow it.
++ *
++ * The last line is the one that matters: without it handle_arch_irq keeps its
++ * static initialiser, default_handle_irq(), which panics.  Skipping
++ * irqchip_init() is only correct if something else takes responsibility for
++ * the exception path, and that something is this machine layer.
+  */
+ void __init hosted_init_IRQ(void)
+ {
+ 	hosted_init_irq_stacks();
+ 	hosted_init_irq_scs();
+ 	hosted_irqchip();
++	set_handle_irq(hosted_handle_irq);
+ }
+diff --git a/arch/arm64/machine/time.c b/arch/arm64/machine/time.c
+new file mode 100644
+index 000000000..0dd71333e
+--- /dev/null
++++ b/arch/arm64/machine/time.c
+@@ -0,0 +1,104 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Single-vCPU clock and one-shot events. The loader owns the physical timer.
++ * TIME reads never dispatch callbacks, even under the timekeeper lock.
++ * Only a return from IDLE may deliver an expired event.
++ */
++#include <linux/clockchips.h>
++#include <linux/clocksource.h>
++#include <linux/delay.h>
++#include <linux/hardirq.h>
++#include <linux/hosted-abi.h>
++#include <linux/init.h>
++#include <linux/irqflags.h>
++#include <linux/kernel.h>
++#include <linux/sched_clock.h>
++
++#include <asm/hosted.h>
++#include <asm/irq_regs.h>
++#include <asm/ptrace.h>
++
++static u64 notrace hosted_cycles(void)
++{
++	s64 ticks = hosted_time_counter();
++
++	if (unlikely(ticks < 0))
++		hosted_fail(HOSTED_STOP_FAULT);
++	return ticks;
++}
++
++static u64 hosted_read(struct clocksource *cs)
++{
++	return hosted_cycles();
++}
++
++static struct clocksource hosted_cs = {
++	.name = "hosted",
++	.rating = 400,
++	.read = hosted_read,
++	.mask = CLOCKSOURCE_MASK(56),
++	.flags = CLOCK_SOURCE_IS_CONTINUOUS,
++};
++
++static int hosted_next(unsigned long ns, struct clock_event_device *dev)
++{
++	if (unlikely(!ns || hosted_timer_set(ns)))
++		hosted_fail(HOSTED_STOP_FAULT);
++	return 0;
++}
++
++static int hosted_cancel(struct clock_event_device *dev)
++{
++	if (unlikely(hosted_timer_set(0)))
++		hosted_fail(HOSTED_STOP_FAULT);
++	return 0;
++}
++
++static struct clock_event_device hosted_event = {
++	.name = "hosted-oneshot",
++	.rating = 400,
++	.features = CLOCK_EVT_FEAT_ONESHOT,
++	.set_next_event = hosted_next,
++	.set_state_shutdown = hosted_cancel,
++	.set_state_oneshot = hosted_cancel,
++	.set_state_oneshot_stopped = hosted_cancel,
++	.irq = -1,
++};
++
++/* The idle loop has preemption disabled and logical IRQs enabled. Provide
++ * the kernel-mode frame used by tick accounting and run pending softirqs
++ * through the standard IRQ exit path. No GIC access or physical IRQ here.
++ */
++void hosted_timer_interrupt(void)
++{
++	struct pt_regs regs = { .pstate = PSR_MODE_EL1h };
++	struct pt_regs *old;
++
++	if (unlikely(irqs_disabled() || !hosted_event.event_handler))
++		hosted_fail(HOSTED_STOP_FAULT);
++	local_irq_disable();
++	old = set_irq_regs(&regs);
++	irq_enter();
++	hosted_event.event_handler(&hosted_event);
++	irq_exit();
++	set_irq_regs(old);
++	local_irq_enable();
++}
++
++void __init hosted_time_init(void)
++{
++	s64 freq = hosted_time_freq();
++
++	if (freq <= 0 || freq > U32_MAX || freq < HZ)
++		panic("hosted: invalid counter frequency (%lld)\n", freq);
++	if ((s64)hosted_time_counter() < 0 || hosted_timer_set(0))
++		panic("hosted: missing counter or deadline service\n");
++	lpj_fine = (u32)freq / HZ;
++	if (clocksource_register_hz(&hosted_cs, (u32)freq))
++		panic("hosted: could not register clocksource\n");
++	sched_clock_register(hosted_cycles, 56, (u32)freq);
++
++	/* With one tick per ns, set_next_event gets the wire delta directly. */
++	hosted_event.cpumask = cpumask_of(0);
++	clockevents_config_and_register(&hosted_event, NSEC_PER_SEC,
++				       50000, HOSTED_TIMER_MAX_NS);
++}
+diff --git a/include/linux/hosted-abi.h b/include/linux/hosted-abi.h
+index 795de0317..70736f82e 100644
+--- a/include/linux/hosted-abi.h
++++ b/include/linux/hosted-abi.h
+@@ -18,8 +18,9 @@
+  * page tables, mapping its image, probing the FDT, running its scheduler,
+  * taking its own locks.
+  *
+- * Two calls end the guest rather than returning to it:
+- *   HOSTED_CALL_RESET  an orderly stop the loader may resume from
++ * Terminal calls never resume this guest image:
++ *   HOSTED_CALL_EXIT   normal completion
++ *   HOSTED_CALL_RESET  an orderly guest reboot or poweroff request
+  *   HOSTED_CALL_FAIL   unwinding a fatal fault; the loader must reap this
+  *                      thread instead of letting the host die with it
+  * A guest that panics before console_init() has no way to say so otherwise,
+@@ -34,7 +35,7 @@
+  * The entry is page aligned, sits at offset 0 of the loader's 4-page shared
+  * blob (mapped at the same VA->PA in both page tables), and is passed to the
+  * guest in x2 at __hosted_entry.  Calls are synchronous, never nested, and
+- * must not block; the loader is responsible for saving anything it clobbers.
++ * only IDLE and YIELD may sleep, on the pinned host worker stack.
+  *
+  * Ledger
+  * ------
+@@ -55,7 +56,7 @@
+ /* ---- ids already baked into existing guests: never renumber ---------- */
+ #define HOSTED_CALL_STAGE_OLD		0	/* arg0 = stage id, arg1 = 1/2  */
+ #define HOSTED_CALL_HELLO		1	/* boot probe, arg0 = 0x4243/0x45 */
+-#define HOSTED_CALL_FAULT		2	/* esr/far/elr in a0/a1/a2      */
++#define HOSTED_CALL_FAULT		2	/* legacy vector uses x2/x3/x4  */
+ #define HOSTED_CALL_SET_TTBR		3	/* arg0 = root PA, ack required */
+ #define HOSTED_CALL_IDLE		4	/* arg0 = max ns                */
+ #define HOSTED_CALL_YIELD		5	/* give the CPU back            */
+@@ -69,7 +70,7 @@
+ #define HOSTED_CALL_IRQ_SET		19	/* arg0 = 1 enable, 0 disable  */
+ #define HOSTED_CALL_CONSOLE		20	/* arg0 = va, arg1 = len       */
+ #define HOSTED_CALL_SMP_CPU		21	/* arg0 = cpu, arg1 = entry    */
+-#define HOSTED_CALL_TIMER		22	/* arg0 = ns from now          */
++#define HOSTED_CALL_TIMER		22	/* arg0 = delta ns, 0 cancels  */
+ #define HOSTED_CALL_MEMORY		23	/* arg0 = bytes, arg1 = flags  */
+ #define HOSTED_CALL_RESET		24	/* arg0 = reason               */
+ #define HOSTED_CALL_FAIL		25	/* arg0 = reason, never returns */
+@@ -117,19 +118,23 @@
+ #define HOSTED_EBUSY			(-4)	/* re-entered or not ready     */
+ #define HOSTED_ERANGE			(-5)	/* outside the guest block     */
+ 
+-/* Clocks for HOSTED_CALL_TIME. */
++/* TIME returns ticks, Unix time in ns (optional), or ticks per second. */
+ #define HOSTED_TIME_COUNTER	0
+ #define HOSTED_TIME_REALTIME	1
+ #define HOSTED_TIME_FREQ	2
+ 
++/* TIMER replaces the single deadline. IDLE consumes a due event once. */
++#define HOSTED_TIMER_MAX_NS	0x7fffffffUL
++#define HOSTED_EVENT_TIMER	1
++/* TRACE may return this event bit for a loader-requested no-hostcall spin. */
++#define HOSTED_EVENT_SPIN	2
++/* TRACE may return this event bit for the guest-visible vhw query test. */
++#define HOSTED_EVENT_VHW	4
++
+ /* Reasons reported with HOSTED_CALL_RESET / HOSTED_CALL_FAIL.  They are
+  * distinct from errno on purpose: the loader's ledger is the only record a
+  * pre-console failure leaves behind, so the number has to say what happened. */
+ #define HOSTED_STOP_REBOOT	1	/* orderly reboot()                 */
+-/* TRACE may return this event bit for a loader-requested no-hostcall spin. */
+-/* TRACE may return this event bit for the guest-visible vhw query test. */
+-#define HOSTED_EVENT_VHW	4
+-#define HOSTED_EVENT_SPIN	2
+ #define HOSTED_STOP_POWEROFF	2	/* orderly poweroff                 */
+ #define HOSTED_STOP_PANIC	3	/* panic() with console up          */
+ #define HOSTED_STOP_FAULT	4	/* BUG/Oops unwinding               */
+@@ -175,7 +180,7 @@ struct hosted_ledger_rec {
+ 	hosted_u64 arg0;
+ 	hosted_u64 arg1;
+ 	hosted_u64 arg2;
+-	hosted_s64 status;		/* HOSTED_OK or HOSTED_E*                 */
++	hosted_s64 status;		/* signed x0 result, including payloads   */
+ 	hosted_u64 stamp;		/* loader stamp at the time of the call   */
+ };
+ 
+@@ -184,7 +189,7 @@ struct hosted_ledger_hdr {
+ 	__u32 lost;		/* records dropped before seq resumed     */
+ 	hosted_u64 head;		/* total calls seen                       */
+ 	hosted_u64 count;		/* valid records currently held           */
+-	hosted_u64 refused;		/* records whose status != OK             */
++	hosted_u64 refused;		/* records with a negative return value   */
+ };
+ 
+ #define HOSTED_LEDGER_MAGIC		0x48444c47U	/* "HDLG" */
+@@ -192,4 +197,4 @@ struct hosted_ledger_hdr {
+ 
+ #endif /* __ASSEMBLY__ */
+ 
+-#endif /* _HOSTED_ABI_H */
+\ No newline at end of file
++#endif /* _HOSTED_ABI_H */
+diff --git a/include/linux/irqchip/arm-gic-v3.h b/include/linux/irqchip/arm-gic-v3.h
+index ea5fd2374..f94291d18 100644
+--- a/include/linux/irqchip/arm-gic-v3.h
++++ b/include/linux/irqchip/arm-gic-v3.h
+@@ -644,6 +644,13 @@ int mbi_init(struct fwnode_handle *fwnode, struct irq_domain *parent);
+ 
+ static inline bool gic_enable_sre(void)
+ {
++#ifdef CONFIG_HOSTED
++	/*
++	 * The hosted guest has no GIC CPU interface. Never read or enable
++	 * ICC_SRE_EL1 from the guest world, even if a caller slips through.
++	 */
++	return false;
++#else
+ 	u32 val;
+ 
+ 	val = gic_read_sre();
+@@ -655,6 +662,7 @@ static inline bool gic_enable_sre(void)
+ 	val = gic_read_sre();
+ 
+ 	return !!(val & ICC_SRE_EL1_SRE);
++#endif
+ }
+ 
+ #endif
+diff --git a/init/main.c b/init/main.c
+index 1651fce87..babcf4dfd 100644
+--- a/init/main.c
++++ b/init/main.c
+@@ -1507,8 +1507,21 @@ static void __init do_initcall_level(int level, char *command_line)
+ 		   NULL, ignore_unknown_bootoption);
+ 
+ 	do_trace_initcall_level(initcall_level_names[level]);
+-	for (fn = initcall_levels[level]; fn < initcall_levels[level+1]; fn++)
++#ifdef CONFIG_HOSTED
++	hosted_stage(0x100 + level);
++#endif
++	for (fn = initcall_levels[level]; fn < initcall_levels[level+1]; fn++) {
+ 		do_one_initcall(initcall_from_entry(fn));
++#ifdef CONFIG_HOSTED
++		/* A long stream of runnable initcalls may never reach idle.
++		 * Only poll between callbacks, with guest IRQs enabled. */
++		if (!in_atomic() && !irqs_disabled()) {
++			preempt_disable();
++			hosted_idle(1);
++			preempt_enable();
++		}
++#endif
++	}
+ }
+ 
+ static void __init do_initcalls(void)
+diff --git a/kernel/sched/idle.c b/kernel/sched/idle.c
+index b93573f1e..f94da1d4e 100644
+--- a/kernel/sched/idle.c
++++ b/kernel/sched/idle.c
+@@ -308,11 +308,12 @@ static void do_idle(void)
+ 	tick_nohz_idle_enter();
+ 
+ 	while (!need_resched()) {
+-		/*
+-		 * Hosted: hand the CPU back to the loader's host for a
+-		 * bounded window before going to sleep.
+-		 */
++#ifdef CONFIG_HOSTED
++		/* The loader sleeps until a guest event or a bounded timeout.
++		 * Recheck need_resched() after running any expired tick. */
+ 		hosted_idle(20 * NSEC_PER_MSEC);
++		continue;
++#endif
+ 
+ 		/*
+ 		 * Interrupts shouldn't be re-enabled from that point on until

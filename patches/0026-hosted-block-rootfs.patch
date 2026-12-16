@@ -1,5 +1,5 @@
 diff --git a/arch/arm64/include/asm/hosted.h b/arch/arm64/include/asm/hosted.h
-index d777ad6..7e2703c 100644
+index 20efaf398..0e63b1a03 100644
 --- a/arch/arm64/include/asm/hosted.h
 +++ b/arch/arm64/include/asm/hosted.h
 @@ -55,6 +55,8 @@ long hosted_timer_set(u64 ns_from_now);
@@ -8,14 +8,14 @@ index d777ad6..7e2703c 100644
  long hosted_memory_request(u64 bytes, phys_addr_t *out_pa);
 +s64 hosted_block_query(void);
 +long hosted_block_read(u64 block, phys_addr_t gpa);
- void hosted_reset(u64 reason) __noreturn;
+ void hosted_reset(u64 reason);
  
  /*
 diff --git a/arch/arm64/kernel/hosted.c b/arch/arm64/kernel/hosted.c
-index fdcd629..ed1ea4d 100644
+index 560835381..49050ce23 100644
 --- a/arch/arm64/kernel/hosted.c
 +++ b/arch/arm64/kernel/hosted.c
-@@ -300,6 +300,17 @@ long hosted_memory_request(u64 bytes, phys_addr_t *out_pa)
+@@ -292,6 +292,17 @@ long hosted_memory_request(u64 bytes, phys_addr_t *out_pa)
  	return 0;
  }
  
@@ -34,7 +34,7 @@ index fdcd629..ed1ea4d 100644
  {
  	hosted_call(HOSTED_CALL_RESET, reason, 0, 0);
 diff --git a/drivers/block/Kconfig b/drivers/block/Kconfig
-index 858320b..5ed7d15 100644
+index 858320b6e..5ed7d158a 100644
 --- a/drivers/block/Kconfig
 +++ b/drivers/block/Kconfig
 @@ -16,6 +16,14 @@ menuconfig BLK_DEV
@@ -53,7 +53,7 @@ index 858320b..5ed7d15 100644
  source "drivers/block/rnull/Kconfig"
  
 diff --git a/drivers/block/Makefile b/drivers/block/Makefile
-index 2d8096e..ff04520 100644
+index 2d8096eb8..ff0452031 100644
 --- a/drivers/block/Makefile
 +++ b/drivers/block/Makefile
 @@ -18,6 +18,7 @@ obj-$(CONFIG_PS3_VRAM)		+= ps3vram.o
@@ -66,7 +66,7 @@ index 2d8096e..ff04520 100644
  obj-$(CONFIG_SUNVDC)		+= sunvdc.o
 diff --git a/drivers/block/hosted_blk.c b/drivers/block/hosted_blk.c
 new file mode 100644
-index 0000000..dc36cea
+index 000000000..dc36ceaeb
 --- /dev/null
 +++ b/drivers/block/hosted_blk.c
 @@ -0,0 +1,144 @@
@@ -215,10 +215,10 @@ index 0000000..dc36cea
 +MODULE_DESCRIPTION("Hosted guest read-only rootfs block device");
 +MODULE_LICENSE("GPL");
 diff --git a/include/linux/hosted-abi.h b/include/linux/hosted-abi.h
-index 54fddc7..b100520 100644
+index 3ebef0b0f..7164d9937 100644
 --- a/include/linux/hosted-abi.h
 +++ b/include/linux/hosted-abi.h
-@@ -76,7 +76,8 @@
+@@ -75,7 +75,8 @@
  #define HOSTED_CALL_FAIL		25	/* arg0 = reason, never returns */
  #define HOSTED_CALL_HOST_IRQ		27	/* physical IRQ service trap    */
  #define HOSTED_CALL_VHW			28	/* arg0 = virtual device id     */
@@ -228,7 +228,7 @@ index 54fddc7..b100520 100644
  
  /* Device ids for HOSTED_CALL_VHW.  The same numbering is the vhw status bit. */
  #define HOSTED_VHW_MEMORY		0
-@@ -84,7 +85,19 @@
+@@ -83,7 +84,19 @@
  #define HOSTED_VHW_TIMER		2
  #define HOSTED_VHW_CONSOLE		3
  #define HOSTED_VHW_IRQ			4

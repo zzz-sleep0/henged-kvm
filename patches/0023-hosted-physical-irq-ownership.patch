@@ -1,7 +1,8 @@
 diff --git a/arch/arm64/kernel/entry.S b/arch/arm64/kernel/entry.S
+index d3c701cdc..820847dc6 100644
 --- a/arch/arm64/kernel/entry.S
 +++ b/arch/arm64/kernel/entry.S
-@@ -205,7 +205,7 @@
+@@ -205,7 +205,7 @@ alternative_cb_end
  	strh	w\tmp, [\tsk, #TSK_TI_PCPU_GPRS]
  	.endm
  
@@ -10,7 +11,7 @@ diff --git a/arch/arm64/kernel/entry.S b/arch/arm64/kernel/entry.S
  	.if	\el == 0
  	alternative_insn nop, SET_PSTATE_DIT(1), ARM64_HAS_DIT
  	.endif
-@@ -352,6 +352,18 @@
+@@ -352,6 +352,18 @@ alternative_else_nop_endif
  	 * x22 - aborted PC
  	 * x23 - aborted PSTATE
  	*/
@@ -29,7 +30,7 @@ diff --git a/arch/arm64/kernel/entry.S b/arch/arm64/kernel/entry.S
  	.endm
  
  	.macro	kernel_exit, el
-@@ -629,9 +641,9 @@
+@@ -629,9 +641,9 @@ SYM_CODE_START_LOCAL(__bad_stack)
  SYM_CODE_END(__bad_stack)
  
  
@@ -41,7 +42,7 @@ diff --git a/arch/arm64/kernel/entry.S b/arch/arm64/kernel/entry.S
  	mov	x0, sp
  	bl	el\el\ht\()_\regsize\()_\label\()_handler
  	.if \el == 0
-@@ -645,22 +657,22 @@
+@@ -645,22 +657,22 @@ SYM_CODE_END(el\el\ht\()_\regsize\()_\label)
  /*
   * Early exception handlers
   */
@@ -68,7 +69,7 @@ diff --git a/arch/arm64/kernel/entry.S b/arch/arm64/kernel/entry.S
  	entry_handler	0, t, 32, irq
  	entry_handler	0, t, 32, fiq
  	entry_handler	0, t, 32, error
-@@ -908,6 +920,16 @@
+@@ -908,6 +920,16 @@ SYM_FUNC_START(cpu_switch_to)
  	scs_save x0
  	scs_load_current
  	restore_irq x11

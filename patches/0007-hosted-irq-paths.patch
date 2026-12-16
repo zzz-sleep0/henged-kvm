@@ -1,5 +1,5 @@
 diff --git a/arch/arm64/Kconfig b/arch/arm64/Kconfig
-index f76bb40..e456919 100644
+index f76bb406d..e45691904 100644
 --- a/arch/arm64/Kconfig
 +++ b/arch/arm64/Kconfig
 @@ -256,7 +256,7 @@ config ARM64
@@ -20,7 +20,7 @@ index f76bb40..e456919 100644
  	help
  	  Adds support for mimicking Non-Maskable Interrupts through the use of
 diff --git a/arch/arm64/include/asm/daifflags.h b/arch/arm64/include/asm/daifflags.h
-index 795b351..63d4a3a 100644
+index 795b35128..63d4a3a37 100644
 --- a/arch/arm64/include/asm/daifflags.h
 +++ b/arch/arm64/include/asm/daifflags.h
 @@ -17,6 +17,44 @@
@@ -76,7 +76,7 @@ index 795b351..63d4a3a 100644
 +#endif /* CONFIG_HOSTED */
 +#endif /* __ASM_DAIFFLAGS_H */
 diff --git a/arch/arm64/kernel/entry-common.c b/arch/arm64/kernel/entry-common.c
-index beb5689..4d30dbb 100644
+index beb56891f..4d30dbbd7 100644
 --- a/arch/arm64/kernel/entry-common.c
 +++ b/arch/arm64/kernel/entry-common.c
 @@ -213,7 +213,8 @@ static void do_interrupt_handler(struct pt_regs *regs,
@@ -110,7 +110,7 @@ index beb5689..4d30dbb 100644
  	if (regs->pc & BIT(55))
  		arm64_apply_bp_hardening();
 diff --git a/arch/arm64/kernel/entry.S b/arch/arm64/kernel/entry.S
-index 8d17f61..58d470f 100644
+index 8d17f61d1..58d470f64 100644
 --- a/arch/arm64/kernel/entry.S
 +++ b/arch/arm64/kernel/entry.S
 @@ -292,6 +292,16 @@ alternative_else_nop_endif
@@ -144,7 +144,7 @@ index 8d17f61..58d470f 100644
  	msr	spsr_el1, x22
  	ldp	x0, x1, [sp, #16 * 0]
 diff --git a/arch/arm64/kernel/idle.c b/arch/arm64/kernel/idle.c
-index 42c5543..87744b9 100644
+index 42c5543f9..87744b9db 100644
 --- a/arch/arm64/kernel/idle.c
 +++ b/arch/arm64/kernel/idle.c
 @@ -47,6 +47,10 @@ void __cpuidle cpu_do_idle(void)
@@ -159,7 +159,7 @@ index 42c5543..87744b9 100644
  
  	if (likely(idle == ARM64_IDLE_WFI)) {
 diff --git a/arch/arm64/kernel/irq.c b/arch/arm64/kernel/irq.c
-index 5a62996..2e109cb 100644
+index 5a6299603..2e109cba7 100644
 --- a/arch/arm64/kernel/irq.c
 +++ b/arch/arm64/kernel/irq.c
 @@ -132,7 +132,6 @@ void __init init_IRQ(void)
@@ -177,7 +177,7 @@ index 5a62996..2e109cb 100644
 +#endif /* CONFIG_HOSTED */
  }
 diff --git a/arch/arm64/kernel/process.c b/arch/arm64/kernel/process.c
-index c5961ad..315ad28 100644
+index c5961ad3a..315ad28cf 100644
 --- a/arch/arm64/kernel/process.c
 +++ b/arch/arm64/kernel/process.c
 @@ -740,6 +740,11 @@ void update_sctlr_el1(u64 sctlr)

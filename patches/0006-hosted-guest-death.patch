@@ -1,7 +1,8 @@
 diff --git a/arch/arm64/include/asm/hosted.h b/arch/arm64/include/asm/hosted.h
+index c8f639527..9a7f7367c 100644
 --- a/arch/arm64/include/asm/hosted.h
 +++ b/arch/arm64/include/asm/hosted.h
-@@ -23,6 +23,15 @@
+@@ -23,6 +23,15 @@ void hosted_idle(u64 max_ns);
  void hosted_yield(void);
  void hosted_exit(u64 reason);
  
@@ -17,7 +18,108 @@ diff --git a/arch/arm64/include/asm/hosted.h b/arch/arm64/include/asm/hosted.h
  /* Page tables: the guest builds them privately, the loader installs them.
   * Returns -EIO if the loader did not acknowledge the switch. */
  long hosted_install_ttbr(phys_addr_t root_pa);
+diff --git a/arch/arm64/kernel/hosted.c b/arch/arm64/kernel/hosted.c
+index d7c991ef0..35ce43a92 100644
+--- a/arch/arm64/kernel/hosted.c
++++ b/arch/arm64/kernel/hosted.c
+@@ -24,6 +24,7 @@
+ #include <linux/errno.h>
+ #include <linux/init.h>
+ #include <linux/kernel.h>
++#include <linux/processor.h>
+ #include <linux/types.h>
+ 
+ #include <asm/barrier.h>
+@@ -96,6 +97,28 @@ void hosted_exit(u64 reason)
+ 	hosted_call(HOSTED_CALL_EXIT, reason, 0, 0);
+ }
+ 
++/*
++ * Last call the guest ever makes.
++ *
++ * vpanic() and machine_restart() both reach here when there is nothing left
++ * to salvage.  There is no return value to check and no way to recover: the
++ * point is that control leaves the guest deliberately, with a reason the
++ * ledger keeps, so the loader can unwind this thread instead of discovering
++ * the corpse later as a host watchdog bite.
++ *
++ * If the call does somehow return (a loader that does not implement
++ * HOSTED_CALL_FAIL), fall into a halted loop rather than continue with
++ * inconsistent state.  Architected halt, not a branch: nothing can be
++ * scheduled, and a spurious wakeup must not resume execution mid-fault.
++ */
++void hosted_fail(u64 reason)
++{
++	hosted_call(HOSTED_CALL_FAIL, reason, 0, 0);
++
++	while (1)
++		cpu_relax();
++}
++
+ /* ------------------------------------------------------------------ */
+ /* Page tables.                                                        */
+ /* ------------------------------------------------------------------ */
+diff --git a/arch/arm64/kernel/process.c b/arch/arm64/kernel/process.c
+index 42b15b0c0..c5961ad3a 100644
+--- a/arch/arm64/kernel/process.c
++++ b/arch/arm64/kernel/process.c
+@@ -51,6 +51,7 @@
+ #include <asm/exec.h>
+ #include <asm/fpsimd.h>
+ #include <asm/gcs.h>
++#include <asm/hosted.h>
+ #include <asm/mmu_context.h>
+ #include <asm/mpam.h>
+ #include <asm/mte.h>
+@@ -60,6 +61,10 @@
+ #include <asm/switch_to.h>
+ #include <asm/system_misc.h>
+ 
++#ifdef CONFIG_HOSTED
++#include <linux/hosted-abi.h>
++#endif
++
+ #if defined(CONFIG_STACKPROTECTOR) && !defined(CONFIG_STACKPROTECTOR_PER_TASK)
+ #include <linux/stackprotector.h>
+ unsigned long __stack_chk_guard __ro_after_init;
+@@ -102,6 +107,9 @@ void machine_halt(void)
+ {
+ 	local_irq_disable();
+ 	smp_send_stop();
++#ifdef CONFIG_HOSTED
++	hosted_reset(HOSTED_STOP_POWEROFF);
++#endif
+ 	while (1);
+ }
+ 
+@@ -115,6 +123,9 @@ void machine_power_off(void)
+ {
+ 	local_irq_disable();
+ 	smp_send_stop();
++#ifdef CONFIG_HOSTED
++	hosted_reset(HOSTED_STOP_POWEROFF);
++#endif
+ 	do_kernel_power_off();
+ }
+ 
+@@ -133,6 +144,15 @@ void machine_restart(char *cmd)
+ 	local_irq_disable();
+ 	smp_send_stop();
+ 
++#ifdef CONFIG_HOSTED
++	/*
++	 * "Reboot" is a request about the guest, not about the phone.  Only the
++	 * loader can tear this guest down and start another one; PSCI here would
++	 * reset the host.  Control does not return.
++	 */
++	hosted_reset(HOSTED_STOP_REBOOT);
++#endif
++
+ 	/*
+ 	 * UpdateCapsule() depends on the system being reset via
+ 	 * ResetSystem().
 diff --git a/include/linux/hosted-abi.h b/include/linux/hosted-abi.h
+index f99414a97..b6769a91c 100644
 --- a/include/linux/hosted-abi.h
 +++ b/include/linux/hosted-abi.h
 @@ -18,6 +18,13 @@
@@ -60,105 +162,8 @@ diff --git a/include/linux/hosted-abi.h b/include/linux/hosted-abi.h
  #ifndef __ASSEMBLY__
  
  /*
-diff --git a/arch/arm64/kernel/hosted.c b/arch/arm64/kernel/hosted.c
---- a/arch/arm64/kernel/hosted.c
-+++ b/arch/arm64/kernel/hosted.c
-@@ -24,6 +24,7 @@
- #include <linux/errno.h>
- #include <linux/init.h>
- #include <linux/kernel.h>
-+#include <linux/processor.h>
- #include <linux/types.h>
- 
- #include <asm/barrier.h>
-@@ -96,6 +97,28 @@
- 	hosted_call(HOSTED_CALL_EXIT, reason, 0, 0);
- }
- 
-+/*
-+ * Last call the guest ever makes.
-+ *
-+ * vpanic() and machine_restart() both reach here when there is nothing left
-+ * to salvage.  There is no return value to check and no way to recover: the
-+ * point is that control leaves the guest deliberately, with a reason the
-+ * ledger keeps, so the loader can unwind this thread instead of discovering
-+ * the corpse later as a host watchdog bite.
-+ *
-+ * If the call does somehow return (a loader that does not implement
-+ * HOSTED_CALL_FAIL), fall into a halted loop rather than continue with
-+ * inconsistent state.  Architected halt, not a branch: nothing can be
-+ * scheduled, and a spurious wakeup must not resume execution mid-fault.
-+ */
-+void hosted_fail(u64 reason)
-+{
-+	hosted_call(HOSTED_CALL_FAIL, reason, 0, 0);
-+
-+	while (1)
-+		cpu_relax();
-+}
-+
- /* ------------------------------------------------------------------ */
- /* Page tables.                                                        */
- /* ------------------------------------------------------------------ */
-diff --git a/arch/arm64/kernel/process.c b/arch/arm64/kernel/process.c
---- a/arch/arm64/kernel/process.c
-+++ b/arch/arm64/kernel/process.c
-@@ -51,6 +51,7 @@
- #include <asm/exec.h>
- #include <asm/fpsimd.h>
- #include <asm/gcs.h>
-+#include <asm/hosted.h>
- #include <asm/mmu_context.h>
- #include <asm/mpam.h>
- #include <asm/mte.h>
-@@ -60,6 +61,10 @@
- #include <asm/switch_to.h>
- #include <asm/system_misc.h>
- 
-+#ifdef CONFIG_HOSTED
-+#include <linux/hosted-abi.h>
-+#endif
-+
- #if defined(CONFIG_STACKPROTECTOR) && !defined(CONFIG_STACKPROTECTOR_PER_TASK)
- #include <linux/stackprotector.h>
- unsigned long __stack_chk_guard __ro_after_init;
-@@ -102,6 +107,9 @@
- {
- 	local_irq_disable();
- 	smp_send_stop();
-+#ifdef CONFIG_HOSTED
-+	hosted_reset(HOSTED_STOP_POWEROFF);
-+#endif
- 	while (1);
- }
- 
-@@ -115,6 +123,9 @@
- {
- 	local_irq_disable();
- 	smp_send_stop();
-+#ifdef CONFIG_HOSTED
-+	hosted_reset(HOSTED_STOP_POWEROFF);
-+#endif
- 	do_kernel_power_off();
- }
- 
-@@ -133,6 +144,15 @@
- 	local_irq_disable();
- 	smp_send_stop();
- 
-+#ifdef CONFIG_HOSTED
-+	/*
-+	 * "Reboot" is a request about the guest, not about the phone.  Only the
-+	 * loader can tear this guest down and start another one; PSCI here would
-+	 * reset the host.  Control does not return.
-+	 */
-+	hosted_reset(HOSTED_STOP_REBOOT);
-+#endif
-+
- 	/*
- 	 * UpdateCapsule() depends on the system being reset via
- 	 * ResetSystem().
 diff --git a/kernel/panic.c b/kernel/panic.c
+index 91e48d33b..9567815b0 100644
 --- a/kernel/panic.c
 +++ b/kernel/panic.c
 @@ -41,6 +41,11 @@
@@ -173,7 +178,7 @@ diff --git a/kernel/panic.c b/kernel/panic.c
  #define PANIC_TIMER_STEP 100
  #define PANIC_BLINK_SPD 18
  #define PANIC_MSG_BUFSZ 1024
-@@ -766,6 +771,29 @@
+@@ -766,6 +771,29 @@ void vpanic(const char *fmt, va_list args)
  	console_flush_on_panic(CONSOLE_FLUSH_PENDING);
  	nbcon_atomic_flush_unsafe();
  

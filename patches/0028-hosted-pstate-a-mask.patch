@@ -1,7 +1,8 @@
 diff --git a/arch/arm64/kernel/entry.S b/arch/arm64/kernel/entry.S
+index 820847dc6..0b7c5e0a3 100644
 --- a/arch/arm64/kernel/entry.S
 +++ b/arch/arm64/kernel/entry.S
-@@ -293,8 +293,12 @@
+@@ -293,8 +293,12 @@ alternative_else_nop_endif
  	mrs	x22, elr_el1
  	mrs	x23, spsr_el1
  #ifdef CONFIG_HOSTED

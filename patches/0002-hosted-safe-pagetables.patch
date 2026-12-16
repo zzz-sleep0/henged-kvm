@@ -1,5 +1,5 @@
 diff --git a/arch/arm64/include/asm/kernel-pgtable.h b/arch/arm64/include/asm/kernel-pgtable.h
-index beb6f48..d51ef05 100644
+index beb6f4814..d51ef053e 100644
 --- a/arch/arm64/include/asm/kernel-pgtable.h
 +++ b/arch/arm64/include/asm/kernel-pgtable.h
 @@ -55,8 +55,10 @@
@@ -15,10 +15,10 @@ index beb6f48..d51ef05 100644
  #define INIT_IDMAP_DIR_PAGES	(EARLY_PAGES(INIT_IDMAP_PGTABLE_LEVELS, KIMAGE_VADDR, kimage_limit, 1))
  #define INIT_IDMAP_DIR_SIZE	((INIT_IDMAP_DIR_PAGES + EARLY_IDMAP_EXTRA_PAGES) * PAGE_SIZE)
 diff --git a/arch/arm64/kernel/head.S b/arch/arm64/kernel/head.S
-index a75f9a3..9ff68a5 100644
+index 37b944742..10833ded1 100644
 --- a/arch/arm64/kernel/head.S
 +++ b/arch/arm64/kernel/head.S
-@@ -170,7 +170,12 @@ SYM_CODE_START(__hosted_entry)
+@@ -171,7 +171,12 @@ SYM_CODE_START(__hosted_entry)
  	mov	x5, x25
  	bl	__pi_early_map_kernel
  	ldr	x8, =__primary_switched
@@ -32,7 +32,7 @@ index a75f9a3..9ff68a5 100644
  SYM_CODE_END(__hosted_entry)
  
 diff --git a/arch/arm64/kernel/pi/map_kernel.c b/arch/arm64/kernel/pi/map_kernel.c
-index 38f8325..deeed1c 100644
+index 38f832519..deeed1c75 100644
 --- a/arch/arm64/kernel/pi/map_kernel.c
 +++ b/arch/arm64/kernel/pi/map_kernel.c
 @@ -20,27 +20,46 @@ extern const u8 __eh_frame_start[], __eh_frame_end[];
@@ -261,7 +261,7 @@ index 38f8325..deeed1c 100644
  	if (hc_va && stage == 3)
  		((void (*)(u64, u64))hc_va)(0, 3);
 diff --git a/arch/arm64/kernel/pi/map_range.c b/arch/arm64/kernel/pi/map_range.c
-index 761b148..9c2ccde 100644
+index 761b14893..9c2ccde8e 100644
 --- a/arch/arm64/kernel/pi/map_range.c
 +++ b/arch/arm64/kernel/pi/map_range.c
 @@ -11,6 +11,8 @@
@@ -286,7 +286,7 @@ index 761b148..9c2ccde 100644
  					     PMD_TYPE_TABLE | PMD_TABLE_UXN);
  				*pte += PTRS_PER_PTE * sizeof(pte_t);
 diff --git a/arch/arm64/kernel/pi/pi.h b/arch/arm64/kernel/pi/pi.h
-index 0249089..667b940 100644
+index 024908909..667b940b2 100644
 --- a/arch/arm64/kernel/pi/pi.h
 +++ b/arch/arm64/kernel/pi/pi.h
 @@ -23,6 +23,7 @@ extern bool dynamic_scs_is_enabled;

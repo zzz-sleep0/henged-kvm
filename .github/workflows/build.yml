@@ -81,13 +81,13 @@ jobs:
           test -f arch/arm64/machine/irq.c
           grep -n 'config HOSTED' arch/arm64/Kconfig.hosted
           grep -n 'HOSTED_CALL_SET_TTBR' include/linux/hosted-abi.h
-          # 0007/0035: guest IRQ masking is software state; the loader owns
+          # 0030-hosted-emuel2-state: guest IRQ masking is software state; the loader owns
           # the physical DAIF.I state and the guest must not take host IRQs
           grep -q 'hosted_irq_mask' arch/arm64/include/asm/irqflags.h
           grep -q 'The loader owns the physical exception masks' arch/arm64/kernel/entry.S
           grep -q 'clockevents_config_and_register' arch/arm64/machine/time.c
           grep -q 'hosted_timer_interrupt' arch/arm64/kernel/hosted.c
-          # 0035: host timer/GIC/FPMR/debug control state stays out of the guest
+          # 0030-hosted-emuel2-state: host timer/GIC/FPMR/debug control state stays out of the guest
           grep -q 'CNTKCTL_EL1 is host timer control state' arch/arm64/kernel/process.c
           grep -q 'hosted_time_freq' arch/arm64/kernel/cpuinfo.c
           grep -q 'hosted_time_freq' arch/arm64/kernel/traps.c
@@ -98,7 +98,7 @@ jobs:
           grep -q 'OS lock is host debug state' arch/arm64/kernel/debug-monitors.c
           cmp ../abi/hosted-abi.h include/linux/hosted-abi.h
           cmp ../abi/hosted-memory.h include/linux/hosted-memory.h
-          # Wave 1: execution-flow EL2 traps must be explicit emuel2_* calls.
+          # Wave 1 (0029-hosted-emuel2-exec): execution-flow EL2 traps must be explicit emuel2_* calls.
           test -f arch/arm64/kernel/hosted-smccc.c
           grep -q 'emuel2_wfe' arch/arm64/include/asm/barrier.h
           grep -q 'emuel2_wfe' arch/arm64/include/asm/cmpxchg.h

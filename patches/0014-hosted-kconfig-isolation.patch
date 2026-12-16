@@ -1,7 +1,8 @@
 diff --git a/arch/Kconfig b/arch/Kconfig
+index 1163736de..2fda49062 100644
 --- a/arch/Kconfig
 +++ b/arch/Kconfig
-@@ -15,6 +15,7 @@
+@@ -15,6 +15,7 @@ config ARCH_CONFIGURES_CPU_MITIGATIONS
  if !ARCH_CONFIGURES_CPU_MITIGATIONS
  config CPU_MITIGATIONS
  	def_bool y
@@ -10,9 +11,10 @@ diff --git a/arch/Kconfig b/arch/Kconfig
  
  #
 diff --git a/arch/arm64/Kconfig b/arch/arm64/Kconfig
+index e45691904..d226ef733 100644
 --- a/arch/arm64/Kconfig
 +++ b/arch/arm64/Kconfig
-@@ -99,17 +99,17 @@
+@@ -99,17 +99,17 @@ config ARM64
  	select ARCH_WANTS_THP_SWAP if ARM64_4K_PAGES
  	select ARCH_HAS_UBSAN
  	select ARM_AMBA
@@ -38,7 +40,7 @@ diff --git a/arch/arm64/Kconfig b/arch/arm64/Kconfig
  	select CPU_PM if (SUSPEND || CPU_IDLE)
  	select CPUMASK_OFFSTACK if NR_CPUS > 256
  	select DCACHE_WORD_ACCESS
-@@ -132,7 +132,7 @@
+@@ -132,7 +132,7 @@ config ARM64
  	select GENERIC_IDLE_POLL_SETUP
  	select GENERIC_IOREMAP
  	select GENERIC_IRQ_ENTRY
@@ -47,7 +49,7 @@ diff --git a/arch/arm64/Kconfig b/arch/arm64/Kconfig
  	select GENERIC_IRQ_KEXEC_CLEAR_VM_FORWARD
  	select GENERIC_IRQ_PROBE
  	select GENERIC_IRQ_SHOW
-@@ -360,6 +360,7 @@
+@@ -360,6 +360,7 @@ config SMP
  
  config KERNEL_MODE_NEON
  	def_bool y
@@ -55,7 +57,7 @@ diff --git a/arch/arm64/Kconfig b/arch/arm64/Kconfig
  
  config FIX_EARLYCON_MEM
  	def_bool y
-@@ -1703,8 +1704,10 @@
+@@ -1703,8 +1704,10 @@ config ARM64_LPA2
  
  config NR_CPUS
  	int "Maximum number of CPUs (2-4096)"
@@ -67,7 +69,7 @@ diff --git a/arch/arm64/Kconfig b/arch/arm64/Kconfig
  
  config HOTPLUG_CPU
  	bool "Support for hot-pluggable CPUs"
-@@ -1891,7 +1894,7 @@
+@@ -1891,7 +1894,7 @@ config ARM64_TAGGED_ADDR_ABI
  
  menuconfig COMPAT
  	bool "Kernel support for 32-bit EL0"

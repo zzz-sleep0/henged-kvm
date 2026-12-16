@@ -1,4 +1,5 @@
 diff --git a/arch/arm64/kernel/hosted.c b/arch/arm64/kernel/hosted.c
+index 35ce43a92..efdf991c9 100644
 --- a/arch/arm64/kernel/hosted.c
 +++ b/arch/arm64/kernel/hosted.c
 @@ -25,6 +25,7 @@
@@ -9,10 +10,13 @@ diff --git a/arch/arm64/kernel/hosted.c b/arch/arm64/kernel/hosted.c
  #include <linux/types.h>
  
  #include <asm/barrier.h>
-@@ -222,3 +223,18 @@
+@@ -212,4 +213,19 @@ long hosted_memory_request(u64 bytes, phys_addr_t *out_pa)
+ void hosted_reset(u64 reason)
+ {
  	hosted_call(HOSTED_CALL_RESET, reason, 0, 0);
- 	hosted_fail(reason);
- }
+-}
+\ No newline at end of file
++}
 +
 +/*
 + * The hosted profile compiles out firmware/PSCI discovery.  A few arm64
