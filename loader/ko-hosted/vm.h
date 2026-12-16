@@ -3,6 +3,10 @@
 #define HOSTED_VM_H
 
 #include <linux/types.h>
+#ifdef __KERNEL__
+#include <linux/sched.h>
+#include <linux/wait.h>
+#endif
 
 #include "../../abi/hosted-abi.h"
 #include "../../abi/hosted-memory.h"
@@ -73,10 +77,27 @@ struct hosted_vcpu {
 	enum hosted_vcpu_state state;
 	enum hosted_exit exit_reason;
 	enum hosted_force_reason request;
+#ifdef __KERNEL__
+	wait_queue_head_t wait;
+#endif
 	hosted_u64 runs;
 	char detail[32];
 	struct hosted_vcpu_arch arch;
 };
+
+/* Control serializes requests. The idle waiter only needs a wake condition.
+ * The worker consumes the reason under the control mutex after waking.
+ */
+static inline void hosted_vcpu_kick(struct hosted_vcpu *vcpu,
+				    enum hosted_force_reason reason)
+{
+#ifdef __KERNEL__
+	WRITE_ONCE(vcpu->request, reason);
+	wake_up(&vcpu->wait);
+#else
+	vcpu->request = reason;
+#endif
+}
 
 struct hosted_vhw {
 	unsigned int revoked_mask;

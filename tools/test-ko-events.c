@@ -54,6 +54,15 @@ int main(void)
 	assert(!hosted_timer_arm(&ev, 40, 1000000));
 	assert(hosted_wait_ns(&ev, 40, 0, true, 38440) == 1000000);
 	assert(hosted_wait_ns(&ev, 40, 0, true, 9640) == 500000);
+	/* A sub-ms wake before the timer deadline must not inject an IRQ. */
+	assert(hosted_wait_ns(&ev, 40, 125000, false, 0) == 125000);
+	hosted_events_update(&ev, 2440);
+	assert(ev.armed && !hosted_events_claim(&ev, 1));
+	assert(hosted_wait_ns(&ev, 2440, 0, false, 0) == 875000);
+	assert(!hosted_wait_ns(&ev, 19240, 0, false, 0));
+	hosted_events_update(&ev, 19240);
+	assert(hosted_events_claim(&ev, 1) == HOSTED_EVENT_TIMER);
+	assert(!hosted_events_eoi(&ev, HOSTED_EVENT_TIMER));
 	ev.hz = 0xffffffffULL;
 	assert(!hosted_timer_arm(&ev, 40, HOSTED_TIMER_MAX_NS));
 	assert(hosted_wait_ns(&ev, 40, 0, false, 0) == HOSTED_WAIT_MAX_NS);

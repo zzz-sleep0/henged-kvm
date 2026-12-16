@@ -143,7 +143,8 @@ static void test_vm_lifecycle(void)
 	hosted_vcpu_enter(&vm.vcpu);
 	assert(running_guest(&state) && vm.vcpu.runs == 1);
 	vm.vcpu.arch.events.armed = true;
-	vm.vcpu.request = HOSTED_FORCE_RESET;
+	hosted_vcpu_kick(&vm.vcpu, HOSTED_FORCE_RESET);
+	assert(vm.vcpu.request == HOSTED_FORCE_RESET && vm.vcpu.arch.events.armed);
 	assert(!running_guest(&state) && command("stop") == -EALREADY);
 	hosted_vcpu_exit(&vm.vcpu, 1, GUEST_EXIT_FORCED_RESET);
 	assert(!vm.vcpu.arch.events.armed);
@@ -151,9 +152,13 @@ static void test_vm_lifecycle(void)
 	vm.vcpu.request = HOSTED_FORCE_NONE;
 	hosted_vcpu_enter(&vm.vcpu);
 	assert(vm.vcpu.exit_reason == GUEST_EXIT_NONE && vm.vcpu.runs == 2);
+	vm.vcpu.arch.events.pending = true;
 	assert(!command("v1 4 stop"));
+	/* A kick publishes a request, never claims or clears a virtual IRQ. */
+	assert(vm.vcpu.arch.events.pending && !vm.vcpu.arch.events.active);
 	assert(vm.vcpu.request == HOSTED_FORCE_STOP && !running_guest(&state));
 	hosted_vcpu_exit(&vm.vcpu, 1, GUEST_EXIT_STOPPED);
+	assert(!vm.vcpu.arch.events.pending);
 	finish(&state, &pending, 0);
 	assert(state.rc == -ECANCELED && vm.vcpu.state == HOSTED_VCPU_EXITED);
 	assert(vm.vcpu.request == HOSTED_FORCE_NONE && vm.vcpu.exit_reason == GUEST_EXIT_STOPPED);

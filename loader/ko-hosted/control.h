@@ -148,7 +148,7 @@ static inline int submit(struct preflight_state *s, const char *buf,
 		s->phase = STOPPING;
 		if (s->op == OP_RUN || s->op == OP_IRQ_RUN ||
 		    s->op == OP_LINUX_RUN || s->op == OP_LINUX_BOOT)
-			s->vm->vcpu.request = HOSTED_FORCE_STOP;
+			hosted_vcpu_kick(&s->vm->vcpu, HOSTED_FORCE_STOP);
 		return 0;
 	}
 	if (sysfs_streq(buf, "irq run")) {

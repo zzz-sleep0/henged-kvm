@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* ARM64 execution and hostcall dispatch for probes and the Linux vCPU. */
 #include <linux/compiler_types.h>
-#include <linux/delay.h>
+#include <linux/hrtimer.h>
 #include <linux/errno.h>
 #include <linux/kernel.h>
 #include <linux/mm.h>
@@ -225,6 +225,8 @@ static u64 hosted_clock_read(struct hosted_vcpu *vcpu, u64 which)
 	}
 }
 
+static bool hosted_force_exit(struct hosted_vcpu *vcpu, struct sdata *sd);
+
 static long hosted_idle_host(struct hosted_vcpu *vcpu, struct sdata *sd,
 			     u64 max_ns, bool claim, bool timed, u64 deadline)
 {
@@ -235,8 +237,16 @@ static long hosted_idle_host(struct hosted_vcpu *vcpu, struct sdata *sd,
 		return HOSTED_EBUSY;
 	/* switch.S has already restored the host DAIF and stack. */
 	ns = hosted_wait_ns(ev, hosted_counter(), max_ns, timed, deadline);
-	if (ns)
-		msleep((ns + 999999ULL) / 1000000ULL);
+	if (ns) {
+		/* The host hrtimer only wakes this task. Keep timer state and
+		 * IRQ delivery on the vCPU, including expiry during a kick.
+		 */
+		wait_event_hrtimeout(vcpu->wait,
+				     READ_ONCE(vcpu->request) != HOSTED_FORCE_NONE,
+				     ns_to_ktime(ns));
+		if (hosted_force_exit(vcpu, sd))
+			return HOSTED_OK;
+	}
 	hosted_events_update(ev, hosted_counter());
 	return claim ? hosted_events_claim(ev, 1) : HOSTED_OK;
 }

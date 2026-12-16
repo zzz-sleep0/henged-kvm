@@ -232,7 +232,7 @@ static int force_command(const char *buf, size_t count)
 		if (!running_guest(&state))
 			return -EALREADY;
 		hosted_vhw_reset(&vm.vhw);
-		vm.vcpu.request = HOSTED_FORCE_RESET;
+		hosted_vcpu_kick(&vm.vcpu, HOSTED_FORCE_RESET);
 		strscpy(state.stage, "reset", sizeof(state.stage));
 		strscpy(state.file, "-", sizeof(state.file));
 		strscpy(state.detail, "reset-requested", sizeof(state.detail));
@@ -248,7 +248,7 @@ static int force_command(const char *buf, size_t count)
 		rc = hosted_vhw_revoke(&vm.vhw, name);
 		if (rc && rc != -EALREADY)
 			return rc;
-		vm.vcpu.request = HOSTED_FORCE_REVOKE;
+		hosted_vcpu_kick(&vm.vcpu, HOSTED_FORCE_REVOKE);
 		strscpy(state.stage, "revoke", sizeof(state.stage));
 		strscpy(state.file, "-", sizeof(state.file));
 		strscpy(state.detail, "revoke-requested", sizeof(state.detail));
@@ -641,6 +641,7 @@ static int __init hosted_init(void)
 		return -EOPNOTSUPP;
 	hosted_symbols_init();
 	hosted_ledger_reset();
+	init_waitqueue_head(&vm.vcpu.wait);
 	hosted_vhw_init(&vm.vhw);
 	host = root_device_register(KBUILD_MODNAME);
 	if (IS_ERR(host))
@@ -669,6 +670,9 @@ static void __exit hosted_exit(void)
 {
 	mutex_lock(&lock);
 	state.closing = true;
+	if (vm.vcpu.state == HOSTED_VCPU_RUNNING &&
+	    vm.vcpu.request == HOSTED_FORCE_NONE)
+		hosted_vcpu_kick(&vm.vcpu, HOSTED_FORCE_STOP);
 	mutex_unlock(&lock);
 	/* Drain sysfs callbacks before flushing the private queue. */
 	sysfs_remove_group(&host->kobj, &hosted_group);
