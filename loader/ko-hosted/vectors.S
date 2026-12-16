@@ -59,3 +59,96 @@ fwd_vec_blob_start:
 	hosted_fwd_vec
 	.endr
 fwd_vec_blob_end:
+
+/*
+ * Loader-owned physical IRQ entry.
+ *
+ * The VBAR IRQ slots branch here with the original x16/x17 saved at [sp].
+ * x16 carries this stub's runtime address.  Save the complete guest register
+ * frame on the guest kernel stack, call the shared switch with HOST_IRQ, then
+ * restore the frame and ERET with I unmasked.  The switch return keeps I
+ * masked for HOST_IRQ, so this save/restore path cannot be recursively
+ * entered by another host IRQ.  Host IRQ service runs in the host world on
+ * the host's own exception/DAIF state.
+ */
+	.equ IRQ_FRAME_SIZE, 0x100
+	.equ IRQ_FRAME_X30, 0xe0
+	.equ IRQ_FRAME_CALL, 0xe8
+	.equ IRQ_FRAME_SPSR, 0xf0
+	.equ IRQ_FRAME_ELR, 0xf8
+	.equ IRQ_SLOT_X16, 0x100
+	.equ IRQ_SLOT_X17, 0x108
+	.equ IRQ_ORIG_SP, 0x110
+	.equ HOSTED_IRQ_CALL, 27
+	.equ HOSTED_PSR_I_BIT, 0x80
+	.equ HOSTED_PSR_F_BIT, 0x40
+	.equ HOSTED_PSR_A_BIT, 0x100
+
+	.global irq_stub_blob_start
+	.global irq_stub_blob_end
+	.global irq_stub_call_ptr
+
+irq_stub_blob_start:
+	sub	sp, sp, #IRQ_FRAME_SIZE
+	str	x30, [sp, #IRQ_FRAME_X30]
+	/* x16 is this stub's runtime address, as loaded by the VBAR slot. */
+	ldr	x17, [x16, #(irq_stub_call_ptr - irq_stub_blob_start)]
+	str	x17, [sp, #IRQ_FRAME_CALL]
+	stp	x0, x1, [sp, #0x00]
+	stp	x2, x3, [sp, #0x10]
+	stp	x4, x5, [sp, #0x20]
+	stp	x6, x7, [sp, #0x30]
+	stp	x8, x9, [sp, #0x40]
+	stp	x10, x11, [sp, #0x50]
+	stp	x12, x13, [sp, #0x60]
+	stp	x14, x15, [sp, #0x70]
+	stp	x18, x19, [sp, #0x80]
+	stp	x20, x21, [sp, #0x90]
+	stp	x22, x23, [sp, #0xa0]
+	stp	x24, x25, [sp, #0xb0]
+	stp	x26, x27, [sp, #0xc0]
+	stp	x28, x29, [sp, #0xd0]
+
+	mrs	x0, spsr_el1
+	mrs	x1, elr_el1
+	stp	x0, x1, [sp, #IRQ_FRAME_SPSR]
+
+	mov	x0, #HOSTED_IRQ_CALL
+	ldr	x1, [sp, #IRQ_FRAME_SPSR]
+	ldr	x2, [sp, #IRQ_FRAME_ELR]
+	mov	x3, #0x51a7
+	ldr	x30, [sp, #IRQ_FRAME_CALL]
+	blr	x30
+
+	ldr	x1, [sp, #IRQ_FRAME_ELR]
+	msr	elr_el1, x1
+	ldr	x0, [sp, #IRQ_FRAME_SPSR]
+	orr	x0, x0, #HOSTED_PSR_F_BIT
+	orr	x0, x0, #HOSTED_PSR_A_BIT
+	bic	x0, x0, #HOSTED_PSR_I_BIT
+	msr	spsr_el1, x0
+
+	ldp	x0, x1, [sp, #0x00]
+	ldp	x2, x3, [sp, #0x10]
+	ldp	x4, x5, [sp, #0x20]
+	ldp	x6, x7, [sp, #0x30]
+	ldp	x8, x9, [sp, #0x40]
+	ldp	x10, x11, [sp, #0x50]
+	ldp	x12, x13, [sp, #0x60]
+	ldp	x14, x15, [sp, #0x70]
+	ldp	x18, x19, [sp, #0x80]
+	ldp	x20, x21, [sp, #0x90]
+	ldp	x22, x23, [sp, #0xa0]
+	ldp	x24, x25, [sp, #0xb0]
+	ldp	x26, x27, [sp, #0xc0]
+	ldp	x28, x29, [sp, #0xd0]
+	ldr	x30, [sp, #IRQ_FRAME_X30]
+	ldp	x16, x17, [sp, #IRQ_SLOT_X16]
+	add	sp, sp, #IRQ_ORIG_SP
+	isb
+	eret
+
+	.balign	8
+irq_stub_call_ptr:
+	.quad	0
+irq_stub_blob_end:

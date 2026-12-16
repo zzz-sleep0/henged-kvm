@@ -376,15 +376,19 @@ switch_guest_call:
 .Lguest_fpsimd_restore_done:
 	ldr	x0, [x9, #RETVAL]
 	ldr	x30, [x9, #GUEST_LR]
+	/*
+	 * The loader-owned IRQ vector keeps I masked until its own ERET.
+	 * Nothing in the normal guest path may leave a physical host IRQ
+	 * masked past the guest's return.
+	 */
+	ldr	x11, [x9, #CALL_ID]
+	cmp	x11, #HOSTED_CALL_HOST_IRQ
+	b.eq	.Lhosted_guest_call_keep_masked
 	ldr	x10, [x9, #GUEST_IRQ_ENABLE]
 	cbz	x10, .Lhosted_guest_call_keep_masked
 	ldr	x10, [x9, #IN_PROBE]
 	cbnz	x10, .Lhosted_guest_call_keep_masked
-	/*
-	 * Physical IRQ delivery is owned by the loader.  The guest's logical
-	 * IRQ mask is software state only; in particular the guest must not be
-	 * able to keep I masked across an ERET after a host IRQ handoff.
-	 */
+	/* Physical IRQ delivery is owned by the loader. */
 	msr	daifclr, #2
 .Lhosted_guest_call_keep_masked:
 	dsb	sy

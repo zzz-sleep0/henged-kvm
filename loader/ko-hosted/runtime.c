@@ -45,6 +45,7 @@
 #define PROBE_SDATA_OFF 0x1c00UL
 #define PROBE_FPSIMD_SIZE 0x210UL
 #define PROBE_MAX_TABLES 32U
+#define PROBE_IRQ_STUB_OFF 0x2000UL
 #define PROBE_PA_MASK 0x0000fffffffff000ULL
 #define PROBE_PTE_TABLE 0x3ULL
 #define PROBE_PTE_TYPE_PAGE 0x3ULL
@@ -186,6 +187,8 @@ extern char switch_blob_start[], switch_blob_end[];
 extern char switch_sdata_ptr[], switch_host_enter[], switch_guest_call[];
 extern char vec_blob_start[], vec_blob_end[];
 extern char fwd_vec_blob_start[], fwd_vec_blob_end[];
+extern char irq_stub_blob_start[], irq_stub_blob_end[];
+extern char irq_stub_call_ptr[];
 
 struct probe_alloc {
 	struct page *shared_block;
@@ -221,6 +224,9 @@ static u64 host_irq_count;
 static bool trace1_seen;
 static u64 guest_masked_calls;
 static u64 last_guest_daif;
+static bool host_irq_vector_logged;
+static bool guest_irq_path_logged;
+#define HOSTED_IRQ_VECTOR_MAGIC 0x51a7ULL
 static u64 guest_fp_saved_calls;
 static u64 last_guest_cpacr;
 static bool last_fpsimd_saved;
@@ -418,6 +424,56 @@ static int probe_guest_read(struct sdata *sd, u64 va, void *buf, size_t len)
 			memcpy(buf, (char *)page_address(dp) + page_off, n);
 		}
 		buf = (char *)buf + n;
+		va += n;
+		len -= n;
+	}
+	return 0;
+}
+
+static int probe_guest_write_va(struct sdata *sd, u64 va, const void *buf,
+				size_t len)
+{
+	u64 root = sd->guest_ttbr & ~TTBRx_EL1_ASID_MASK;
+
+	if (!root || (root & (PROBE_PAGE_SIZE - 1)))
+		return -EINVAL;
+	while (len) {
+		u64 table = root;
+		u64 page_off = va & (PROBE_PAGE_SIZE - 1);
+		size_t n = min_t(size_t, len, PROBE_PAGE_SIZE - page_off);
+		u64 leaf = 0;
+		int level;
+
+		for (level = 1; level <= 3; level++) {
+			struct page *tp;
+			u64 *p;
+			u64 e;
+			unsigned int shift = 12 + (3 - level) * 9;
+
+			if (!table || (table & (PROBE_PAGE_SIZE - 1)))
+				return -EINVAL;
+			tp = hosted_pfn_to_online_page(table >> PAGE_SHIFT);
+			if (!tp)
+				return -EINVAL;
+			p = page_address(tp);
+			e = p[(va >> shift) & 0x1ff];
+			if ((e & 0x3) != PROBE_PTE_TABLE)
+				return -EINVAL;
+			if (level < 3) {
+				table = e & PROBE_PA_MASK;
+				continue;
+			}
+			leaf = e & PROBE_PA_MASK;
+		}
+		{
+			struct page *dp = hosted_pfn_to_online_page(
+				(leaf | page_off) >> PAGE_SHIFT);
+
+			if (!dp)
+				return -EINVAL;
+			memcpy((char *)page_address(dp) + page_off, buf, n);
+		}
+		buf = (const char *)buf + n;
 		va += n;
 		len -= n;
 	}
@@ -633,6 +689,53 @@ static bool hosted_vhw_call_denied(u64 call_id)
 	return hosted_vhw_is_revoked(dev);
 }
 
+/*
+ * EL2-trap emulation.
+ *
+ * The guest has no EL2, so instructions KVM would trap through HCR_EL2 enter
+ * this loader explicitly.  These handlers mirror the DDK 6.1 KVM software
+ * state transitions for the execution-flow traps:
+ *   - kvm_handle_wfx(): WFE yields, WFI waits;
+ *   - handle_hvc()/handle_smc(): an unknown SMCCC call returns x0 = -1 and
+ *     resumes at the next instruction.
+ * The current target profile exposes no firmware/PSCI service, so SMCCC
+ * calls fail closed with SMCCC_RET_NOT_SUPPORTED instead of touching host
+ * firmware.
+ */
+static long emuel2_host_wfi(struct sdata *sd)
+{
+	/*
+	 * The guest currently reaches WFI only from panic/park paths and no
+	 * normal idle path.  Bound the wait so a park path cannot block the
+	 * host worker forever; the host scheduler still gets a scheduling
+	 * point and the loader remains responsive to a stop request.
+	 */
+	return hosted_idle_host(sd, 0, false);
+}
+
+static long emuel2_host_smccc(struct sdata *sd, u64 frame_va)
+{
+	struct hosted_emuel2_smccc_frame frame;
+	unsigned int i;
+
+	if (frame_va & 7)
+		return HOSTED_EINVAL;
+	if (probe_guest_read(sd, frame_va, &frame, sizeof(frame)))
+		return HOSTED_EINVAL;
+	if (frame.kind > HOSTED_EMUEL2_SMCCC_SMC ||
+	    (frame.version != HOSTED_EMUEL2_SMCCC_1_1 &&
+	     frame.version != HOSTED_EMUEL2_SMCCC_1_2))
+		return HOSTED_EINVAL;
+
+	for (i = 0; i < ARRAY_SIZE(frame.res); i++)
+		frame.res[i] = 0;
+	frame.res[0] = ~0ULL;
+	frame.quirk_state = 0;
+	if (probe_guest_write_va(sd, frame_va, &frame, sizeof(frame)))
+		return HOSTED_EINVAL;
+	return HOSTED_OK;
+}
+
 static void host_handler(struct sdata *sd)
 {
 	u64 a0 = sd->arg0, a1 = sd->arg1, a2 = sd->arg2;
@@ -734,6 +837,17 @@ static void host_handler(struct sdata *sd)
 	case HOSTED_CALL_YIELD:
 		sd->retval = hosted_idle_host(sd, 1000000ULL, false);
 		break;
+	case HOSTED_CALL_EMUEL2_WFE:
+		/* KVM: WFE is a yield hint, not a halt. */
+		cond_resched();
+		break;
+	case HOSTED_CALL_EMUEL2_WFI:
+		/* KVM: WFI waits for the next event/interrupt. */
+		sd->retval = emuel2_host_wfi(sd);
+		break;
+	case HOSTED_CALL_EMUEL2_SMCCC:
+		sd->retval = emuel2_host_smccc(sd, a0);
+		break;
 	case HOSTED_CALL_EXIT_OLD:
 		sd->retval = 0x600d;
 		sd->exit_reason = GUEST_EXIT_REQUESTED;
@@ -760,6 +874,18 @@ static void host_handler(struct sdata *sd)
 		break;
 	case HOSTED_CALL_HOST_IRQ:
 		if (boot_ctx.active) {
+			if (!host_irq_vector_logged) {
+				pr_info("hosted: loader irq daif host=%#llx guest=%#llx spsr=%#llx elr=%#llx\n",
+					(unsigned long long)sd->host_daif,
+					(unsigned long long)sd->guest_daif,
+					(unsigned long long)a0,
+					(unsigned long long)a1);
+				host_irq_vector_logged = true;
+			}
+			if (a2 != HOSTED_IRQ_VECTOR_MAGIC && !guest_irq_path_logged) {
+				pr_err("hosted: physical IRQ used guest handoff path\n");
+				guest_irq_path_logged = true;
+			}
 			if (host_after_exec && host_after_exec_irq_logs < 8) {
 				pr_info("hosted: guest irq spsr=%#llx elr=%#llx\n",
 					(unsigned long long)a0,
@@ -1064,11 +1190,17 @@ static int probe_setup(struct probe_alloc *a, u64 extra_va, u64 extra_pa,
 	u64 blob_size = switch_blob_end - switch_blob_start;
 	u64 vec_size = vec_blob_end - vec_blob_start;
 	u64 fwd_vec_size = fwd_vec_blob_end - fwd_vec_blob_start;
+	u64 irq_stub_size = irq_stub_blob_end - irq_stub_blob_start;
+	u64 irq_call_off = (u64)irq_stub_call_ptr - (u64)irq_stub_blob_start;
 	u64 va, root_pa, empty_pa, call_va;
 	unsigned int i;
 	int rc;
 
-	if (blob_size > 0x800 || vec_size != 0x800 || fwd_vec_size != 0x800)
+	if (blob_size > 0x800 || vec_size != 0x800 || fwd_vec_size != 0x800 ||
+	    !irq_stub_size || irq_stub_size > PROBE_PAGE_SIZE ||
+	    PROBE_IRQ_STUB_OFF + irq_stub_size >
+		    PROBE_SHARED_PAGES * PROBE_PAGE_SIZE ||
+	    irq_call_off + sizeof(u64) > irq_stub_size || (irq_call_off & 7))
 		return -EINVAL;
 
 	a->shared_block = alloc_pages(GFP_KERNEL | __GFP_ZERO,
@@ -1092,9 +1224,22 @@ static int probe_setup(struct probe_alloc *a, u64 extra_va, u64 extra_pa,
 	call_va = va + (u64)(switch_guest_call - switch_blob_start);
 	if (fwd_stub) {
 		memcpy((char *)a->map + 0x800, fwd_vec_blob_start, fwd_vec_size);
-		for (i = 0; i < 16; i++)
+		memcpy((char *)a->map + PROBE_IRQ_STUB_OFF,
+		       irq_stub_blob_start, irq_stub_size);
+		*(u64 *)((char *)a->map + PROBE_IRQ_STUB_OFF + irq_call_off) =
+			call_va;
+		for (i = 0; i < 16; i++) {
+			/*
+			 * IRQ slots go directly to the loader's IRQ entry.
+			 * Other exceptions still forward to the guest's fixed
+			 * vector stubs.
+			 */
+			u64 target = (i & 3) == 1 ?
+				va + PROBE_IRQ_STUB_OFF : fwd_stub + i * 16;
+
 			*(u64 *)((char *)a->map + 0x800 + i * 0x80 + 16) =
-				fwd_stub + i * 16;
+				target;
+		}
 	} else {
 		memcpy((char *)a->map + 0x800, vec_blob_start, vec_size);
 		for (i = 0; i < 16; i++)
@@ -1116,7 +1261,12 @@ static int probe_setup(struct probe_alloc *a, u64 extra_va, u64 extra_pa,
 	}
 
 	for (i = 0; i < PROBE_SHARED_PAGES; i++) {
-		u64 attr = PROBE_PTE_ATTR | (i >= 2 ? PTE_PXN : 0);
+		/*
+		 * Page 0 carries the switch and VBAR, page 1 the guest entry
+		 * and save areas, and page 2 the loader IRQ entry.  Page 3 is
+		 * data (including the initial stack), so keep it NX.
+		 */
+		u64 attr = PROBE_PTE_ATTR | (i == 3 ? PTE_PXN : 0);
 
 		rc = probe_map_page(a, root_pa, va + i * PROBE_PAGE_SIZE,
 				    page_to_phys(a->shared[i]), attr);
