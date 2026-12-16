@@ -1,141 +1,85 @@
-# Hosted Guest System-State Contract
+# Hosted State Matrix
 
-This contract covers the single-worker implementation. Validation of an older guest does not cover the 0031 return gate.
+This matrix is the decision boundary for future guest patches and KO loader changes.
 
-## Execution model
+## Ownership classes
 
-The guest is a trusted EL1 peer running on one pinned host kthread. The KO
-switch stub installs early guest roots and restores the host context. The
-loader owns physical VBAR for the whole guest entry: its forwarding vector
-saves x16/x17 on the active guest stack and branches to fixed guest stubs,
-which restore the pair and enter the original guest vector entries. The
-guest build skips its own VBAR writes under CONFIG_HOSTED, and the loader
-rejects a saved guest VBAR that differs from the installed one. At TRACE 1
-the guest arms physical host IRQ handoff; its IRQ entry then hands physical
-host IRQs to the loader, which services them and resumes the guest. The
-single worker stays on CPU0 across host calls.
+- `GUEST_PRIVATE`: guest may implement and mutate it directly; it must not affect host-global state.
+- `HOST_GLOBAL`: the real Android/GKI resource; guest can only request an operation through the loader.
+- `SHARED_ARCH`: architectural CPU state whose value belongs to the currently running world; the switch stub must save/install/restore it.
+- `HOST_LIFETIME`: loader, task, notifier, timer, workqueue and memory ownership; guest cannot control it directly.
 
-The guest profile keeps KPTI, SDEI, Spectre-BHB hardening, suspend,
-hibernation and CPU PM disabled; `check-hosted-config.py` requires those
-settings so no compiled path replaces the loader-owned VBAR.  After TRACE 1, a normal call returns with physical IRQs enabled.
-The loader keeps IRQs masked through its physical IRQ stub until ERET.
-The EL0 and EL1 synchronous return paths use a separate BLR to the loader
-at shared offset 0x2100. It forces I=0 and A/F=1 in the return PSTATE,
-masks IRQs and writes ELR and SPSR together. The guest finishes the fixed
-register restore and ERET sequence checked in the linked Image. This closes
-the nested IRQ window between writing ELR and returning. Both sides must
-use the same ABI. A corrupt stack or mapping can still defeat handoff.
+## State matrix
 
-The guest owns private page tables, guest memory, guest scheduler state, guest TLS and guest exception state. The host owns its current task, host page tables, host exception vectors, host per-CPU state, real IRQ/timer state and loader lifecycle.
-
-The loader also owns a virtual-hardware presence ledger for memory, time,
-timer, console and irq. A populated guest starts with every facility present.
-The guest reads the ledger through HOSTED_CALL_VHW and uses facilities through
-hostcalls. A `deny` marks a facility absent without forcing an exit; matching
-hostcalls and the VHW query return EPERM while the guest keeps running. A
-`revoke` marks the same presence bit and forces the next hostcall or host IRQ
-handoff to exit. A reset restores the presence ledger, forces the same exit,
-rebuilds guest RAM from the staged image, and re-enters within the same
-operation.
-
-## State classes
-
-| State | Owner while guest runs | Required handling |
-|---|---|---|
-| `TTBR1_EL1` | guest | save host, install validated guest root, restore host on every exit |
-| `VBAR_EL1` | loader | install the loader forwarding vector; guest vector entries run behind fixed stubs; verify the saved guest VBAR at hostcalls |
-| `TPIDR_EL1` | guest | save host and restore guest/host around every hostcall |
-| `TPIDR_EL0` / `TPIDRRO_EL0` | guest | save and restore around every hostcall |
-| `SP_EL0` | guest | save host, clear or install guest value deliberately, restore host |
-| `SP` | current execution context | host stack for host C; guest stack only for guest; probe callbacks must not overwrite guest SP |
-| `DAIF` | host | guest logical IRQ mask is software state; physical I is loader-owned and cleared on every guest return after TRACE 1, including HOST_IRQ; guest exception returns force I=0 and A/F=1; saved guest pstate hides A/F |
-| TCR_EL1 | shared architecture | check 39-bit VA and 4 KiB granules on entry, preserve on switches |
-| MAIR_EL1 | shared architecture | require normal write-back memory at index 0, preserve on switches |
-| SCTLR_EL1 | shared architecture | require MMU and caches, little endian, WXN clear, preserve on switches |
-| CPACR_EL1 and MDSCR_EL1 | shared architecture | clear at initial guest entry, save and restore per context |
-| TTBR0_EL1 | shared architecture | private empty root at guest entry, refresh worker roots after host calls |
-| ESR_EL1, FAR_EL1, ELR_EL1, SPSR_EL1 | shared architecture | preserve exception state across host calls |
-| CSSELR, CONTEXTIDR, PAR, AFSR0/1, AMAIR, CNTKCTL | shared architecture | separate EL1 snapshots, initialized to zero on guest entry. Guest EL0 counter reads trap into the guest TIME wrapper |
-| CNTFRQ_EL0, CNTVCT_EL0 | host | guest kernel uses HOSTED_CALL_TIME; direct reads/writes are compiled out; vDSO hardware-counter path is disabled and falls back to syscalls; CNTFRQ trap emulation returns the hosted frequency |
-| FPMR / FP8 | host | guest feature and HWCAP disabled; FPMR reads/writes compiled out; FP/SIMD context remains Q0-Q31/FPCR/FPSR only |
-| OSLAR_EL1, OSDLR_EL1 | host | guest debug-lock clear is a no-op under CONFIG_HOSTED |
-| MPAM1_EL1, MPAM0_EL1, MPAMSM_EL1, MPAMIDR_EL1 | host | guest MPAM capability is forced off and the CPU-info/CPU-feature MPAM reads and enables are compiled out under CONFIG_HOSTED |
-| CurrentEL | host | check for EL1 before mapping or running |
-| PSTATE.PAN | shared architecture | save/restore via the PAN register; clear for initial guest entry |
-| PSTATE.DIT, PSTATE.SSBS | shared architecture | save/restore via the DIT/SSBS system registers; clear for initial guest entry |
+| State / operation | Owner | Delivery | Context | Phase-1 decision |
+|---|---|---|---|---|
+| Guest page-table tree construction | GUEST_PRIVATE | direct guest code | atomic/process as guest requires | keep in guest |
+| Guest image/FDT/RAM mappings | GUEST_PRIVATE | direct guest code | early boot | keep, with fixed 39-bit/4K contract |
+| Install guest TTBR1 root | SHARED_ARCH | hostcall id 3, loader validates range/identity | atomic-safe | boot roots only |
+| Host TTBR1 | SHARED_ARCH | switch save/restore | switch only | mandatory |
+| Guest VBAR | SHARED_ARCH | loader-forwarding vector; original guest vector entries reached through fixed stubs | switch/exception entry | loader-owned; saved VBAR checked at hostcalls |
+| Host VBAR | SHARED_ARCH | switch save/restore | switch only | mandatory |
+| WFE/WFI/WFET/WFIT and other KVM WFx traps | HOST_GLOBAL execution control | guest source enters `emuel2_wfe()`/`emuel2_wfi()`; loader applies the DDK 6.1 `kvm_handle_wfx()` split; raw WFx rejected by the executable-section audit | atomic-safe yield; WFI only from fatal/park paths | wave 1 execution-flow trap conversion |
+| HVC/SMC | HOST_GLOBAL execution control | guest C wrappers enter `emuel2_smccc_call()` with an arm64 SMCCC frame; loader validates the frame and returns the unsupported-service result | atomic-safe | wave 1 conversion; no raw HVC/SMC in guest text |
+| Early/idmap WFx loops | GUEST_PRIVATE early boot | compiled out under CONFIG_HOSTED (no loader call exists yet) | before __hosted_entry | single-vCPU profile; audit must still see zero raw WFx |
+| TPIDR_EL0/RO | SHARED_ARCH | switch save/restore | switch only | mandatory |
+| TPIDR_EL1 | SHARED_ARCH | switch save/restore | switch only | mandatory |
+| SP / SP_EL0 | SHARED_ARCH | explicit guest/host stack ownership | switch only | mandatory; probes cannot overwrite guest SP |
+| DAIF physical IRQ mask | HOST_GLOBAL | logical guest mask in memory, loader return gate commits ELR and SPSR | exception tail | ERET restores I=0 and A/F=1 |
+| TCR_EL1 | SHARED_ARCH | entry checks and switch save/restore | switch only | switch explicitly |
+| SCTLR_EL1 | SHARED_ARCH | entry checks and switch save/restore | switch only | no direct guest host write |
+| MAIR_EL1 | SHARED_ARCH | entry checks and switch save/restore | switch only | check AttrIndx 0 and save/restore |
+| CPACR_EL1 | SHARED_ARCH | explicit FP/SIMD policy | switch only | guest FP/SIMD disabled until owned |
+| TTBR0_EL1 | SHARED_ARCH | explicit contract | switch only | switch explicitly |
+| FP/SIMD registers | SHARED_ARCH | host+guest Q0-Q31/FPCR/FPSR save/restore; guest initial state zeroed | switch only | guest userspace SIMD supported; guest SVE/SME and kernel-mode NEON disabled |
+| PSTATE.PAN | SHARED_ARCH | switch save/restore via the PAN register; guest initial state cleared | switch only | host/guest privileged-access policy isolated |
+| PSTATE.DIT and SSBS | SHARED_ARCH | switch save/restore via the DIT/SSBS registers; guest initial state cleared | switch only | guest timing/speculation controls do not leak to host |
 | ICC_SRE_EL1 | HOST_GLOBAL | no switch access | host only | guest GIC capability disabled |
-| FP/SIMD (Q0-Q31, FPCR, FPSR) | shared architecture | save/restore host and guest around every switch; initialize guest hardware state from a zeroed save area |
-| PAC, SVE, SME, BTI and MTE data | host | guest config disables PAC/BTI/SVE/SME/MTE; PAC keys and SVE/SME data are not exchanged |
-| Kernel-mode NEON | host | guest config disables kernel-mode NEON; user FPSIMD state uses the switch-saved FP/SIMD context |
+| CSSELR, CONTEXTIDR, PAR, AFSR0/1, AMAIR | SHARED_ARCH | paired EL1 save and restore | switch only | per-world state |
+| TLB and I-cache maintenance | HOST_GLOBAL | range requests collapse to one TLBI call, ICACHE uses local IALLU | pinned CPU | local flushes can evict host entries |
+| Guest logical timer/deadline | GUEST_PRIVATE | guest clockevent and worker deadline | atomic-safe | one pending event per image |
+| Real host timer arm/cancel | HOST_GLOBAL | worker sleep | process-only | no direct timer register access |
+| Counter/frequency read | HOST_GLOBAL | HOSTED_CALL_TIME; guest direct CNTFRQ/CNTVCT reads and CNTKCTL writes are compiled out; vDSO hardware-counter path compiled out | atomic-safe | software time/counter only |
+| CNTKCTL_EL1 and guest timer controls | SHARED_ARCH | loader saves CNTKCTL and starts the guest at zero | switch only | timer programming stays virtual |
+| FPMR (FEAT_FPMR / FP8) | HOST_GLOBAL | guest feature and HWCAP disabled; kernel FPMR reads/writes compiled out | switch/context | no guest FPMR ownership |
+| OS lock (OSLAR_EL1/OSDLR_EL1) | HOST_GLOBAL | guest clear_os_lock is a no-op under CONFIG_HOSTED | boot/debug | no guest debug-lock write |
+| MPAM (MPAMIDR_EL1, MPAM1/MPAM0/MPAMSM_EL1) | HOST_GLOBAL | guest MPAM capability is forced off under CONFIG_HOSTED; all MPAM reads/writes in CPU feature and CPU-info paths are compiled out | boot/context | host owns memory-system partitioning state; guest image audit rejects MPAM |
+| Guest IRQ pending bitmap | GUEST_PRIVATE | pending and active timer bits, one SEV latch | atomic-safe | IDLE or enabled EVENT_POLL claims the timer |
+| Physical GIC/IRQ routing | HOST_GLOBAL | loader-owned VBAR forwards IRQ/FIQ entries to the guest handoff trampoline; loader services the host IRQ and clears physical I before resuming; GICv3 CPUIF and GICv5 probe disabled | IRQ-safe | IRQ entry is context/handoff only; no direct guest GIC access |
+| IRQ injection/EOI | GUEST_PRIVATE | EVENT_EOI retires the active delivery | IRQ-safe | rearming preserves active state |
+| Console output | HOST_GLOBAL | hostcall to loader console | process-only | implemented; loader owns the sink |
+| Guest panic reason | HOST_GLOBAL | emergency hostcall/ledger | panic-safe | no normal console dependency |
+| Physical contiguous block | HOST_GLOBAL/HOST_LIFETIME | loader allocation and release | process-only | versioned descriptor and refcount needed |
+| Guest slab/mm/scheduler/locks | GUEST_PRIVATE | direct guest code | guest context | keep native |
+| CPU pinning | HOST_LIFETIME | loader CPU0 workqueue (`queue_work_on(0)`) | init before wake | phase 1 CPU0 only |
+| CPU_ON/OFF/SMP | HOST_GLOBAL | single vCPU only; no IPI controller; any guest IPI request fails closed | process-only | disabled phase 1 |
+| Guest thread stop/reap | HOST_LIFETIME | loader lifecycle | process-only | mandatory before reload/run |
+| Panic notifier/work/timer cleanup | HOST_LIFETIME | loader lifecycle | process-only | no notifier or async timer registered |
+| Virtual hardware presence ledger | HOST_GLOBAL | loader control/status; guest queries via HOSTED_CALL_VHW | process-only | memory/time/timer/console/irq bits; populate/reset restore, deny controls access, revoke is terminal |
+| Virtual device access control | HOST_GLOBAL | hostcall-to-device mapping; denied calls return EPERM | atomic-safe | deny marks without exit, guest query observes the bit |
+| Forced reset/revoke exit | HOST_LIFETIME | force flag checked at hostcall or host IRQ handoff | process-only | no guest cooperation; reset repopulates and re-enters, revoke is terminal |
+| Guest vector forwarding stubs | GUEST_PRIVATE | loader vector saves x16/x17, branches to 16 stubs; stubs restore and enter original vectors | exception entry | fixed 16-byte stride; loader resolves hosted_vec_stubs |
+| Guest real-hardware register audit | HOST_GLOBAL | image scan rejects GIC, generic-timer, FPMR, OS-lock and MPAM MRS/MSR in text and embedded vDSO | CI gate | `scripts/check-hosted-hardware.py` |
+| EL2 execution-trap audit | HOST_GLOBAL | strict image scan covers `.text`, `.init.text`, `.idmap.text` and vDSO for raw WFI/WFE/WFET/WFIT/HVC/SMC | CI gate | `scripts/audit-hosted-image.py` (fails the build on any hit) |
 
-The switch state block is 680 bytes (85 words). Its runtime VA is carried in a
-literal at the end of `switch_blob` and patched by the loader; the block itself
-is at shared page 1 offset 0x1c00, alongside the host and guest FPSIMD save
-areas. `guest_irq_enable` is loader policy for the probe vector, not
-guest-visible architecture state. Page 0 contains switch code below offset
-0x800 and the loader's diagnostic vectors above it. The host and guest
-must keep the active mapping compatible throughout a call. Register saves
-cannot recover from a guest that destroys this mapping. Local translation
-invalidation is part of each switch. This design provides no EL2 isolation.
+## Delivery rule
 
-## Entry invariants
+Every future operation must be assigned exactly one owner and one delivery mode before code is changed:
 
-Before `switch_host_enter` branches to guest:
+```text
+owner = GUEST_PRIVATE  -> direct guest implementation
+owner = SHARED_ARCH    -> switch-stub state contract
+owner = HOST_GLOBAL    -> hostcall + loader service
+owner = HOST_LIFETIME  -> loader lifecycle only
+```
 
-1. Host x19–x30, SP, DAIF, VBAR, TTBR1, TPIDR state and SP_EL0 are saved.
-2. `guest_ttbr` has passed the loader range and page-table validation.
-3. The shared stub has identical VA and PA mappings in both tables. The guest entry is in the guest image or the short probe page.
-4. `guest_sp` points into the reserved guest block and is 16-byte aligned.
-5. Probes preserve the selected guest SP. Guest SP_EL0, TLS and per-CPU base are cleared before probe A2.
-6. Guest vector and fault state are initialized before guest execution.
-7. Host FPSIMD is saved before guest execution; the initial guest FPSIMD state is loaded from a zeroed save area, and guest PSTATE.PAN/DIT/SSBS are cleared.
-8. The guest image carries the hosted GIC CPUIF/IPI and software-state patches: no GICv3 CPUIF capability, no GICv5 probe or other direct GIC access, no direct CNTKCTL/CNTFRQ/CNTVCT/FPMR/OS-lock access, no vDSO hardware counter, and no silent remote-IPI drop. Patch 0028 keeps the host-owned PSTATE.A/F out of guest `pt_regs`, so `valid_user_regs()` accepts signal frames.
-9. The guest is pinned to the selected host CPU.
+A hostcall must also declare:
 
-## Hostcall invariants
+```text
+context = ATOMIC_SAFE | PROCESS_ONLY | PANIC_SAFE
+may_sleep = true | false
+reentrant = true | false
+async = true | false
+```
 
-A hostcall is synchronous and non-reentrant in the first release. The stub must:
-
-1. capture guest call arguments and guest state;
-2. switch to host TTBR1/VBAR/TLS/SP state;
-3. call the host handler only in the host kthread context;
-4. record exactly one ledger entry;
-5. either restore the guest state or set an exit reason and return to the host caller;
-6. never sleep from ctl0, panic notifier context, hard IRQ, softirq or a held spinlock.
-
-See the [call matrix](HOSTED-ABI-MATRIX.md) for sleep and event semantics.
-
-## Exit and lifetime
-
-A terminal call returns through the original host stack frame. The worker
-publishes the final result after unwinding, then parks. A Linux image that
-was entered normally stays consumed until unload. An explicit loader reset
-discards guest RAM and rebuilds it from the staged image before re-entering.
-A queued request can be canceled before entry. A full Linux guest accepts a stop at the next hostcall or
-host IRQ handoff, and accepts a forced reset or revoke at the same points;
-the loader-owned-vector probe exits when a real host IRQ enters that
-vector. The full guest's physical VBAR remains loader-owned; its original
-vector entries execute behind the forwarding stubs. The `guest_spin`
-parameter exercises the no-hostcall case: a TRACE return event loops in
-the guest until the next host IRQ handoff delivers the stop.
-
-On unload the KO stops admitting requests, removes its sysfs group, drains the
-private workqueue with destroy_workqueue(), discards uploads and staged files,
-and unregisters its device. The worker owns teardown; a guest that never
-returns through a hostcall or host IRQ handoff can block cancellation and
-unload. No panic notifier or asynchronous timer holds a callback into the
-module. The KO owns its guest pages and staged firmware references and releases
-them during teardown.
-
-## P0 acceptance checks
-
-The following static evidence is required for changes to the single-worker runtime:
-
-- C and assembly state offsets agree;
-- all system-register reads/writes are listed in the contract;
-- probe paths cannot alter the selected guest stack;
-- guest thread pinning is visible before the first wake;
-- no hostcall can sleep in ctl0 or panic context;
-- KO unload drains the workqueue and leaves no callbacks into the module;
-- guest and loader use one ABI version and one release manifest.
-- `scripts/check-hosted-hardware.py` finds no forbidden host-hardware MRS/MSR in guest text or embedded vDSO.
+Unknown or unsupported operations return a negative status and are recorded. They must not fall through to a host-global action.
