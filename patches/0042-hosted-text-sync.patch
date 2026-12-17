@@ -1,0 +1,44 @@
+--- a/arch/arm64/kernel/jump_label.c
++++ b/arch/arm64/kernel/jump_label.c
+@@ -9,6 +9,9 @@
+ #include <linux/jump_label.h>
+ #include <linux/smp.h>
+ #include <asm/insn.h>
++#ifdef CONFIG_HOSTED
++#include <asm/emuel2.h>
++#endif
+ #include <asm/text-patching.h>
+ 
+ bool arch_jump_label_transform_queue(struct jump_entry *entry,
+@@ -31,5 +34,13 @@
+ 
+ void arch_jump_label_transform_apply(void)
+ {
++#ifdef CONFIG_HOSTED
++	/* Synchronous host rendezvous on the CPUs running this VM. A
++	 * guest IPI can deadlock if a peer spins on the patcher's lock.
++	 */
++	smp_mb();
++	emuel2_icache();
++#else
+ 	kick_all_cpus_sync();
++#endif
+ }
+--- a/arch/arm64/include/asm/cacheflush.h
++++ b/arch/arm64/include/asm/cacheflush.h
+@@ -105,7 +105,15 @@
+ 	if (in_dbg_master())
+ 		return;
+ 
++#ifdef CONFIG_HOSTED
++	/* Synchronous host rendezvous on the CPUs running this VM. A
++	 * guest IPI can deadlock if a peer spins on the patcher's lock.
++	 */
++	smp_mb();
++	emuel2_icache();
++#else
+ 	kick_all_cpus_sync();
++#endif
+ }
+ #define flush_icache_range flush_icache_range
+ 
