@@ -12,7 +12,7 @@ hosted: hosted.c console.c machine.c machine.h net.c net.h virtio.c virtio.h ../
 
 check: hosted
 	@set -e; t=$$(mktemp); trap 'rm -f "$$t"' EXIT; \
-		$(CC) $(CFLAGS) -std=gnu11 -Wall -Wextra -Werror test-virtio.c net.c -Wl,--wrap=ioctl $(LDFLAGS) $(LDLIBS) -o "$$t"; \
+		$(CC) $(CFLAGS) -std=gnu11 -Wall -Wextra -Werror test-virtio.c net.c -Wl,--wrap=ioctl,--wrap=fdatasync $(LDFLAGS) $(LDLIBS) -o "$$t"; \
 		"$$t"
 	python3 test-manager.py ./hosted
 	python3 test-console.py ./hosted

@@ -64,7 +64,8 @@ int vio_attach(struct vio_bus *bus)
 
 	bus->cfg[HVI_DISK] = (struct hvi_device){
 		.id = 2, .queues = 1, .features = FEATURE(32) |
-			FEATURE(VIRTIO_BLK_F_RO) | FEATURE(VIRTIO_BLK_F_SEG_MAX) |
+			(bus->writable ? FEATURE(VIRTIO_BLK_F_FLUSH) : FEATURE(VIRTIO_BLK_F_RO)) |
+			FEATURE(VIRTIO_BLK_F_SEG_MAX) |
 			FEATURE(VIRTIO_BLK_F_SIZE_MAX),
 	};
 	memcpy(bus->cfg[HVI_DISK].config, &disk, 16);
@@ -177,6 +178,22 @@ static int complete(struct vio_bus *bus, unsigned slot, unsigned q,
 	return send_msg(bus->fd, &irq, sizeof(irq));
 }
 
+static int disk_transfer(int fd, bool out, uint8_t *buf, size_t len, off_t off)
+{
+	while (len) {
+		ssize_t n = out ? pwrite(fd, buf, len, off) : pread(fd, buf, len, off);
+
+		if (n < 0 && errno == EINTR)
+			continue;
+		if (n <= 0)
+			return -1;
+		buf += n;
+		off += n;
+		len -= n;
+	}
+	return 0;
+}
+
 static int disk_request(struct vio_bus *bus, const struct chain *c)
 {
 	struct virtio_blk_outhdr hdr;
@@ -191,12 +208,21 @@ static int disk_request(struct vio_bus *bus, const struct chain *c)
 		return invalid();
 	if (dma(bus, HVI_DISK, HVI_READ, c->d[0].addr, &hdr, sizeof(hdr)))
 		return -1;
-	if (hdr.type != VIRTIO_BLK_T_IN) {
+	bool out = hdr.type == VIRTIO_BLK_T_OUT;
+	bool flush = bus->state[HVI_DISK].accepted & FEATURE(VIRTIO_BLK_F_FLUSH);
+
+	/* One synchronous queue: all earlier writes precede this barrier. */
+	if (hdr.type == VIRTIO_BLK_T_FLUSH && bus->writable && flush) {
+		if (c->count != 2 || fdatasync(bus->disk))
+			status = VIRTIO_BLK_S_IOERR;
+		goto done;
+	}
+	if (hdr.type != VIRTIO_BLK_T_IN && !(out && bus->writable)) {
 		status = VIRTIO_BLK_S_UNSUPP;
 		goto done;
 	}
 	for (unsigned i = 1; i + 1 < c->count; i++) {
-		if (!(c->d[i].flags & VRING_DESC_F_WRITE) ||
+		if (!!(c->d[i].flags & VRING_DESC_F_WRITE) == out ||
 		    c->d[i].len > sizeof(data))
 			return invalid();
 		total += c->d[i].len;
@@ -210,23 +236,26 @@ static int disk_request(struct vio_bus *bus, const struct chain *c)
 	for (unsigned i = 1; i + 1 < c->count; i++) {
 		const struct vring_desc *d = &c->d[i];
 		size_t n = d->len;
-		ssize_t rc;
 
+		if (out && dma(bus, HVI_DISK, HVI_READ, d->addr, data, n))
+			return -1;
 		if (n > bus->bytes - off)
 			n = bus->bytes - off;
-		do {
-			rc = pread(bus->disk, data, n, off);
-		} while (rc < 0 && errno == EINTR);
-		if (rc != (ssize_t)n) {
+		if (disk_transfer(bus->disk, out, data, n, off)) {
 			status = VIRTIO_BLK_S_IOERR;
 			break;
 		}
-		memset(data + n, 0, d->len - n);
-		if (dma(bus, HVI_DISK, HVI_WRITE, d->addr, data, d->len))
-			return -1;
-		written += d->len;
+		if (!out) {
+			memset(data + n, 0, d->len - n);
+			if (dma(bus, HVI_DISK, HVI_WRITE, d->addr, data, d->len))
+				return -1;
+			written += d->len;
+		}
 		off += n;
 	}
+	/* Without negotiated FLUSH the driver assumes write-through. */
+	if (out && !flush && fdatasync(bus->disk))
+		status = VIRTIO_BLK_S_IOERR;
 done:
 	if (dma(bus, HVI_DISK, HVI_WRITE, last->addr, &status, 1))
 		return -1;

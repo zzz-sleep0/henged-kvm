@@ -14,7 +14,7 @@ layout and Android interrupt controller stay unchanged.
 | VMM | Device configuration, feature negotiation, status, queue GPAs, queue cursors, used entries, disk file and libslirp state |
 
 The VMM registers one eventfd for each attached endpoint before RUN. It
-owns the read-only disk model and optional Ethernet model, including their
+owns the block device model and optional Ethernet model, including their
 feature masks, configuration bytes and queue counts. The KO keeps the fixed
 Guest ABI slot numbers for routing and for excluding the old transports.
 
@@ -54,16 +54,30 @@ any page of this VM. The interface provides no per-descriptor memory isolation.
 The page copies and per-completion notifications leave room for optimization.
 
 The backend currently supports direct split descriptors, one block queue, one
-RX/TX pair, read-only storage and IPv4 user networking. Packed rings, indirect
-descriptors, writable storage, hotplug and migration remain out of scope for
+RX/TX pair, read-only or writable storage and IPv4 user networking. Packed rings, indirect
+descriptors, hotplug and migration remain out of scope for
 this profile. The legacy disk and network transports remain selectable at boot.
+
+## Block persistence
+
+The Linux guest driver (drivers/block/virtio_blk.c) uses 512-byte sectors.
+The VMM advertises VIRTIO_BLK_F_RO for read-only images. For a writable
+image it takes an exclusive advisory lock, requires sector alignment and
+offers VIRTIO_BLK_F_FLUSH. The VMM services IN and OUT synchronously in
+queue order. FLUSH calls fdatasync before publishing completion. Without
+negotiated FLUSH each OUT is synchronized before completion. A failed
+transfer or sync returns VIRTIO_BLK_S_IOERR. The KO has no image fd,
+filesystem parser or cache policy.
+
+A host stop or reset can discard dirty pages still in guest memory. Shut down
+the guest before detaching its image. The legacy transport stays read-only.
 
 ## Regression
 
 Build the paired image and module as in LOCAL-KO-BUILD.md. Use the matching
 artifact for the revision of patch 0036. Run make -B -C vmm check with and
 without SLIRP=1. The mock test covers split-ring wrap, invalid chains, generation
-changes, cross-page buffers, disk bounds and scattered network RX.
+changes, cross-page buffers, disk bounds, writes, flush failures and scattered network RX.
 
 For the dedicated reset test, prepare a disposable VM through linux boot dry
 without starting a VMM. Compile vmm/test-virtio-device.c with vmm/net.c and run it as the

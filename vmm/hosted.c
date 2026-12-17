@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Single-VM manager for the Hosted sysfs transport. */
 #include <errno.h>
+#include <sys/file.h>
 #include <fcntl.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -129,9 +130,19 @@ int main(int argc, char **argv)
 		argc -= 2;
 	}
 	if (argc == 3 && !strcmp(argv[1], "machine")) {
-		disk = open(argv[2], O_RDONLY | O_CLOEXEC);
+		const char *rw = getenv("HOSTED_DISK_RW");
+		const char *vio = getenv("HOSTED_VIRTIO");
+		int flags = rw && !strcmp(rw, "1") ? O_RDWR : O_RDONLY;
+
+		if (flags == O_RDWR && (!vio || strcmp(vio, "1")))
+			fail("Writable disk requires HOSTED_VIRTIO=1", NULL);
+		disk = open(argv[2], flags | O_CLOEXEC);
 		if (disk < 0) {
 			perror(argv[2]);
+			return EXIT_FAILURE;
+		}
+		if (flock(disk, (flags == O_RDWR ? LOCK_EX : LOCK_SH) | LOCK_NB)) {
+			perror("Disk image is busy");
 			return EXIT_FAILURE;
 		}
 		io = open(HIO_DEVICE, O_RDWR | O_CLOEXEC | O_NONBLOCK);

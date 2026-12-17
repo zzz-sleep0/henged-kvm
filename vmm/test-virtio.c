@@ -8,6 +8,20 @@
 static _Alignas(4096) unsigned char ram[8 * HVI_PAGE];
 static uint64_t generation = 1;
 
+static unsigned sync_count;
+static bool fail_sync;
+
+int __real_fdatasync(int fd);
+int __wrap_fdatasync(int fd)
+{
+	sync_count++;
+	if (fail_sync) {
+		errno = EIO;
+		return -1;
+	}
+	return __real_fdatasync(fd);
+}
+
 /* Same single-page contract as the backend. */
 int __wrap_ioctl(int fd, unsigned long cmd, ...)
 {
@@ -133,6 +147,45 @@ int main(void)
 	assert(ram[13000] == VIRTIO_BLK_S_IOERR);
 	ring->avail += HVI_SIZE + 1;
 	assert(vio_dispatch(&bus, HVI_DISK) < 0 && errno == EPROTO);
+	bus.writable = true;
+	ram[8192] = VIRTIO_BLK_T_OUT;
+	ring->desc[1].flags = VRING_DESC_F_NEXT;
+	memcpy(ram + 12100, "persistent", 10);
+	ring->avail = 4;
+	assert(!vio_dispatch(&bus, HVI_DISK));
+	irq(pair[1], HVI_DISK);
+	assert(ram[13000] == VIRTIO_BLK_S_IOERR && lseek(bus.disk, 0, SEEK_END) == 512);
+	ram[8200] = 0;
+	ring->avail++;
+	assert(!vio_dispatch(&bus, HVI_DISK));
+	irq(pair[1], HVI_DISK);
+	assert(!ram[13000] && sync_count == 1 && ring->done[4].len == 1);
+	bus.state[HVI_DISK].accepted = FEATURE(VIRTIO_BLK_F_FLUSH);
+	ring->avail++;
+	assert(!vio_dispatch(&bus, HVI_DISK));
+	irq(pair[1], HVI_DISK);
+	assert(!ram[13000] && sync_count == 1);
+	ram[8192] = VIRTIO_BLK_T_FLUSH;
+	ring->desc[0].next = 2;
+	ring->avail++;
+	assert(!vio_dispatch(&bus, HVI_DISK));
+	irq(pair[1], HVI_DISK);
+	assert(!ram[13000] && sync_count == 2);
+	fail_sync = true;
+	ring->avail++;
+	assert(!vio_dispatch(&bus, HVI_DISK));
+	irq(pair[1], HVI_DISK);
+	assert(ram[13000] == VIRTIO_BLK_S_IOERR && sync_count == 3);
+	fail_sync = false;
+	ring->desc[0].next = 1;
+	ring->desc[1].flags |= VRING_DESC_F_WRITE;
+	ram[8192] = VIRTIO_BLK_T_IN;
+	memset(ram + 12100, 0, 512);
+	ring->avail++;
+	assert(!vio_dispatch(&bus, HVI_DISK));
+	irq(pair[1], HVI_DISK);
+	assert(!ram[13000] && !memcmp(ram + 12100, "persistent", 10));
+	ram[8200] = 1;
 	generation++;
 	assert(vio_dispatch(&bus, HVI_DISK) < 0 && errno == ESTALE);
 	bus.device[0] = (struct vio_device){ .generation = generation };
@@ -158,5 +211,5 @@ int main(void)
 #ifdef HOSTED_SLIRP
 	check_arp(&bus, pair[1]);
 #endif
-	puts("PASS split rings, bounds, cycles, reset, index wrap, read-only disk and network RX");
+	puts("PASS split rings, bounds, cycles, reset, index wrap, RO/RW disks, write-through, FLUSH errors and network RX");
 }

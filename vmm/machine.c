@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Single-vCPU device loop. No guest physical addresses cross this interface. */
 #include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -105,6 +106,14 @@ static int run(struct vio_bus *bus, int fd, int disk, unsigned long long sequenc
 		errno = EINVAL;
 		return -1;
 	}
+	int flags = fcntl(disk, F_GETFL);
+	if (flags < 0)
+		return -1;
+	bus->writable = bus->enabled && (flags & O_ACCMODE) == O_RDWR;
+	if (bus->writable && (st.st_size % 512 || (flags & O_APPEND))) {
+		errno = EINVAL;
+		return -1;
+	}
 	bus->bytes = st.st_size;
 	if (bus->enabled && vio_attach(bus))
 		return -1;
@@ -186,6 +195,10 @@ int machine_run(int fd, int disk, unsigned long long sequence)
 		return -1;
 	rc = run(&bus, fd, disk, sequence);
 	saved = errno;
+	if (bus.writable && fdatasync(disk)) {
+		saved = errno;
+		rc = -1;
+	}
 	for (unsigned i = 0; i < HVI_SLOTS; i++)
 		if (bus.kick[i] >= 0)
 			close(bus.kick[i]);

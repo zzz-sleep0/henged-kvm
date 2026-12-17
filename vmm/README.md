@@ -21,7 +21,7 @@ console 文件由 root 读写，保留本次启动的 Guest 输出，下次 star
     sh m reset
     sh m stop
 
-reset 异步接受，在同一 VMM 内重新加载内存。stop 终止 Guest 并卸载模块。磁盘只读，overlay 中的修改随重置或停止丢失。Android 结束 VMM 进程也会请求停止 Guest。控制台日志占用宿主磁盘，当前适合短期调试。
+reset 异步接受，在同一 VMM 内重新加载内存。stop 终止 Guest 并卸载模块。这两种操作都可能丢失 Guest 尚未下发的写入。使用可写盘时，先在 Guest 内执行 `systemctl poweroff`，等它关机后再从 Android 执行 `sh m stop` 卸载模块。Android 结束 VMM 进程也会请求停止 Guest。控制台日志占用宿主磁盘，当前适合短期调试。
 
 ## 从源代码构建
 
@@ -59,10 +59,22 @@ Guest 每次用一个页对齐的客体物理页传递一帧，MTU 为 1500。KO
 
 ## Hosted VirtIO
 
-使用包含补丁 0036 的 Guest 和配套 KO。设置 `HOSTED_VIRTIO=1` 时，磁盘通过 Linux virtio-blk 驱动注册为 /dev/vda。设置 HOSTED_DNS 并使用 SLIRP=1 构建时，网卡同时使用 virtio-net。系统盘仍只读，overlay 的内容在关机后丢失。
+使用包含补丁 0036 的 Guest 和配套 KO。设置 `HOSTED_VIRTIO=1` 时，磁盘通过 Linux virtio-blk 驱动注册为 /dev/vda。设置 HOSTED_DNS 并使用 SLIRP=1 构建时，网卡同时使用 virtio-net。默认的 SquashFS 仍使用临时 overlay，关机后丢失写入。
 
     HOSTED_VIRTIO=1 HOSTED_DNS=223.5.5.5 ./hosted machine IMAGE
 
 在 Android 的 hl 目录下，`touch machine/virtio` 使后续 `sh m start` 启用新传输。单次使用 `HOSTED_VIRTIO=0 sh m start` 可回归旧设备。两种启动均须先关闭已有 Guest。通过 machine/vmm.log 查看设备代次、协商特性和退出时完成的请求数。Guest 内可检查 /sys/bus/virtio/devices 和 /sys/class/net/eth0/device/driver。
 
 [设备状态、内存访问边界和测试说明](../docs/HOSTED-VIRTIO.md)
+
+## 持久化根盘
+
+使用内建 ext4 和新版 initramfs 的 Guest。首次创建时在 Linux 构建环境以 root 执行
+
+    vmm/make-ext4-root rootfs.squashfs rootfs.ext4 4096
+
+容量单位为 MiB。工具使用 unsquashfs、mkfs.ext4 和 e2fsck 创建稀疏镜像，拒绝覆盖已有文件。镜像只包含原始系统盘中的内容。
+
+关机后将镜像放到 Android 的 `/data/local/tmp/hl/rootfs.ext4`，权限设为 0600。在 hl 目录执行 `touch machine/persistent` 启用，然后正常 `sh m start`。启动后用 `findmnt /` 确认根盘是可写的 ext4。可写镜像不加入静态 checksums。保留原有 rootfs.squashfs，关机后移除 persistent 标记即可切回只读盘，ext4 文件仍保留。仅在 Guest 关机且 VMM 退出后复制或检查可写镜像。
+
+直接启动 VMM 时执行 `HOSTED_VIRTIO=1 HOSTED_DISK_RW=1 ./hosted machine /path/to/rootfs.ext4`。

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
 """Drive the native manager against a temporary sysfs stand-in."""
+import fcntl
 import os
 from pathlib import Path
 import select
@@ -64,3 +65,14 @@ with tempfile.TemporaryDirectory() as temp:
                   snapshot(9, "ready", op="check")):
         exercise(d, "start", ready, [("v1 8 linux boot dry", reply)], False)
 print("PASS manager preparation, guarded control, failed and superseded operations")
+
+with tempfile.NamedTemporaryFile() as disk:
+    fcntl.flock(disk, fcntl.LOCK_EX)
+    for rw, vio, message in (("1", "0", "requires HOSTED_VIRTIO"),
+                             ("0", "1", "Disk image is busy"),
+                             ("1", "1", "Disk image is busy")):
+        result = subprocess.run([sys.argv[1], "machine", disk.name],
+                                env=dict(os.environ, HOSTED_DISK_RW=rw, HOSTED_VIRTIO=vio),
+                                capture_output=True, text=True, timeout=3)
+        assert result.returncode and message in result.stderr, result
+print("PASS writable transport guard and image locking")

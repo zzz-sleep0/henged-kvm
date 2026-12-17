@@ -52,6 +52,14 @@ case "${1:-}" in
 start)
     [ ! -d /sys/module/hosted_guest ] || fail 'Backend already loaded'
     [ "$(uname -r)" = "$(cat kernel)" ] || fail 'Check the host kernel version'
+    image=../rootfs.squashfs
+    export HOSTED_DISK_RW=0
+    if [ -f persistent ]; then
+        image=../rootfs.ext4
+        [ -f "$image" ] && [ -s "$image" ] && [ ! -L "$image" ] ||
+            fail 'Missing persistent rootfs.ext4'
+        export HOSTED_DISK_RW=1 HOSTED_VIRTIO=1
+    fi
     sha256sum -c checksums
     [ -p keys ] || mkfifo keys
     insmod ./hosted_guest.ko ram_mib=512
@@ -76,7 +84,8 @@ start)
     if [ -f virtio ]; then
         export HOSTED_VIRTIO="${HOSTED_VIRTIO-1}"
     fi
-    nohup ./hosted machine ../rootfs.squashfs <>keys >console 2>vmm.log &
+    echo "Guest disk $image"
+    nohup ./hosted machine "$image" <>keys >console 2>vmm.log &
     pid=$!
     echo "$pid" >pid
     echo 'Starting VMM...'
