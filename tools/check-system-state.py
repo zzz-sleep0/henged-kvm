@@ -155,7 +155,8 @@ def main():
                         ("HOSTED_CALL_SEV", "37"),
                         ("HOSTED_CALL_CONSOLE_RX", "38"),
                         ("HOSTED_CALL_NET", "39"),
-                        ("HOSTED_CALL_LAST", "40")):
+                        ("HOSTED_CALL_VIRTIO", "40"),
+                        ("HOSTED_CALL_LAST", "41"))):
         if abi.get(name) != value:
             sys.exit(f"ABI must define {name}={value}")
     if args.linux:

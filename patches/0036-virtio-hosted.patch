@@ -1,0 +1,293 @@
+--- a/arch/arm64/include/asm/hosted.h
++++ b/arch/arm64/include/asm/hosted.h
+@@ -56,6 +56,12 @@
+ long hosted_timer_set(u64 ns_from_now);
+ long hosted_console(const char *buf, unsigned int len);
+ long hosted_console_rx(void);
++long hosted_virtio_call(u64 op, u64 slot, u64 arg);
++#ifdef CONFIG_VIRTIO_HOSTED
++void hosted_virtio_notify(void);
++#else
++static inline void hosted_virtio_notify(void) { }
++#endif
+ long hosted_net_call(u64 op, u64 len, phys_addr_t gpa);
+ #ifdef CONFIG_NETDEVICES
+ void hosted_net_notify(void);
+--- a/arch/arm64/kernel/hosted.c
++++ b/arch/arm64/kernel/hosted.c
+@@ -184,6 +184,8 @@
+ 		hosted_console_notify();
+ 	if (events & HOSTED_EVENT_NET_RX)
+ 		hosted_net_notify();
++	if (events & HOSTED_EVENT_VIRTIO)
++		hosted_virtio_notify();
+ #endif
+ }
+ 
+@@ -208,6 +210,8 @@
+ 		hosted_console_notify();
+ 	if (events & HOSTED_EVENT_NET_RX)
+ 		hosted_net_notify();
++	if (events & HOSTED_EVENT_VIRTIO)
++		hosted_virtio_notify();
+ 	preempt_enable_no_resched();
+ }
+ 
+@@ -366,6 +370,11 @@
+ 	if (!buf || !len)
+ 		return -EINVAL;
+ 	return hosted_status(hosted_call(HOSTED_CALL_CONSOLE, (u64)buf, len, 0));
++}
++
++long hosted_virtio_call(u64 op, u64 slot, u64 arg)
++{
++	return (long)hosted_call(HOSTED_CALL_VIRTIO, op, slot, arg);
+ }
+ 
+ long hosted_net_call(u64 op, u64 len, phys_addr_t gpa)
+--- a/drivers/virtio/Kconfig
++++ b/drivers/virtio/Kconfig
+@@ -32,6 +32,11 @@
+ 	default y
+ 
+ if VIRTIO_MENU
++
++config VIRTIO_HOSTED
++	bool "Hosted EL1 VirtIO transport"
++	depends on HOSTED
++	select VIRTIO
+ 
+ config VIRTIO_HARDEN_NOTIFICATION
+         bool "Harden virtio notification"
+--- a/drivers/virtio/Makefile
++++ b/drivers/virtio/Makefile
+@@ -1,4 +1,5 @@
+ # SPDX-License-Identifier: GPL-2.0
++obj-$(CONFIG_VIRTIO_HOSTED) += virtio_hosted.o
+ obj-$(CONFIG_VIRTIO) += virtio.o virtio_ring.o
+ obj-$(CONFIG_VIRTIO_ANCHOR) += virtio_anchor.o
+ obj-$(CONFIG_VIRTIO_PCI_LIB) += virtio_pci_modern_dev.o
+--- /dev/null
++++ b/drivers/virtio/virtio_hosted.c
+@@ -0,0 +1,188 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Hosted EL1 transport. Linux owns split rings and device drivers. */
++#include <linux/hosted-abi.h>
++#include <linux/interrupt.h>
++#include <linux/virtio.h>
++#include <linux/virtio_config.h>
++#include <linux/virtio_ring.h>
++#include <linux/workqueue.h>
++#include <asm/hosted.h>
++
++struct hosted_virtio {
++	struct virtio_device vdev;
++	unsigned int slot;
++	struct virtqueue *queues[HOSTED_VIO_QUEUES];
++	struct work_struct irq_work;
++	bool active;
++};
++
++static struct hosted_virtio devices[HOSTED_VIO_SLOTS];
++
++static struct hosted_virtio *to_hosted(struct virtio_device *vdev)
++{
++	return container_of(vdev, struct hosted_virtio, vdev);
++}
++
++static long vio(struct virtio_device *vdev, u64 op, u64 arg)
++{
++	return hosted_virtio_call(op, to_hosted(vdev)->slot, arg);
++}
++
++static void get_config(struct virtio_device *vdev, unsigned int off,
++		       void *buf, unsigned int len)
++{
++	u8 *dst = buf;
++
++	while (len--) {
++		long value = vio(vdev, HOSTED_VIO_CONFIG, off++);
++
++		*dst++ = value < 0 ? 0 : value;
++	}
++}
++
++static u64 get_features(struct virtio_device *vdev)
++{
++	return vio(vdev, HOSTED_VIO_FEATURES, 0);
++}
++
++static int finalize_features(struct virtio_device *vdev)
++{
++	vring_transport_features(vdev);
++	if (!__virtio_test_bit(vdev, VIRTIO_F_VERSION_1))
++		return -EINVAL;
++	return vio(vdev, HOSTED_VIO_ACCEPT, vdev->features);
++}
++
++static u8 get_status(struct virtio_device *vdev)
++{
++	return vio(vdev, HOSTED_VIO_STATUS, 0);
++}
++
++static void set_status(struct virtio_device *vdev, u8 value)
++{
++	vio(vdev, HOSTED_VIO_SET_STATUS, value);
++}
++
++static void reset(struct virtio_device *vdev)
++{
++	struct hosted_virtio *dev = to_hosted(vdev);
++
++	WRITE_ONCE(dev->active, false);
++	set_status(vdev, 0);
++	cancel_work_sync(&dev->irq_work);
++}
++
++static bool kick(struct virtqueue *vq)
++{
++	return !vio(vq->vdev, HOSTED_VIO_KICK, vq->index);
++}
++
++static void del_vqs(struct virtio_device *vdev)
++{
++	struct hosted_virtio *dev = to_hosted(vdev);
++	unsigned int i;
++
++	reset(vdev);
++	for (i = 0; i < ARRAY_SIZE(dev->queues); i++) {
++		if (dev->queues[i])
++			vring_del_virtqueue(dev->queues[i]);
++		dev->queues[i] = NULL;
++	}
++}
++
++static int find_vqs(struct virtio_device *vdev, unsigned int count,
++		    struct virtqueue *vqs[], struct virtqueue_info info[],
++		    struct irq_affinity *affinity)
++{
++	struct hosted_virtio *dev = to_hosted(vdev);
++	unsigned int i;
++
++	if (!count || count > ARRAY_SIZE(dev->queues))
++		return -EINVAL;
++	for (i = 0; i < count; i++) {
++		struct virtqueue *vq;
++
++		vq = vring_create_virtqueue(i, HOSTED_VIO_SIZE, 16, vdev,
++				false, false, info[i].ctx, kick,
++				info[i].callback, info[i].name);
++		if (!vq)
++			goto fail;
++		vq->num_max = HOSTED_VIO_SIZE;
++		dev->queues[i] = vqs[i] = vq;
++		if (vio(vdev, HOSTED_VIO_BIND, virtqueue_get_desc_addr(vq) | i))
++			goto fail;
++	}
++	WRITE_ONCE(dev->active, true);
++	return 0;
++fail:
++	del_vqs(vdev);
++	return -EIO;
++}
++
++static const struct virtio_config_ops hosted_ops = {
++	.get = get_config,
++	.get_features = get_features,
++	.finalize_features = finalize_features,
++	.get_status = get_status,
++	.set_status = set_status,
++	.reset = reset,
++	.find_vqs = find_vqs,
++	.del_vqs = del_vqs,
++};
++
++static void deliver(struct work_struct *work)
++{
++	struct hosted_virtio *dev = container_of(work, struct hosted_virtio, irq_work);
++	unsigned int i;
++
++	if (!READ_ONCE(dev->active))
++		return;
++	local_bh_disable();
++	for (i = 0; i < ARRAY_SIZE(dev->queues); i++)
++		if (dev->queues[i])
++			vring_interrupt(0, dev->queues[i]);
++	local_bh_enable();
++}
++
++void hosted_virtio_notify(void)
++{
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(devices); i++)
++		if (READ_ONCE(devices[i].active))
++			queue_work(system_highpri_wq, &devices[i].irq_work);
++}
++
++/* Fixed slots live for this kernel's lifetime. */
++static void release_slot(struct device *dev) { }
++
++static int __init hosted_virtio_init(void)
++{
++	struct device *root = root_device_register("virtio-hosted");
++	unsigned int i;
++
++	if (IS_ERR(root))
++		return PTR_ERR(root);
++	for (i = 0; i < ARRAY_SIZE(devices); i++) {
++		struct hosted_virtio *dev = &devices[i];
++		long id = hosted_virtio_call(HOSTED_VIO_ID, i, 0);
++		int rc;
++
++		if (id <= 0)
++			continue;
++		dev->slot = i;
++		INIT_WORK(&dev->irq_work, deliver);
++		dev->vdev.dev.parent = root;
++		dev->vdev.dev.release = release_slot;
++		dev->vdev.config = &hosted_ops;
++		dev->vdev.id.device = id;
++		dev->vdev.id.vendor = 0xffff;
++		rc = register_virtio_device(&dev->vdev);
++		if (rc) {
++			put_device(&dev->vdev.dev);
++			pr_err("Hosted VirtIO slot %u failed: %d\n", i, rc);
++		}
++	}
++	return 0;
++}
++device_initcall(hosted_virtio_init);
+--- a/include/linux/hosted-abi.h
++++ b/include/linux/hosted-abi.h
+@@ -88,7 +88,21 @@
+ #define HOSTED_CALL_SEV			37	/* set virtual event latch */
+ #define HOSTED_CALL_CONSOLE_RX		38	/* no args, 0 empty or byte + 1 */
+ #define HOSTED_CALL_NET			39	/* op, length, page-aligned GPA */
+-#define HOSTED_CALL_LAST		40
++#define HOSTED_CALL_VIRTIO		40	/* op, slot, argument */
++#define HOSTED_CALL_LAST		41
++
++/* Fixed split queues, 16-byte alignment, one 4 KiB page per queue. */
++#define HOSTED_VIO_SLOTS		2
++#define HOSTED_VIO_QUEUES		2
++#define HOSTED_VIO_SIZE			128
++#define HOSTED_VIO_ID			0
++#define HOSTED_VIO_CONFIG		1	/* byte offset */
++#define HOSTED_VIO_FEATURES		2
++#define HOSTED_VIO_ACCEPT		3
++#define HOSTED_VIO_STATUS		4
++#define HOSTED_VIO_SET_STATUS		5
++#define HOSTED_VIO_BIND			6	/* page GPA | index */
++#define HOSTED_VIO_KICK			7
+ #define HOSTED_NET_QUERY		0	/* 1 when connected */
+ #define HOSTED_NET_TX			1	/* one Ethernet frame, no FCS */
+ #define HOSTED_NET_RX			2	/* byte count or zero if empty */
+@@ -144,6 +158,7 @@
+ /* TIMER replaces the deadline and unclaimed event. EOI retires a claim. */
+ #define HOSTED_TIMER_MAX_NS	0x7fffffffUL
+ #define HOSTED_EVENT_TIMER	1
++#define HOSTED_EVENT_VIRTIO	32
+ #define HOSTED_EVENT_NET_RX	16
+ #define HOSTED_EVENT_CONSOLE_RX	8	/* wake hvc, no timer EOI */
+ /* TRACE may return this event bit for a loader-requested no-hostcall spin. */

@@ -88,7 +88,21 @@
 #define HOSTED_CALL_SEV			37	/* set virtual event latch */
 #define HOSTED_CALL_CONSOLE_RX		38	/* no args, 0 empty or byte + 1 */
 #define HOSTED_CALL_NET			39	/* op, length, page-aligned GPA */
-#define HOSTED_CALL_LAST		40
+#define HOSTED_CALL_VIRTIO		40	/* op, slot, argument */
+#define HOSTED_CALL_LAST		41
+
+/* Fixed split queues, 16-byte alignment, one 4 KiB page per queue. */
+#define HOSTED_VIO_SLOTS		2
+#define HOSTED_VIO_QUEUES		2
+#define HOSTED_VIO_SIZE			128
+#define HOSTED_VIO_ID			0
+#define HOSTED_VIO_CONFIG		1	/* byte offset */
+#define HOSTED_VIO_FEATURES		2
+#define HOSTED_VIO_ACCEPT		3
+#define HOSTED_VIO_STATUS		4
+#define HOSTED_VIO_SET_STATUS		5
+#define HOSTED_VIO_BIND			6	/* page GPA | index */
+#define HOSTED_VIO_KICK			7
 #define HOSTED_NET_QUERY		0	/* 1 when connected */
 #define HOSTED_NET_TX			1	/* one Ethernet frame, no FCS */
 #define HOSTED_NET_RX			2	/* byte count or zero if empty */
@@ -144,6 +158,7 @@
 /* TIMER replaces the deadline and unclaimed event. EOI retires a claim. */
 #define HOSTED_TIMER_MAX_NS	0x7fffffffUL
 #define HOSTED_EVENT_TIMER	1
+#define HOSTED_EVENT_VIRTIO	32
 #define HOSTED_EVENT_NET_RX	16
 #define HOSTED_EVENT_CONSOLE_RX	8	/* wake hvc, no timer EOI */
 /* TRACE may return this event bit for a loader-requested no-hostcall spin. */

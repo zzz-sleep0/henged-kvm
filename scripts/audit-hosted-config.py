@@ -3,7 +3,7 @@
 """Report guest config options that expose host-owned hardware or firmware.
 
 This is the config half of the KVM/EL2 coverage audit.  Native Linux drivers
-for GIC, timers, PMU/CoreSight, Xen/virtio, PSCI/SMCCC and host SMP assumptions
+for GIC, timers, PMU/CoreSight, Xen/physical virtio transports, PSCI/SMCCC and host SMP assumptions
 must not be reachable from a hosted guest.  The script is read-only; it does
 not modify .config.
 """
@@ -27,7 +27,6 @@ EXACT = {
     "CONFIG_ARM_SPE_PMU": "hardware SPE driver",
     "CONFIG_CORESIGHT": "CoreSight trace drivers",
     "CONFIG_XEN": "Xen guest/host interface",
-    "CONFIG_VIRTIO": "virtio transport/devices",
     "CONFIG_COMPAT": "AArch32 compat execution",
     "CONFIG_KERNEL_MODE_NEON": "kernel-mode FP/SIMD without switch save",
     "CONFIG_ARM_PSCI_FW": "PSCI firmware interface",
@@ -73,6 +72,9 @@ def main():
             findings.append((key, config[key], reason))
 
     for key, value in sorted(config.items()):
+        if key in {"CONFIG_VIRTIO_HOSTED", "CONFIG_VIRTIO_MENU", "CONFIG_VIRTIO_ANCHOR",
+                   "CONFIG_VIRTIO_BLK", "CONFIG_VIRTIO_NET"}:
+            continue
         if value in (None, "n"):
             continue
         for prefix, reason in PREFIXES.items():
