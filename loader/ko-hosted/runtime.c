@@ -312,7 +312,7 @@ static long hosted_idle_host(struct hosted_vcpu *vcpu, struct sdata *sd,
 		 */
 		wait_event_hrtimeout(vcpu->wait,
 				     READ_ONCE(vcpu->request) != HOSTED_FORCE_NONE ||
-				     (claim && hosted_events_enabled(ev) &&
+				     ((claim || !max_ns) && hosted_events_enabled(ev) &&
 				      hosted_rx_ready(vcpu)),
 				     ns_to_ktime(ns));
 		if (hosted_force_exit(vcpu, sd))
@@ -625,7 +625,10 @@ static bool hosted_force_exit(struct hosted_vcpu *vcpu, struct sdata *sd)
 		pr_info("hosted: forced revoke at call=%llu\n", sd->call_id);
 		sd->exit_reason = GUEST_EXIT_REVOKED;
 	} else {
-		pr_info("hosted: forced stop at call=%llu\n", sd->call_id);
+		pr_info("hosted: stop cpu=%u call=%llu ipis=%lx timer=%d active=%d\n",
+			vcpu->id, sd->call_id,
+			READ_ONCE(vcpu->pending_ipis), vcpu->arch.events.pending,
+			vcpu->arch.events.active);
 		sd->exit_reason = GUEST_EXIT_STOPPED;
 	}
 	sd->exit_flag = 1;
