@@ -54,6 +54,8 @@ vmm/make-ext4-root rootfs.squashfs rootfs.ext4 4096
 ## 构建与验证
 
 1. **客体内核**　通过 GitHub Actions 运行 [build-hosted](.github/workflows/build.yml)。工作流在 ARM64 环境上按编号应用补丁，使用 LLVM 18 构建固定版本的 Linux v7.4-rc5。解压 `guest-arm64-4k`，保留目录结构、隐藏文件 `.config` 和 ABI 头文件。
+Android 14 GKI 6.1 可直接从 Actions 下载 **hosted-android14-6.1**，解压到 `bundle/` 并校验。包内包含模块、KMI 标记和配套固件，可跳过下方客体和模块的本地构建步骤。
+
 2. **宿主模块**　准备[与目标 Android 内核匹配的构建目录](docs/LOCAL-KO-BUILD.md)，包括生成的头文件、符号 CRC 和所需的 BTF 文件。在原生 ARM64 Linux 环境中设置下方路径，使用新的打包目录。
 3. **用户态 VMM**　默认构建可运行无需联网的离线测试。网络版还需安装 libslirp、GLib 和 PCRE2 的开发文件与静态库。
 
@@ -81,7 +83,7 @@ make -B -C vmm SLIRP=1 LDFLAGS=-static check
 | `machine/hosted` | 构建生成的 `vmm/hosted`，需有执行权限 |
 | `machine/hosted_guest.ko` | 已校验启动包中的宿主模块 |
 | `machine/input` | 将 `bundle/hosted-linux-guest/` 中的 `Image`、`System.map` 和 `guest.dtb` 按此顺序二进制拼接 |
-| `machine/kernel` | 已验证目标宿主的完整 `uname -r` 输出 |
+| `machine/kernel` | 使用 `bundle/kernel` 中的 `android14-6.1`，也可填写宿主完整的 `uname -r` |
 | `machine/checksums` | 确认文件正确后，在 `machine/` 内执行 `sha256sum hosted input hosted_guest.ko ../rootfs.squashfs > checksums` |
 
 ## 延伸阅读

@@ -9,6 +9,7 @@ on:
       - 'abi/**'
       - 'scripts/**'
       - 'tools/**'
+      - 'loader/ko-hosted/**'
       - '.github/workflows/build.yml'
   workflow_dispatch:
 
@@ -189,3 +190,48 @@ jobs:
         with:
           name: guest-kernel-diagnostics
           path: diag/
+
+  module:
+    needs: guest
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      DDK_IMAGE: ghcr.io/ylarod/ddk-min:android14-6.1-20260313
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: guest-arm64-4k
+          path: guest
+      - name: Prepare paired firmware
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y device-tree-compiler libfdt1
+          (cd guest && sha256sum -c SHA256SUMS)
+          make -C loader/ko-hosted GUEST_DIR="$PWD/guest" prepare
+      - name: Build android14-6.1 with bundled KallRecon
+        run: |
+          docker run --rm -v "$PWD:/work" -w /work --entrypoint /bin/bash "$DDK_IMAGE" -ec '
+            make -C "$KDIR" M=/work/loader/ko-hosted ARCH=arm64 LLVM=1 -j"$(nproc)" modules
+            mkdir -p metadata/include/config
+            cp "$KDIR"/{.config,Module.symvers} metadata/
+            cp "$KDIR/include/config/kernel.release" metadata/include/config/
+          ' 2>&1 | tee build.log
+          if grep -E 'error:|warning:' build.log; then exit 1; fi
+        shell: bash
+      - name: Verify module and publish matching firmware
+        run: |
+          ko=loader/ko-hosted/hosted_guest.ko
+          python3 tools/check-ko.py "$ko" metadata
+          python3 scripts/bundle-ko.py "$ko" guest loader/ko-hosted/guest.dtb --output bundle
+          cd bundle
+          echo android14-6.1 > kernel
+          sha256sum kernel >> SHA256SUMS
+          sha256sum -c SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hosted-android14-6.1
+          path: bundle/
+          if-no-files-found: error

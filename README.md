@@ -54,6 +54,8 @@ For networking, build with `SLIRP=1` and put a reachable IPv4 DNS server address
 ## Build and verify
 
 1. **Guest** — Run [build-hosted](.github/workflows/build.yml) in GitHub Actions. The workflow applies the numbered patches to pinned Linux v7.4-rc5 on ARM64 with LLVM 18. Extract `guest-arm64-4k` and keep its directory layout, including `.config` and the ABI headers.
+For Android 14 GKI 6.1, extract the **hosted-android14-6.1** Actions artifact into `bundle/` and verify its checksums. It contains the module, KMI marker and matching firmware. Skip the local Guest and module build steps below.
+
 2. **Host module** — Prepare a [matching Android kernel build tree](docs/LOCAL-KO-BUILD.md) with generated headers, symbol CRCs and the required BTF inputs. On native ARM64 Linux, set the paths below and use a fresh bundle directory.
 3. **VMM** — The default build runs offline tests without networking. For the network build, install development files and static libraries for libslirp, GLib and PCRE2.
 
@@ -81,7 +83,7 @@ The [launcher](vmm/android/m) uses `/data/local/tmp/hl` and requests 512 MiB of 
 | `machine/hosted` | Executable built from `vmm/hosted` |
 | `machine/hosted_guest.ko` | Module from the verified bundle |
 | `machine/input` | Binary concatenation of `Image`, `System.map` and `guest.dtb`, in that order, from `bundle/hosted-linux-guest/` |
-| `machine/kernel` | Exact `uname -r` of the verified target host |
+| `machine/kernel` | Copy `bundle/kernel` for android14-6.1 or use the exact host `uname -r` |
 | `machine/checksums` | From inside `machine/`, run `sha256sum hosted input hosted_guest.ko ../rootfs.squashfs > checksums` after verifying the files |
 
 ## Further reading
