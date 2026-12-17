@@ -8,7 +8,7 @@ Hosted Linux 可以在不依赖 EL2 的 Android ARM64 宿主上运行一个独�
 
 ## 当前能力
 
-本实验分支支持单客体、1–8 个 vCPU。默认使用宿主 CPU 0–7。用 `sh m start --cpus 3 --pin 6,2,4` 将 vCPU 0、1、2 分别绑定到在线宿主核 6、2、4。客体内 `cat /sys/devices/system/cpu/online` 应显示 `0-2`。目前仅支持启动时一对一绑核。
+本实验分支支持单客体、1–8 个 vCPU。默认使用宿主 CPU 0–7。用 `./hosted start --cpus 3 --pin 6,2,4` 将 vCPU 0、1、2 分别绑定到在线宿主核 6、2、4。客体内 `cat /sys/devices/system/cpu/online` 应显示 `0-2`。目前仅支持启动时一对一绑核。
 
 真机测试中，Arch Linux ARM 已在 Android ARM64 宿主上启动到 systemd 登录界面，可通过 `hvc0` 交互。已验证文件在冷启动后仍然存在，DHCP 和 DNS 可用，能用 pacman 安装 `fastfetch`。
 
@@ -18,9 +18,9 @@ Hosted Linux 可以在不依赖 EL2 的 Android ARM64 宿主上运行一个独�
 | [宿主内核模块](loader/ko-hosted/) | 管理 VM 和 vCPU 生命周期、客体内存、CPU 上下文、虚拟时间、中断交接和设备通知。 |
 | [用户态 VMM](vmm/) | 处理 VirtIO 配置、队列和磁盘镜像读写，可通过 libslirp 提供 IPv4 网络。 |
 
-通过单一设备 `/dev/hkvm` 提供[管理 ioctl](abi/hosted-uapi.h) 和[设备帧](abi/hosted-io.h)。请配套更新 KO、Guest、VMM 和脚本。
+通过单一设备 `/dev/hkvm` 提供[管理 ioctl](abi/hosted-uapi.h) 和[设备帧](abi/hosted-io.h)。请配套更新 KO、Guest 和 VMM。
 
-CI 产物 `hosted-vmm-arm64` 包含静态二进制和可选脚本。加载配套 KO 后可从 machine 目录直接运行
+CI 产物 `hosted-vmm-arm64` 包含单个静态可执行文件。加载配套 KO 后可从 machine 目录直接运行
 
 ```sh
 ./hosted run --firmware input --disk ../rootfs.squashfs --cpus 3 --pin 6,2,4
@@ -28,19 +28,19 @@ CI 产物 `hosted-vmm-arm64` 包含静态二进制和可选脚本。加载配套
 
 ## 在已部署的 Android 设备上运行
 
-以下命令假定手机上已有配套启动文件和根文件系统。在有 root 权限的 Termux 中执行。若客体已经运行，跳过 `sh m start`。
+以下命令假定手机上已有配套启动文件和根文件系统。在有 root 权限的 Termux 中执行。若客体已经运行，跳过 `./hosted start`。
 
 ```sh
 tsu
-cd /data/local/tmp/hl
-sh m status
-sh m start
-sh m console
+cd /data/local/tmp/hl/machine
+./hosted status
+./hosted start
+./hosted console
 ```
 
-使用客体自己的账户登录。单独输入一行 `.exit` 即可断开控制台，客体继续运行。在 Android 端执行 `sh m log` 可查看启动日志。
+使用客体自己的账户登录。单独输入一行 `.exit` 即可断开控制台，客体继续运行。在 Android 端执行 `./hosted log` 可查看启动日志。
 
-**正常关机时，先在客体内执行 `systemctl poweroff`。** 等客体退出后，再在 Android 端执行 `sh m stop` 卸载模块。对运行中的虚拟机强制执行 `stop` 或 `reset` 可能丢失尚未刷盘的数据。
+**正常关机时，先在客体内执行 `systemctl poweroff`。** 后台实例退出时自动卸载模块，用 `./hosted status` 确认。对运行中的虚拟机强制执行 `stop` 或 `reset` 可能丢失尚未刷盘的数据。
 
 ## 磁盘与网络
 
@@ -55,7 +55,7 @@ sh m console
 vmm/make-ext4-root rootfs.squashfs rootfs.ext4 4096
 ```
 
-客体关机后，将新镜像放到手机上的上述目录，权限设为 `0600`，并在该目录执行 `touch machine/persistent`。启动脚本仍会校验原始 SquashFS 文件，请保留它。转换只读取原始镜像，内存写入层里的临时改动不会迁移。启动后可在客体内执行 `findmnt /` 确认根盘挂载方式。
+客体关机后，将新镜像放到手机上的上述目录，权限设为 `0600`，并在该目录执行 `touch machine/persistent`。VMM 仍会校验原始 SquashFS 文件，请保留它。转换只读取原始镜像，内存写入层里的临时改动不会迁移。启动后可在客体内执行 `findmnt /` 确认根盘挂载方式。
 
 需要网络时，使用 `SLIRP=1` 构建 VMM，启动前将一个可达的 IPv4 DNS 服务器地址写入 `machine/net.dns`。客体通过 DHCP 获取地址、路由和 DNS。若要关闭网卡，移除该文件。
 
@@ -84,7 +84,7 @@ make -B -C vmm SLIRP=1 LDFLAGS=-static check
 
 ## Android 部署目录
 
-[启动脚本](vmm/android/m)使用 `/data/local/tmp/hl`，为客体申请 512 MiB 内存。将脚本放到该目录并命名为 `m`，将 `machine/` 设为仅 root 可访问。另行准备兼容的 ARM64 根文件系统，配置 systemd 和 `hvc0` 串口登录。
+在 `/data/local/tmp/hl/machine` 下运行 `./hosted start`，自动校验文件、加载模块并后台启动，默认内存 512 MiB。收到第一段串口输出后即可用 `./hosted console` 跟踪启动。将 `machine/` 设为仅 root 可访问。另行准备兼容的 ARM64 根文件系统，配置 systemd 和 `hvc0` 串口登录。
 
 | 文件 | 内容 |
 |---|---|
@@ -92,7 +92,7 @@ make -B -C vmm SLIRP=1 LDFLAGS=-static check
 | `machine/hosted_guest.ko` | 已校验启动包中的宿主模块 |
 | `machine/input` | 将 `bundle/hosted-linux-guest/` 中的 `Image`、`System.map` 和 `guest.dtb` 按此顺序二进制拼接 |
 | `machine/kernel` | 使用 `bundle/kernel` 中的 `android14-6.1`，也可填写宿主完整的 `uname -r` |
-| `machine/checksums` | 确认文件正确后，在 `machine/` 内执行 `sha256sum hosted input hosted_guest.ko ../rootfs.squashfs > checksums` |
+| `machine/checksums` | 确认文件正确后，在 `machine/` 内执行 `sha256sum hosted input hosted_guest.ko kernel ../rootfs.squashfs > checksums` |
 
 ## 延伸阅读
 

@@ -69,3 +69,38 @@ with tempfile.NamedTemporaryFile() as disk:
         result = subprocess.run(run + args, capture_output=True, text=True, timeout=3)
         assert result.returncode and "Disk image is busy" not in result.stderr, result
 print("PASS read-only and writable image locking")
+
+with tempfile.TemporaryDirectory() as tmp:
+    import hashlib
+    d = Path(tmp) / "machine"
+    d.mkdir()
+    binary = Path(sys.argv[1]).resolve()
+
+    def call(*args, ok=True):
+        r = subprocess.run([binary, *args], cwd=d, capture_output=True, timeout=5)
+        assert (r.returncode == 0) == ok, r
+        return r.stdout
+
+    names = ["hosted", "input", "hosted_guest.ko", "../rootfs.squashfs"]
+    manifest = d / "checksums"
+    rows = []
+    for name in names:
+        (d / name).write_bytes(name.encode())
+        rows.append(hashlib.sha256(name.encode()).hexdigest() + "  " + name + "\n")
+    manifest.write_text("".join(rows))
+    call("verify")
+    (d / "input").write_bytes(b"changed")
+    call("verify", ok=False)
+    manifest.write_text(rows[0])
+    call("verify", ok=False)
+    (d / "console").write_bytes(b"hidden\n" + b"line\n" * 45)
+    assert call("log") == b"line\n" * 45
+    os.mkfifo(d / "keys")
+    call("send", "offline", ok=False)
+    with open(d / "keys", "r+b", buffering=0) as pipe:
+        call("send", "hello")
+        assert pipe.read(6) == b"hello\r"
+        call("send", "x" * 513, ok=False)
+    call("start", "--writable", ok=False)
+    call("start", "--pin", "2,2", ok=False)
+print("PASS bundle checksums, log tail, FIFO send and start arguments")

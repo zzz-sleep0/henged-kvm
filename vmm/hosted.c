@@ -18,6 +18,7 @@
 #include "../abi/hosted-uapi.h"
 #include "../abi/hosted-io.h"
 #include "machine.h"
+#include "lifecycle.h"
 
 struct snapshot {
 	char line[4096];
@@ -53,7 +54,7 @@ static bool field(const struct snapshot *s, const char *key, const char *expecte
 	return n == strlen(expected) && !memcmp(p, expected, n);
 }
 
-static int device_fd;
+static int device_fd = -1;
 
 static void die(const char *what)
 {
@@ -183,7 +184,9 @@ static void configure(struct snapshot *s, struct hkvm_config *cfg, const char *i
 
 static void usage(void)
 {
-	puts("hosted run --firmware INPUT --disk IMAGE [--writable] [--dns IPv4]\n"
+	puts("hosted start [--cpus N] [--pin LIST] [--memory MiB] [--dns IPv4] (from machine/)\n"
+	     "hosted verify | log | send [LINE]\n"
+	     "hosted run --firmware INPUT --disk IMAGE [--writable] [--dns IPv4]\n"
 	     "           [--memory MiB] [--cpus N] [--pin HOST0,HOST1,...]\n"
 	     "hosted prepare --firmware INPUT [--memory MiB] [--cpus N] [--pin LIST]\n"
 	     "hosted status | stop | reset | release | console\n"
@@ -206,6 +209,22 @@ int main(int argc, char **argv)
 	bool writable = false, configured = false;
 	struct snapshot s;
 	int disk = -1, c;
+	char server[64];
+
+	if (argc >= 2 && !strcmp(argv[1], "send")) {
+		if (argc > 3) fail("Expected one line", NULL);
+		console_send(argv[2]);
+		return 0;
+	}
+	if (argc == 2 && !strcmp(argv[1], "log")) {
+		console_log();
+		return 0;
+	}
+	if (argc == 2 && !strcmp(argv[1], "verify")) {
+		check_bundle();
+		puts("Checksums OK");
+		return 0;
+	}
 
 	while ((c = getopt_long(argc, argv, "D:f:d:wc:p:m:n:h", opts, NULL)) != -1) {
 		switch (c) {
@@ -230,6 +249,23 @@ int main(int argc, char **argv)
 	const char *action = argv[optind];
 	bool run = !strcmp(action, "run"), prepare = !strcmp(action, "prepare");
 	bool status = !strcmp(action, "status");
+	bool start = !strcmp(action, "start");
+	bool stop = !strcmp(action, "stop");
+	if (start) {
+		if (input || path || writable || strcmp(device, HIO_DEVICE))
+			fail("Use run for custom firmware, disk or device", NULL);
+		run = true;
+		input = "input";
+		writable = !access("persistent", F_OK);
+		path = writable ? "../rootfs.ext4" : "../rootfs.squashfs";
+		if (!dns && !access("net.dns", F_OK)) {
+			FILE *f = fopen("net.dns", "r");
+			if (!f || !fgets(server, sizeof(server), f)) fail("Cannot read net.dns", NULL);
+			fclose(f);
+			server[strcspn(server, "\r\n")] = 0;
+			dns = server;
+		}
+	}
 	if ((!run && (path || writable || dns)) || (!run && !prepare && (input || configured)) ||
 	    ((run || prepare) && !input) || (run && !path))
 		fail("Invalid options for action. See hosted --help", NULL);
@@ -248,13 +284,23 @@ int main(int argc, char **argv)
 			fail("Expected IPv4 DNS address", NULL);
 		if (dns ? setenv("HOSTED_DNS", dns, 1) : unsetenv("HOSTED_DNS"))
 			die("DNS");
-		disk = open(path, (writable ? O_RDWR : O_RDONLY) | O_CLOEXEC);
+		disk = open(path, (writable ? O_RDWR : O_RDONLY) | O_CLOEXEC | (start && writable ? O_NOFOLLOW : 0));
 		if (disk < 0) die(path);
+		if (start && writable) {
+			struct stat st;
+			if (fstat(disk, &st) || !S_ISREG(st.st_mode) || !st.st_size)
+				fail("Expected a nonempty persistent image", NULL);
+		}
 		if (flock(disk, (writable ? LOCK_EX : LOCK_SH) | LOCK_NB))
 			die("Disk image is busy");
 	}
+	if (start) background_start(&device_fd);
 	device_fd = open(device, ((run || prepare) ? O_RDWR : status ? O_RDONLY : O_WRONLY)
 			 | O_CLOEXEC | O_NONBLOCK);
+	if (device_fd < 0 && errno == ENOENT && (status || stop) && !strcmp(device, HIO_DEVICE)) {
+		puts("Guest off");
+		return 0;
+	}
 	if (device_fd < 0) die(device);
 	read_status(&s);
 	if (status) {
@@ -284,6 +330,8 @@ int main(int argc, char **argv)
 	    !field(&s, "state", "running") && !field(&s, "state", "uploading"))
 		fail("No active request", &s);
 	issue(&s, action);
+	close(device_fd);
+	if (stop && !strcmp(device, HIO_DEVICE)) wait_shutdown();
 	printf("%s accepted seq=%llu\n", action, s.seq + 1);
 	return 0;
 }

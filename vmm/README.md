@@ -4,32 +4,34 @@
 
 ## Termux
 
-启动入口为 /data/local/tmp/hl/m。执行 tsu 后运行
+后台管理和串口都由 hosted 提供。执行 tsu 后运行
 
-    cd /data/local/tmp/hl
-    sh m start
-    sh m console
+    cd /data/local/tmp/hl/machine
+    ./hosted start
+    ./hosted console
+
+`./hosted verify` 可单独核对 checksums。start 收到第一段串口输出就返回，登录可能还需要几十秒。进程持有 pid 文件锁，串口使用 keys FIFO 和 console 日志。启动失败可检查 vmm.log。前台 run 由调用者自行加载和卸载 KO。
 
 看到 login 提示后使用 Guest 自己的账户。输入按字节转发，由 Guest 的终端驱动负责回显、退格和口令隐藏。Termux 输入法尚未提交的候选文字不会传给 Guest。方向键等转义序列原样传递。
 
-在空行输入 .exit 并回车，或按 Ctrl-]，可以离开控制台，Guest 继续运行。行首与 .exit 匹配的前缀暂留本地，不显示。一旦不匹配便转发，例如 ./ 和 .profile。若要单独发送整行，仍可使用 sh m send。
+在空行输入 .exit 并回车，或按 Ctrl-]，可以离开控制台，Guest 继续运行。行首与 .exit 匹配的前缀暂留本地，不显示。一旦不匹配便转发，例如 ./ 和 .profile。若要单独发送整行，仍可使用 ./hosted send。
 
 console 文件由 root 读写，保留本次启动的 Guest 输出，下次 start 时截断。不要把口令作为命令行参数。回到 Android 后可以使用
 
-    sh m status
-    sh m log
-    sh m reset
-    sh m stop
+    ./hosted status
+    ./hosted log
+    ./hosted reset
+    ./hosted stop
 
-reset 异步接受，在同一 VMM 内重新加载内存。stop 终止 Guest 并卸载模块。这两种操作都可能丢失 Guest 尚未下发的写入。使用可写盘时，先在 Guest 内执行 `systemctl poweroff`，等它关机后再从 Android 执行 `sh m stop` 卸载模块。Android 结束 VMM 进程也会请求停止 Guest。控制台日志占用宿主磁盘，当前适合短期调试。
+reset 异步接受，在同一 VMM 内重新加载内存。stop 终止 Guest 并卸载模块。这两种操作都可能丢失 Guest 尚未下发的写入。使用可写盘时，先在 Guest 内执行 `systemctl poweroff`，后台 VMM 退出时自动卸载模块。Android 结束 VMM 进程也会请求停止 Guest。控制台日志占用宿主磁盘，当前适合短期调试。
 
 ## 从源代码构建
 
-在 ARM64 Linux 上执行 make -B -C vmm LDFLAGS=-static check。按 docs/LOCAL-KO-BUILD.md 为当前补丁集的 GitHub Actions Guest 生成配套 KO。验证固件摘要后，依次拼接 Image、System.map 和 guest.dtb 生成 input。Android 脚本使用 root 私有的 /data/local/tmp/hl/machine 目录和上级的 rootfs.squashfs。machine 下放 hosted、input、hosted_guest.ko、kernel 和 checksums。kernel 记录已验证的宿主 uname -r，checksums 覆盖前三个文件及 ../rootfs.squashfs。使用脚本前确保 hosted 可执行。
+在 ARM64 Linux 上执行 make -B -C vmm LDFLAGS=-static check。按 docs/LOCAL-KO-BUILD.md 为当前补丁集的 GitHub Actions Guest 生成配套 KO。验证固件摘要后，依次拼接 Image、System.map 和 guest.dtb 生成 input。后台启动使用 root 私有的 /data/local/tmp/hl/machine 目录和上级的 rootfs.squashfs。machine 下放 hosted、input、hosted_guest.ko、kernel 和 checksums。kernel 记录已验证的宿主 uname -r，checksums 覆盖前三个文件及 ../rootfs.squashfs。安装 libssl-dev 以编译内置 SHA-256 校验。确保 hosted 可执行。
 
 加载配套 KO 后可直接执行 `./hosted run --firmware input --disk ../rootfs.squashfs --cpus 3 --pin 6,2,4`。标准输入输出连接 hvc0。用 `./hosted --help` 查看命令。默认 512 MiB、8 核、只读盘、无网卡。
 
-`sh m start` 同样接受 `--memory MiB`、`--cpus N` 和 `--pin LIST`。只指定列表时按列表长度启动，只指定核数时从宿主 CPU 0 顺序分配。列表按 vCPU 编号排列，要求宿主核在线且互不重复。客体通过 maxcpus 限制启动核数，设备树仍描述八个可能的 CPU。运行中不支持改绑或热插拔。
+`./hosted start` 同样接受 `--memory MiB`、`--cpus N` 和 `--pin LIST`。只指定列表时按列表长度启动，只指定核数时从宿主 CPU 0 顺序分配。列表按 vCPU 编号排列，要求宿主核在线且互不重复。客体通过 maxcpus 限制启动核数，设备树仍描述八个可能的 CPU。运行中不支持改绑或热插拔。
 
 ## 运行边界
 
@@ -52,11 +54,11 @@ make check 在 vmm 目录下运行无设备测试。test-virtio-device.c 在专�
 
 执行 `make -B -C vmm SLIRP=1 LDFLAGS=-static check` 编译带网络的 VMM。需要 ARM64 libslirp 4.7、glib-2.0 和 pcre2-8 的开发头文件及静态库。默认构建不依赖这些库。网络测试覆盖帧长度、ARP 和重置后的代次检查。
 
-使用配套的 Guest、KO 和 VMM。启动前在 Android 的 hl 目录执行以下命令，选择 DHCP 下发的 IPv4 DNS 服务器。示例使用公共 DNS，按当地网络情况选择可达的地址。删除 machine/net.dns  即可在下次启动关闭网卡。
+使用配套的 Guest、KO 和 VMM。启动前在 Android 的 hl/machine 目录执行以下命令，选择 DHCP 下发的 IPv4 DNS 服务器。示例使用公共 DNS，按当地网络情况选择可达的地址。删除 net.dns 即可在下次启动关闭网卡。
 
-    echo 223.5.5.5 >machine/net.dns
-    sh m start
-    sh m console
+    echo 223.5.5.5 >net.dns
+    ./hosted start
+    ./hosted console
 
 也可以直接执行 `./hosted run --firmware input --dns 223.5.5.5 --disk IMAGE`。VMM 在 RUN 前提交 HIO_VIO_ATTACH。无网络后端时 Guest 不注册网卡。已有 Arch 镜像由 systemd-networkd 管理 eth0，DHCP 分配 10.0.2.15/24，网关为 10.0.2.2。使用 `ip route`、`getent ahostsv4 mirror.archlinuxarm.org` 和 `pacman -S fastfetch` 检查路由、解析和包下载。使用临时 overlay 时重启会丢失安装结果。
 
@@ -80,6 +82,6 @@ Guest 使用 virtio-net 的 RX 和 TX 队列。VMM 直接在队列和 libslirp �
 
 容量单位为 MiB。工具使用 unsquashfs、mkfs.ext4 和 e2fsck 创建稀疏镜像，拒绝覆盖已有文件。镜像只包含原始系统盘中的内容。
 
-关机后将镜像放到 Android 的 `/data/local/tmp/hl/rootfs.ext4`，权限设为 0600。在 hl 目录执行 `touch machine/persistent` 启用，然后正常 `sh m start`。启动后用 `findmnt /` 确认根盘是可写的 ext4。可写镜像不加入静态 checksums。保留原有 rootfs.squashfs，关机后移除 persistent 标记即可切回只读盘，ext4 文件仍保留。仅在 Guest 关机且 VMM 退出后复制或检查可写镜像。
+关机后将镜像放到 Android 的 `/data/local/tmp/hl/rootfs.ext4`，权限设为 0600。在 hl 目录执行 `touch machine/persistent` 启用，然后在 machine 目录运行 `./hosted start`。启动后用 `findmnt /` 确认根盘是可写的 ext4。可写镜像不加入静态 checksums。保留原有 rootfs.squashfs，关机后移除 persistent 标记即可切回只读盘，ext4 文件仍保留。仅在 Guest 关机且 VMM 退出后复制或检查可写镜像。
 
 直接启动 VMM 时执行 `./hosted run --firmware input --writable --disk /path/to/rootfs.ext4`。
