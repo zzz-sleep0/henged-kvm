@@ -69,9 +69,10 @@
  obj-$(CONFIG_VIRTIO_PCI_LIB) += virtio_pci_modern_dev.o
 --- /dev/null
 +++ b/drivers/virtio/virtio_hosted.c
-@@ -0,0 +1,188 @@
+@@ -0,0 +1,189 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/* Hosted EL1 transport. Linux owns split rings and device drivers. */
++#include <linux/types.h>
 +#include <linux/hosted-abi.h>
 +#include <linux/interrupt.h>
 +#include <linux/virtio.h>
