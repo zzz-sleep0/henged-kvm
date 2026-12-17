@@ -232,6 +232,8 @@ static bool hosted_rx_ready(struct hosted_vcpu *vcpu)
 {
 	struct hosted_vm *vm = vcpu->vm;
 
+	if (hosted_io_vio_pending(vm->io))
+		return true;
 	if (hosted_net_pending(vm->io) &&
 	    !hosted_vhw_is_revoked(&vm->vhw, HOSTED_VHW_NET))
 		return true;
@@ -246,6 +248,8 @@ static long hosted_claim_events(struct hosted_vcpu *vcpu, u64 enabled)
 	bool deliver = enabled == 1 && hosted_events_enabled(ev);
 	long events = hosted_events_claim(ev, enabled);
 
+	if (deliver && hosted_io_vio_claim(vcpu->vm->io))
+		events |= HOSTED_EVENT_VIRTIO;
 	if (deliver && hosted_net_pending(vcpu->vm->io) &&
 	    !hosted_vhw_is_revoked(&vcpu->vm->vhw, HOSTED_VHW_NET) &&
 	    hosted_net_claim(vcpu->vm->io))
@@ -926,6 +930,13 @@ static void host_handler(struct sdata *sd)
 		sd->retval = HOSTED_OK;
 		break;
 	}
+	case HOSTED_CALL_VIRTIO:
+		if (hosted_vhw_is_revoked(&vcpu->vm->vhw,
+					  a1 == HVI_NET ? HOSTED_VHW_NET : HOSTED_VHW_BLOCK))
+			sd->retval = HOSTED_EPERM;
+		else
+			sd->retval = hosted_io_virtio(vcpu->vm->io, a0, a1, a2);
+		break;
 	case HOSTED_CALL_NET: {
 		const struct hosted_map *ram = vcpu->arch.boot.ram;
 		u64 hpa;
@@ -946,7 +957,12 @@ static void host_handler(struct sdata *sd)
 		u64 blocks = io ? hosted_io_capacity(io) : hosted_rootfs_blocks(&vcpu->vm->rootfs);
 		const void *data;
 
-		if (!blocks) {
+		/* The legacy driver probes even when virtio-blk owns the disk. */
+		if (hosted_io_vio_disk(io) && a0 == HOSTED_BLOCK_QUERY) {
+			sd->retval = 0;
+			break;
+		}
+		if (!blocks || hosted_io_vio_disk(io)) {
 			sd->retval = HOSTED_ENOSYS;
 			break;
 		}

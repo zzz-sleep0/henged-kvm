@@ -7,14 +7,17 @@ endif
 .PHONY: all check
 all: hosted
 
-hosted: hosted.c console.c machine.c machine.h net.c net.h ../abi/hosted-io.h ../abi/hosted-uapi.h
-	$(CC) $(CFLAGS) -std=gnu11 -Wall -Wextra -Werror hosted.c console.c machine.c net.c $(LDFLAGS) $(LDLIBS) -o $@
+hosted: hosted.c console.c machine.c machine.h net.c net.h virtio.c virtio.h ../abi/hosted-virtio.h ../abi/hosted-io.h ../abi/hosted-uapi.h
+	$(CC) $(CFLAGS) -std=gnu11 -Wall -Wextra -Werror hosted.c console.c machine.c net.c virtio.c $(LDFLAGS) $(LDLIBS) -o $@
 
 check: hosted
+	@set -e; t=$$(mktemp); trap 'rm -f "$$t"' EXIT; \
+		$(CC) $(CFLAGS) -std=gnu11 -Wall -Wextra -Werror test-virtio.c net.c -Wl,--wrap=ioctl $(LDFLAGS) $(LDLIBS) -o "$$t"; \
+		"$$t"
 	python3 test-manager.py ./hosted
 	python3 test-console.py ./hosted
 	@set -e; t=$$(mktemp); trap 'rm -f "$$t"' EXIT; \
-		$(CC) $(CFLAGS) -std=gnu11 -Wall -Wextra -Werror test-machine.c machine.c net.c $(LDFLAGS) $(LDLIBS) -o "$$t"; \
+		$(CC) $(CFLAGS) -std=gnu11 -Wall -Wextra -Werror test-machine.c machine.c net.c virtio.c $(LDFLAGS) $(LDLIBS) -o "$$t"; \
 		"$$t"
 ifeq ($(SLIRP),1)
 	@set -e; t=$$(mktemp); trap 'rm -f "$$t"' EXIT; \

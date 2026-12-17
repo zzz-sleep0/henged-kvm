@@ -26,23 +26,25 @@ The control interface submits work separately under RCU.
 | 24 | RESET | Reboot or poweroff | End the guest, leave the phone running |
 | 25 | FAIL | Fatal reason | Unwind to the worker without resuming the guest |
 | 27 | HOST_IRQ | Physical IRQ trap | Guest IRQ entry hands a host IRQ to the loader; the loader services it, clears physical I, and resumes or stops the guest |
-| 28 | VHW | Device id (memory=0, time=1, timer=2, console=3, irq=4, block=5) | 0 while present, EPERM while denied/revoked, EINVAL outside 0..5 |
+| 28 | VHW | Device id (memory=0, time=1, timer=2, console=3, irq=4, block=5, net=6) | 0 while present, EPERM while denied/revoked, EINVAL outside 0..6 |
 | 29 | BLOCK | op, block, gpa | Read-only rootfs block access with an exact-size guest bounce buffer |
 | 30 | EMUEL2_WFE | Deadline, timed flag | Consume SEV or yield unless the wait is over |
 | 31 | EMUEL2_WFI | Deadline, timed flag | Bounded wait, never claims the timer |
 | 32 | EMUEL2_SMCCC | Guest VA of `hosted_emuel2_smccc_frame` | Loader copies/validates the frame and fills result/quirk state; unsupported calls return x0 = `SMCCC_RET_NOT_SUPPORTED` |
-| 33 | EVENT_POLL | Logical IRQ enable | Claim eligible timer and console RX events |
+| 33 | EVENT_POLL | Logical IRQ enable | Claim eligible timer, console RX, network RX and VirtIO events |
 | 34 | EVENT_EOI | Timer bit | Retire one active event, reject duplicate EOI |
 | 35 | TLBI | None | Reuse local EL1 invalidation at both switch edges |
 | 36 | ICACHE | None | Local IALLU on the pinned CPU |
 | 37 | SEV | None | Set the single-vCPU event latch |
 | 38 | CONSOLE_RX | None | Nonblocking read, 0 for empty, byte + 1 for input. The ledger redacts the byte. |
+| 39 | NET | op, length, page GPA | Legacy Ethernet query or one frame per call |
+| 40 | VIRTIO | op, slot, argument | [Hosted transport](HOSTED-VIRTIO.md) discovery, feature negotiation, queue setup and notification |
 | 0xffff | EXIT_OLD | Legacy reason | Terminal probe exit |
 
 ## Return values and timing
 
-IDs 0 through 6 and 0xffff are stable. The current highest assigned ID is 38.
-`HOSTED_CALL_LAST` is 39. Unknown calls return HOSTED_ENOSYS. The negative
+IDs 0 through 6 and 0xffff are stable. The current highest assigned ID is 40.
+`HOSTED_CALL_LAST` is 41. Unknown calls return HOSTED_ENOSYS. The negative
 codes in the ABI are distinct from Linux errno.
 IDLE and EVENT_POLL may return timer (bit 0) and console RX (bit 3)
 together. RX wakes khvcd and does not require EOI. Only a timer claim

@@ -11,6 +11,8 @@
 #include "../abi/hosted-io.h"
 #include "machine.h"
 #include "net.h"
+#include "virtio.h"
+#include <stdlib.h>
 
 struct frame {
 	struct hosted_io_header h;
@@ -53,15 +55,20 @@ static int read_disk(int disk, off_t size, struct frame *f)
 	return 0;
 }
 
-static int service(struct network *net, int fd, int disk, off_t size, struct frame *f, ssize_t n)
+static int service(struct vio_bus *bus, int fd, int disk, off_t size, struct frame *f, ssize_t n)
 {
 	if (n < (ssize_t)sizeof(f->h) || f->h.version != HIO_VERSION ||
 	    f->h.len != (size_t)n - sizeof(f->h))
 		goto invalid;
+	if (f->h.type == HIO_VIO_STATE) {
+		if (!vio_service(bus, &f->h, f->bytes))
+			return 0;
+		return errno == ESTALE || errno == EPIPE ? 0 : -1;
+	}
 	if (f->h.type == HIO_NET_RESET && !f->h.len && !f->h.block)
-		return net_reset(net, f->h.id);
+		return net_reset(bus->net, f->h.id);
 	if (f->h.type == HIO_NET_TX && !f->h.block)
-		return net_tx(net, f->h.id, f->bytes, f->h.len);
+		return net_tx(bus->net, f->h.id, f->bytes, f->h.len);
 	if (f->h.type == HIO_TX && f->h.len && f->h.len <= HIO_CONSOLE_MAX) {
 		if (fwrite(f->bytes, 1, f->h.len, stdout) != f->h.len)
 			return -1;
@@ -84,7 +91,7 @@ invalid:
 	return -1;
 }
 
-static int run(struct network *net, int fd, int disk, unsigned long long sequence)
+static int run(struct vio_bus *bus, int fd, int disk, unsigned long long sequence)
 {
 	struct stat st;
 	struct frame msg = { .h = { HIO_VERSION, HIO_RUN, 0, sequence, 0 } };
@@ -98,11 +105,14 @@ static int run(struct network *net, int fd, int disk, unsigned long long sequenc
 		errno = EINVAL;
 		return -1;
 	}
+	bus->bytes = st.st_size;
+	if (bus->enabled && vio_attach(bus))
+		return -1;
 	msg.h.block = (st.st_size + HIO_BLOCK_SIZE - 1) / HIO_BLOCK_SIZE;
 	if (send_frame(fd, &msg))
 		return -1;
 	for (;;) {
-		int rc = net_poll(net, p, input.h.len ? 20 : -1);
+		int rc = net_poll(bus->net, p, input.h.len ? 20 : -1);
 
 		if (rc < 0 && errno == EINTR)
 			continue;
@@ -113,7 +123,7 @@ static int run(struct network *net, int fd, int disk, unsigned long long sequenc
 
 			if (n < 0 && (errno == EINTR || errno == EAGAIN))
 				continue;
-			if (n < 0 || (n && service(net, fd, disk, st.st_size, &msg, n)))
+			if (n < 0 || (n && service(bus, fd, disk, st.st_size, &msg, n)))
 				return -1;
 			if (!n)
 				break;
@@ -152,14 +162,17 @@ static int run(struct network *net, int fd, int disk, unsigned long long sequenc
 
 int machine_run(int fd, int disk, unsigned long long sequence)
 {
-	struct network *net;
+	const char *mode = getenv("HOSTED_VIRTIO");
+	struct vio_bus bus = { .disk = disk, .fd = fd,
+			       .enabled = mode && !strcmp(mode, "1") };
 	int rc, saved;
 
-	if (net_open(&net, fd))
+	if (net_create(&bus.net, fd, bus.enabled ? vio_receive : NULL, &bus))
 		return -1;
-	rc = run(net, fd, disk, sequence);
+	rc = run(&bus, fd, disk, sequence);
 	saved = errno;
-	net_close(net);
+	vio_report(&bus);
+	net_close(bus.net);
 	errno = saved;
 	return rc;
 }

@@ -73,6 +73,9 @@ start)
     if [ -f net.dns ]; then
         export HOSTED_DNS="${HOSTED_DNS-$(cat net.dns)}"
     fi
+    if [ -f virtio ]; then
+        export HOSTED_VIRTIO="${HOSTED_VIRTIO-1}"
+    fi
     nohup ./hosted machine ../rootfs.squashfs <>keys >console 2>vmm.log &
     pid=$!
     echo "$pid" >pid

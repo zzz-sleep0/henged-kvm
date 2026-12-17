@@ -2,6 +2,7 @@
 #ifndef HOSTED_IO_H
 #define HOSTED_IO_H
 #include <linux/types.h>
+#include "hosted-virtio.h"
 
 /* ARM64 native byte order, one complete frame per read/write. */
 #define HIO_DEVICE "/dev/hosted-vcpu"
@@ -20,6 +21,9 @@ enum hosted_io_type {
 	HIO_NET_TX = 8,     /* KO -> VMM Ethernet, id = generation */
 	HIO_NET_RX = 9,     /* VMM -> KO Ethernet, same generation */
 	HIO_NET_RESET = 10, /* KO -> VMM, discard old connections */
+	HIO_VIO_ATTACH = 11, /* before RUN, block=slot, payload hvi_device */
+	HIO_VIO_STATE = 12,  /* KO -> VMM, block=slot, id=generation, hvi_state */
+	HIO_VIO_IRQ = 13,    /* VMM -> KO, block=slot, id=generation */
 };
 struct hosted_io_header {
 	__u16 version, type;

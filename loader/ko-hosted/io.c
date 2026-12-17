@@ -11,6 +11,7 @@
 #include <linux/slab.h>
 #include <linux/uaccess.h>
 #include "io.h"
+#include "virtio.h"
 
 enum io_phase { IO_IDLE, IO_READY, IO_SENT, IO_DONE, IO_ERROR };
 
@@ -18,6 +19,7 @@ struct hosted_io {
 	struct mutex lock;
 	wait_queue_head_t poll;
 	struct hosted_vm *vm;
+	struct hosted_bus bus;
 	bool opened, started, live;
 	atomic_t rx_kick, net_kick;
 	bool net, net_reset;
@@ -45,6 +47,7 @@ static int io_open(struct inode *inode, struct file *file)
 	if (io->opened || io->live) {
 		rc = -EBUSY;
 	} else {
+		memset(&io->bus, 0, sizeof(io->bus));
 		io->opened = true;
 		io->started = false;
 		io->net = io->net_reset = false;
@@ -84,6 +87,7 @@ void hosted_io_begin(struct hosted_io *io, u64 blocks)
 	io->dropped = 0;
 	io->started = true;
 	io->live = true;
+	hvi_reset(&io->bus);
 	io->net_reset = io->net;
 	io->generation++;
 	mutex_unlock(&io->lock);
@@ -98,6 +102,7 @@ void hosted_io_reset(struct hosted_io *io)
 	kfifo_reset(&io->net_tx);
 	kfifo_reset(&io->net_rx);
 	atomic_set(&io->net_kick, 0);
+	hvi_reset(&io->bus);
 	io->generation++;
 	io->net_reset = io->net;
 	wake_up(&io->poll);
@@ -220,7 +225,7 @@ static __poll_t io_poll(struct file *file, poll_table *wait)
 	poll_wait(file, &io->poll, wait);
 	mutex_lock(&io->lock);
 	if (io->phase == IO_READY || !kfifo_is_empty(&io->tx) ||
-	    io->net_reset || !kfifo_is_empty(&io->net_tx))
+	    io->bus.changed || io->net_reset || !kfifo_is_empty(&io->net_tx))
 		mask |= EPOLLIN;
 	if (io->started && !io->live)
 		mask |= EPOLLHUP;
@@ -248,6 +253,8 @@ static ssize_t io_read(struct file *file, char __user *buf, size_t count, loff_t
 	} else if (!kfifo_is_empty(&io->tx)) {
 		msg.h.type = HIO_TX;
 		msg.h.len = kfifo_out(&io->tx, msg.data, HIO_CONSOLE_MAX);
+	} else if (io->bus.changed) {
+		hvi_snapshot(&io->bus, &msg.h, msg.data);
 	} else if (io->net_reset) {
 		msg.h.type = HIO_NET_RESET;
 		msg.h.id = io->generation;
@@ -272,6 +279,8 @@ static ssize_t io_read(struct file *file, char __user *buf, size_t count, loff_t
 	mutex_lock(&io->lock);
 	if (msg.h.type == HIO_READ && msg.h.id == io->serial && io->phase == IO_SENT)
 		WRITE_ONCE(io->phase, IO_READY);
+	else if (msg.h.type == HIO_VIO_STATE)
+		io->bus.changed |= BIT(msg.h.block);
 	else if (msg.h.type == HIO_NET_RESET)
 		io->net_reset = true;
 	else if (msg.h.type == HIO_NET_TX)
@@ -301,7 +310,7 @@ static ssize_t io_write(struct file *file, const char __user *buf, size_t count,
 		if (h.len || h.block || h.id)
 			return -EINVAL;
 		mutex_lock(&io->lock);
-		if (io->started || io->net)
+		if (io->started || io->net || io->bus.dev[HVI_NET].config.id)
 			rc = -EBUSY;
 		else
 			io->net = true;
@@ -320,8 +329,20 @@ static ssize_t io_write(struct file *file, const char __user *buf, size_t count,
 			return PTR_ERR(payload);
 	}
 	mutex_lock(&io->lock);
-	if (!io->live) {
+	if (h.type == HIO_VIO_ATTACH) {
+		if (io->started || h.id || h.len != sizeof(struct hvi_device) ||
+		    (h.block == HVI_NET && io->net))
+			rc = -EINVAL;
+		else
+			rc = hvi_attach(&io->bus, h.block, payload) ?: count;
+	} else if (!io->live) {
 		rc = -EPIPE;
+	} else if (h.type == HIO_VIO_IRQ) {
+		rc = h.len ? -EINVAL : hvi_interrupt(&io->bus, h.block, h.id);
+		if (!rc) {
+			wake_up(&io->vm->vcpu.wait);
+			rc = count;
+		}
 	} else if (h.type == HIO_NET_RX) {
 		if (!io->net || h.block || h.len < 14 || h.len > HIO_NET_MAX)
 			rc = -EINVAL;
@@ -362,7 +383,72 @@ static ssize_t io_write(struct file *file, const char __user *buf, size_t count,
 	return rc;
 }
 
+bool hosted_io_vio_pending(struct hosted_io *io)
+{
+	return io && atomic_read(&io->bus.irq);
+}
+
+bool hosted_io_vio_claim(struct hosted_io *io)
+{
+	return io && atomic_xchg(&io->bus.irq, 0);
+}
+
+bool hosted_io_vio_disk(struct hosted_io *io)
+{
+	return io && io->bus.dev[HVI_DISK].config.id;
+}
+
+long hosted_io_virtio(struct hosted_io *io, u64 op, u64 slot, u64 arg)
+{
+	long rc;
+
+	if (!io)
+		return op == HOSTED_VIO_ID ? 0 : HOSTED_ENOSYS;
+	mutex_lock(&io->lock);
+	rc = hvi_call(&io->bus, &io->vm->files.ram, op, slot, arg);
+	if (io->bus.changed)
+		wake_up(&io->poll);
+	mutex_unlock(&io->lock);
+	return rc;
+}
+
+/* Never fault a userspace buffer under the lock. Reset invalidates every
+ * device under this lock before dropping the old guest RAM allocation.
+ */
+static long io_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+{
+	struct hosted_io *io = file->private_data;
+	struct hvi_dma dma;
+	void __user *user;
+	void *buffer;
+	int rc;
+
+	if (cmd != HVI_READ && cmd != HVI_WRITE)
+		return -ENOTTY;
+	if (copy_from_user(&dma, (void __user *)arg, sizeof(dma)))
+		return -EFAULT;
+	if (!dma.len || dma.len > HVI_PAGE)
+		return -EINVAL;
+	user = u64_to_user_ptr(dma.buffer);
+	buffer = kmalloc(dma.len, GFP_KERNEL);
+	if (!buffer)
+		return -ENOMEM;
+	rc = -EFAULT;
+	if (cmd == HVI_WRITE && copy_from_user(buffer, user, dma.len))
+		goto out;
+	mutex_lock(&io->lock);
+	rc = io->live ? hvi_access(&io->bus, &io->vm->files.ram, &dma,
+				   buffer, cmd == HVI_WRITE) : -EPIPE;
+	mutex_unlock(&io->lock);
+	if (!rc && cmd == HVI_READ && copy_to_user(user, buffer, dma.len))
+		rc = -EFAULT;
+out:
+	kfree(buffer);
+	return rc;
+}
+
 static const struct file_operations io_ops = {
+	.unlocked_ioctl = io_ioctl,
 	.owner = THIS_MODULE,
 	.open = io_open,
 	.release = io_release,

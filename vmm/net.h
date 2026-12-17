@@ -5,6 +5,8 @@
 #include <stdint.h>
 
 struct network;
+typedef int (*net_rx_fn)(void *opaque, const void *data, size_t len);
+int net_create(struct network **net, int fd, net_rx_fn rx, void *opaque);
 int net_open(struct network **net, int fd);
 void net_close(struct network *net);
 int net_poll(struct network *net, struct pollfd *fds, int timeout);

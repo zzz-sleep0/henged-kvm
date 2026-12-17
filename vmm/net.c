@@ -14,6 +14,8 @@
 
 struct network {
 	Slirp *stack;
+	net_rx_fn rx_fn;
+	void *opaque;
 	SlirpConfig config;
 	int fd;
 	uint64_t generation;
@@ -35,6 +37,14 @@ static ssize_t receive(const void *pkt, size_t n, void *opaque)
 	if (n < 14 || n > sizeof(msg.bytes)) {
 		net->dropped++;
 		return 0;
+	}
+	if (net->rx_fn) {
+		if (net->rx_fn(net->opaque, pkt, n)) {
+			net->dropped++;
+			return 0;
+		}
+		net->rx++;
+		return n;
 	}
 	msg.h.len = n;
 	memcpy(msg.bytes, pkt, n);
@@ -93,7 +103,7 @@ int net_reset(struct network *net, uint64_t generation)
 	return 0;
 }
 
-int net_open(struct network **out, int fd)
+int net_create(struct network **out, int fd, net_rx_fn rx, void *opaque)
 {
 	struct hosted_io_header h = { HIO_VERSION, HIO_NET_ATTACH, 0, 0, 0 };
 	const char *dns = getenv("HOSTED_DNS");
@@ -106,6 +116,8 @@ int net_open(struct network **out, int fd)
 	if (!net)
 		return -1;
 	net->fd = fd;
+	net->rx_fn = rx;
+	net->opaque = opaque;
 	net->config = (SlirpConfig){
 		.version = 4, .in_enabled = true, .disable_host_loopback = true,
 		.vnetwork.s_addr = htonl(0x0a000200), .vnetmask.s_addr = htonl(0xffffff00),
@@ -120,7 +132,7 @@ int net_open(struct network **out, int fd)
 		errno = EINVAL;
 		return -1;
 	}
-	if (write(fd, &h, sizeof(h)) != sizeof(h)) {
+	if (!rx && write(fd, &h, sizeof(h)) != sizeof(h)) {
 		free(net);
 		return -1;
 	}
@@ -204,8 +216,10 @@ int net_poll(struct network *net, struct pollfd *fds, int timeout)
 	return rc;
 }
 #else
-int net_open(struct network **net, int fd)
+int net_create(struct network **net, int fd, net_rx_fn rx, void *opaque)
 {
+	(void)rx;
+	(void)opaque;
 	const char *dns = getenv("HOSTED_DNS");
 
 	(void)fd;
@@ -235,3 +249,8 @@ int net_tx(struct network *net, uint64_t generation, const void *frame, size_t l
 	return net_reset(net, generation);
 }
 #endif
+
+int net_open(struct network **net, int fd)
+{
+	return net_create(net, fd, NULL, NULL);
+}

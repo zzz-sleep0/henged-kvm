@@ -56,3 +56,13 @@ make check 在 vmm 目录下运行无设备测试。test-device.c 要求真机�
 也可以直接执行 `HOSTED_DNS=223.5.5.5 ./hosted machine IMAGE`。VMM 在 RUN 前提交 HIO_NET_ATTACH。无网络后端时 Guest 不注册网卡。已有 Arch 镜像由 systemd-networkd 管理 eth0，DHCP 分配 10.0.2.15/24，网关为 10.0.2.2。使用 `ip route`、`getent ahostsv4 mirror.archlinuxarm.org` 和 `pacman -S fastfetch` 检查路由、解析和包下载。重启 Guest 会丢弃 overlay 中的安装结果。
 
 Guest 每次用一个页对齐的客体物理页传递一帧，MTU 为 1500。KO 校验地址归属和长度，收发队列各 64 KiB，满时丢帧。收包事件唤醒 Guest 工作队列。重置会清空队列并改变帧代次，用户态随之重建 libslirp 实例。VMM 只启用 IPv4 出站用户态网络，关闭宿主回环映射，不创建 TAP 或端口转发。DNS 查询发给指定服务器。网络使用 VMM 进程的联网权限，当前平台只运行可信 Guest。
+
+## Hosted VirtIO
+
+使用包含补丁 0036 的 Guest 和配套 KO。设置 `HOSTED_VIRTIO=1` 时，磁盘通过 Linux virtio-blk 驱动注册为 /dev/vda。设置 HOSTED_DNS 并使用 SLIRP=1 构建时，网卡同时使用 virtio-net。系统盘仍只读，overlay 的内容在关机后丢失。
+
+    HOSTED_VIRTIO=1 HOSTED_DNS=223.5.5.5 ./hosted machine IMAGE
+
+在 Android 的 hl 目录下，`touch machine/virtio` 使后续 `sh m start` 启用新传输。单次使用 `HOSTED_VIRTIO=0 sh m start` 可回归旧设备。两种启动均须先关闭已有 Guest。通过 machine/vmm.log 查看设备代次、协商特性和退出时完成的请求数。Guest 内可检查 /sys/bus/virtio/devices 和 /sys/class/net/eth0/device/driver。
+
+[设备状态、内存访问边界和测试说明](../docs/HOSTED-VIRTIO.md)
