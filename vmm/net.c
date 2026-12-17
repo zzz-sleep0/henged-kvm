@@ -120,6 +120,8 @@ int net_create(struct network **out, int fd, net_rx_fn rx, void *opaque)
 	net->opaque = opaque;
 	net->config = (SlirpConfig){
 		.version = 4, .in_enabled = true, .disable_host_loopback = true,
+		/* Keep DHCP option 6, bypass slirp host resolv.conf redirection. */
+		.disable_dns = true,
 		.vnetwork.s_addr = htonl(0x0a000200), .vnetmask.s_addr = htonl(0xffffff00),
 		.vhost.s_addr = htonl(0x0a000202), .vdhcp_start.s_addr = htonl(0x0a00020f),
 		.if_mtu = 1500, .if_mru = 1500,
