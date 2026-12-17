@@ -50,6 +50,8 @@ the guest-side execution-trap and hardware-state layers are integrated into
 | `0036-virtio-hosted.patch` | Shared transport for virtio-blk and virtio-net |
 | `0037-hosted-vcpu-events.patch` | Per-CPU IRQ masks, clock events and Hosted IPI delivery |
 | `0038-hosted-secondary.patch` | Eight-CPU DT, private call gates and secondary startup on the guest swapper root |
+| `0039-hosted-switch-pages.patch` | Map 32 independent switch pages using the bootstrap page list |
+| `0040-hosted-wfe-ipi.patch` | Receive pending IPIs during IRQ-enabled WFE and WFET waits |
 
 Numbers 0026 and 0035 remain unused after retiring the private block and
 network drivers. Apply all remaining patches in filename order.
