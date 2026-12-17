@@ -1,174 +1,92 @@
-# hosted-linux-guest
+# Hosted Linux on ARM64
 
-The project runs a trusted arm64 Linux guest from a standard Android/GKI
-kernel module. The active implementation is
-[`hosted_guest.ko`](loader/ko-hosted/): the module checks the host, verifies
-a matched guest build, and implements guest entry, context switching,
-hostcall dispatch, guest memory and boot. The legacy KPM under
-`loader/kpm-hosted` is retired historical code and is not part of the
-current build or runtime path (see [KPM-RUNTIME.md](docs/KPM-RUNTIME.md)).
-The host and guest share EL1, so a guest fault or stalled guest can corrupt
-or hang the host.
+**English** · [简体中文](README.zh-CN.md)
 
-The current Guest kernel direction and patch sequence are in
-[GUEST-PATCH-ARCHITECTURE.md](docs/GUEST-PATCH-ARCHITECTURE.md). The more
-detailed address-space and KO runtime design is in
-[KO-RUNTIME-ARCHITECTURE.md](docs/KO-RUNTIME-ARCHITECTURE.md). The KVM/arm64
-trap and ownership coverage checklist is in
-[KVM-HOSTED-COVERAGE.md](docs/KVM-HOSTED-COVERAGE.md).
+Hosted Linux runs a separate, patched Linux kernel on an Android ARM64 host without EL2. The guest and host both execute at EL1. A host kernel module manages the vCPU, and a userspace virtual machine monitor (VMM) provides the disk and network devices.
 
-## Native arm64 build
+> **Use only trusted guests on a test device.** There is no hardware isolation between the two kernels. A guest fault or stalled instruction stream can corrupt or hang the host. A stop request depends on a hostcall or host IRQ handoff.
 
-The manual [build workflow](.github/workflows/build.yml) uses an arm64
-runner, LLVM 18 and Linux v7.4-rc5.
-It applies the numbered patches in order, checks the shared ABI and builds
-the guest kernel. The `guest-arm64-4k` artifact contains the verified Image,
-System.map and resolved `.config`. Failure diagnostics are uploaded as
-`guest-kernel-diagnostics`. The host module is built locally against a DDK
-tree as described in [docs/LOCAL-KO-BUILD.md](docs/LOCAL-KO-BUILD.md); no
-build step loads a module.
+## What works
 
-To build locally, use native arm64 Clang/LLD and LLVM tools, Python 3.11+
-with the standard library, make, dtc, libfdt.so.1, fdtget, fdtput, sha256sum and pahole.
-Use the workflow's guest configuration steps with a clean kernel checkout.
-Set `GUEST_DIR` to the patched, built tree containing `.config`,
-`include/linux/hosted-abi.h`, `arch/arm64/boot/Image` and `System.map`.
-`KDIR` should point to the target host's kernel build with its generated
-headers, `.config`, `Module.symvers`, native build tools and matching
-`vmlinux` for BTF. Use a fresh output directory for each bundle.
+The current profile supports one guest and one vCPU. On an Android ARM64 test device, Arch Linux ARM booted to a systemd login on `hvc0`. Tests covered a cold boot with persistent files, DHCP, DNS and installing `fastfetch` with pacman.
+
+| Component | Responsibility |
+|---|---|
+| [Guest Linux](docs/PATCH-SERIES.md) | Boot adaptation and paravirtual operations through the Hosted ABI. The standard Linux `virtio-blk` and `virtio-net` drivers use the Hosted VirtIO transport. |
+| [Kernel backend](loader/ko-hosted/) | VM and vCPU lifetime, guest RAM, CPU context, virtual time, IRQ handoff and device notifications. |
+| [Userspace VMM](vmm/) | VirtIO configuration, queue processing, disk image I/O and optional IPv4 networking through libslirp. |
+
+The design borrows KVM's division of responsibilities. It uses its own interfaces. The sysfs control protocol is **v1** and the [device protocol](abi/hosted-io.h) on `/dev/hosted-vcpu` is **v2**. Update the guest, KO and VMM together. Both disk modes use VirtIO, and the private disk and network transports have been removed.
+
+## Use a provisioned Android device
+
+These commands assume a matching bundle and root filesystem are already installed. From Termux with root access, run the following. Skip `start` if the guest is already running.
 
 ```sh
-test "$(uname -m)" = aarch64
-GUEST_DIR=/path/to/built/guest
-KDIR=/path/to/host/build
-GKI_DIRS=/path/to/android/common/android
+tsu
+cd /data/local/tmp/hl
+sh m status
+sh m start
+sh m console
+```
+
+Log in with the guest's own account. Type `.exit` on a line by itself to detach and leave the guest running. Use `sh m log` on Android to inspect boot output.
+
+**Shut down cleanly.** Run `systemctl poweroff` inside the guest. Once the guest has exited, run `sh m stop` on Android to unload the module. Forcing `stop` or `reset` on a running VM can lose unflushed writes.
+
+## Storage and networking
+
+| Mode | Files under `/data/local/tmp/hl` | What survives a reboot |
+|---|---|---|
+| Default | `rootfs.squashfs` with a RAM overlay | Only the original image contents |
+| Persistent | `rootfs.ext4` and the `machine/persistent` marker | Files, packages and settings written to ext4 |
+
+To create a new 4 GiB sparse image on the Linux build host, run this as root from the repository root with the source image in place.
+
+```sh
+vmm/make-ext4-root rootfs.squashfs rootfs.ext4 4096
+```
+
+With the VM off, install the new image with mode `0600` in the Android directory above and run `touch machine/persistent` there. Keep the original SquashFS file for the launcher checksum check. The conversion excludes temporary overlay changes. Verify the mounted root with `findmnt /` inside the guest.
+
+For networking, build with `SLIRP=1` and put a reachable IPv4 DNS server address in `machine/net.dns` before starting. DHCP supplies the guest address, route and DNS. Omit the file and unset `HOSTED_DNS` to run without a NIC.
+
+## Build and verify
+
+1. **Guest** — Run [build-hosted](.github/workflows/build.yml) in GitHub Actions. The workflow applies the numbered patches to pinned Linux v7.4-rc5 on ARM64 with LLVM 18. Extract `guest-arm64-4k` and keep its directory layout, including `.config` and the ABI headers.
+2. **Host module** — Prepare a [matching Android kernel build tree](docs/LOCAL-KO-BUILD.md) with generated headers, symbol CRCs and the required BTF inputs. On native ARM64 Linux, set the paths below and use a fresh bundle directory.
+3. **VMM** — The default build runs offline tests without networking. For the network build, install development files and static libraries for libslirp, GLib and PCRE2.
+
+```sh
+GUEST_DIR=/path/to/guest-arm64-4k
+KDIR=/path/to/host/kernel-build
+(cd "$GUEST_DIR" && sha256sum -c SHA256SUMS)
 python3 tools/check-system-state.py . "$GUEST_DIR"
 make -C loader/ko-hosted KDIR="$KDIR" GUEST_DIR="$GUEST_DIR" \
-  GKI_DIRS="$GKI_DIRS" LLVM=-18 W=1 BUNDLE_DIR="$PWD/bundle" bundle
+  LLVM=-18 W=1 BUNDLE_DIR="$PWD/bundle" bundle
 (cd bundle && sha256sum -c SHA256SUMS)
+make -B -C vmm LDFLAGS=-static check
+# Optional network build
+make -B -C vmm SLIRP=1 LDFLAGS=-static check
 ```
 
-The state checker compares guest ABI macros and checks the KO switch/runtime
-layout. The KO build checks the ABI header byte for byte, the guest config,
-the linked image layout and the shared [DTB template](config/guest.dts).
-It checks the module's AArch64 ELF metadata, vermagic, versioned imports
-and BTF when configured. `GKI_DIRS` accepts space-separated directories
-containing `abi_gki_aarch64.stg`. Each supplied snapshot must agree with
-the imported symbol CRCs. The `check` target runs the offline tests without
-publishing a bundle. These checks cannot establish vendor kernel compatibility,
-signature acceptance, or a successful boot.
+The build does not load a module. Passing offline checks cannot guarantee that a vendor kernel will accept the module or boot the guest.
 
-## Bundle and controls
+## Android bundle layout
 
-The module requests the three firmware paths below through
-`request_firmware_direct`. They are relative to the host firmware search
-path. Keep the files with their paired KO. The build checks their names,
-sizes and SHA-256 digests against the final module's `.hosted_files` section
-before publishing. The module checks size and digest again at runtime.
+The [launcher](vmm/android/m) uses `/data/local/tmp/hl` and requests 512 MiB of guest RAM. Place the launcher there as `m`. Keep `machine/` private to root. Supply a compatible ARM64 guest root filesystem with systemd and a serial login on `hvc0` separately.
 
-```text
-bundle/
-  hosted_guest.ko
-  SHA256SUMS
-  hosted-linux-guest/
-    Image
-    System.map
-    guest.dtb
-```
-
-The KO exposes `control` (write) and `status` (read) under
-`/sys/devices/hosted_guest/`. Both are restricted to the owner. Write a
-single command with an optional trailing newline. An accepted asynchronous
-command enters `queued`. Wait for `state=done` and check `rc` for the result.
-
-| Command | Effect |
+| File | Contents |
 |---|---|
-| `check` | Check CPU0, EL1, 39-bit VA, 4 KiB pages and host register settings. |
-| `verify` | Check the host and all three files, releasing each after validation. |
-| `stage` | Check the same inputs and hold all three read-only firmware references on success. |
-| `populate` | Allocate zeroed 4 KiB pages, copy the staged files and fill the private DTB. |
-| `release` | Release all held pages and staged references synchronously. |
-| `stop` or `linux stop` | Request cancellation of queued or running work. |
-| `reset` | With `linux boot` running, reset the virtual-hardware ledger, force an exit at the next hostcall or host IRQ handoff, reload the staged guest into fresh RAM, and re-enter within the same operation. |
-| `deny <memory\|time\|timer\|console\|irq>` | With `linux boot` running, mark one virtual facility unavailable without terminating the guest; matching hostcalls and the guest VHW query return EPERM. |
-| `revoke <memory\|time\|timer\|console\|irq>` | With `linux boot` running, revoke one virtual facility and force an exit at the next hostcall or host IRQ handoff. |
-| `dry` / `run` | Build and optionally enter the generated HELLO/EXIT probe. |
-| `linux dry` / `linux run` | Build an entry-page guest mapping and run the bounded Linux probe. |
-| `linux boot dry` | Fill the guest map area, validate the full image/FDT mappings and build tables without entering the guest. |
-| `linux boot` | Enter the full Linux guest using the loader-built initial tables. |
-| `irq run` | Enter a generated spin probe with physical IRQs unmasked; the first host IRQ is taken through the loader-owned vector and exits the guest. |
+| `machine/hosted` | Executable built from `vmm/hosted` |
+| `machine/hosted_guest.ko` | Module from the verified bundle |
+| `machine/input` | Binary concatenation of `Image`, `System.map` and `guest.dtb`, in that order, from `bundle/hosted-linux-guest/` |
+| `machine/kernel` | Exact `uname -r` of the verified target host |
+| `machine/checksums` | From inside `machine/`, run `sha256sum hosted input hosted_guest.ko ../rootfs.squashfs > checksums` after verifying the files |
 
-`verified` counts files checked by the current or last operation. `staged=1`
-means the complete set is held. A failed or canceled stage drops partial
-references. A new `check` preserves staged files. Release them before another
-`stage` or `verify`. On unload the KO rejects new requests, drains sysfs
-callbacks and the private queue, then releases retained resources. The
-native control tests model these transitions in one process. Real workqueue
-concurrency and device loading still need validation.
+## Further reading
 
-`populate` allocates guest RAM; an explicit `reset` frees and repopulates the
-same staged guest inside its running `linux boot` operation. The read-only
-`ram_mib` module parameter defaults to 160 MiB and accepts 160 through 2048
-MiB, including 128 MiB for bootstrap data. The loader uses order-0 pages.
-Allocation or copy failure releases those pages and preserves the staged
-firmware.
-Status shows the allocated MiB, page count and software index size.
-The 4K guest owns a loader-filled mode4 map area after the early stack, so
-its page-table and physical-address conversions can resolve the scattered
-host backing. `linux boot` additionally verifies every image page, the FDT
-and the shared stub at each `SET_TTBR`.
-
-The writable `checkpoint` module parameter stops a full boot cooperatively
-at a guest TRACE id (1 through 15) or an initcall stage (`0x100` through
-`0x107`); zero disables it. A checkpoint exit reports `rc=0`,
-and the progress in dmesg.  A full Linux guest arms physical host IRQ
-handoff at TRACE 1. Its IRQ entry then hands host IRQs to the loader, which
-services the pending host interrupt and resumes the guest; the guest's
-logical mask stays separate. `stop` is checked on every hostcall and every
-host IRQ handoff, so a running guest has a forced-stop point between
-hostcalls. Physical `VBAR` is now loader-owned: the loader's forwarding
-vector saves `x16/x17` on the active guest stack and branches to 16 fixed
-guest stubs; each stub restores that pair and enters the original guest
-vector entry. The guest build skips its `__primary_switched` and
-`__secondary_switched` VBAR writes under `CONFIG_HOSTED`. At every guest
-hostcall the loader rejects a saved VBAR that is not its own.
-
-`irq run` is a focused proof of forced preemption: the generated guest
-spins without calling the loader, but a real host timer IRQ enters the
-loader-owned vector, records the interrupted ELR, and completes with
-`rc=0`.  The full guest boot with host IRQ handoff reached initcall stage
-`0x107` with `calls=819`, `refused=0`.  The writable `guest_spin` parameter
-returns `HOSTED_EVENT_SPIN` from TRACE 1 and puts the full guest in a
-no-hostcall loop. With `checkpoint=0`, the device run logged `guest spin
-requested at trace=1`, a serviced physical host IRQ, and `forced stop at
-call=27`; the operation ended `rc=-125`. This validates that stop is
-delivered from the host IRQ handoff without further guest hostcalls.
-The loader-owned VBAR run also logged `guest VBAR remains loader-owned`;
-`linux run` and `irq run` regressions passed.
-
-The loader also owns a virtual-hardware presence ledger. Bits are
-`memory=0x1`, `time=0x2`, `timer=0x4`, `console=0x8`, `irq=0x10`; status
-reports `vhw_revoked` and `vhw_resets`. A new `populate` starts a guest with
-every facility present. `reset` during a running full guest resets the
-ledger, forces an exit, then reloads the same staged image into fresh guest
-RAM and re-enters while the `linux boot` operation stays running.
-`revoke <name>` marks one facility revoked and forces a terminal exit.
-`deny <name>` marks the same availability bit without terminating the guest;
-the guest can query it with `HOSTED_CALL_VHW`, and matching hostcalls return
-`HOSTED_EPERM`.
-With the spin guest, `revoke console` ended `rc=-1` with
-`detail=revoked` and `vhw_revoked=0x8`. A `reset` logged
-`forced reset at call=27`, the operation remained running, a second
-`guest spin requested` and loader-owned VBAR appeared, and `vhw_resets`
-increased; a following `stop` ended at `call=27`. Device backends beyond the
-hostcall-backed facilities are not implemented yet.
-
-The guest `guest_vhw=1` test mode checks the new ABI. With `deny time`, the
-guest loop reported `guest trace=512` (raw TIME access denied) and ended
-`rc=-2`, `detail=guest-failed`, `vhw_revoked=0x2`. With `deny console`, it
-reported `guest trace=259` (VHW query denied) and `vhw_revoked=0x8`.
-
-The [hostcall ABI](docs/HOSTED-ABI-MATRIX.md),
-[ownership matrix](docs/HOSTED-STATE-MATRIX.md) and
-[switch contract](docs/SYSTEM-STATE-CONTRACT.md) describe the current and
-legacy execution models.
+- [VMM operation and tests (Chinese)](vmm/README.md) · [VirtIO data path](docs/HOSTED-VIRTIO.md)
+- [Guest patch architecture](docs/GUEST-PATCH-ARCHITECTURE.md) · [KO runtime](docs/KO-RUNTIME-ARCHITECTURE.md)
+- [Hostcall ABI](docs/HOSTED-ABI-MATRIX.md) · [State ownership](docs/HOSTED-STATE-MATRIX.md) · [Context switch contract](docs/SYSTEM-STATE-CONTRACT.md)
+- [KVM/ARM64 coverage](docs/KVM-HOSTED-COVERAGE.md) · [Retired KPM implementation](docs/KPM-RUNTIME.md)
