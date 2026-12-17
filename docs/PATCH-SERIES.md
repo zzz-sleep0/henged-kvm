@@ -54,6 +54,7 @@ the guest-side execution-trap and hardware-state layers are integrated into
 | `0040-hosted-wfe-ipi.patch` | Receive pending IPIs during IRQ-enabled WFE and WFET waits |
 | `0041-hosted-idle-rcu.patch` | Enter Linux idle context for the hosted wait and dispatch events after RCU resumes |
 | `0042-hosted-text-sync.patch` | Synchronize patched instructions on the VM’s host CPUs through the ICACHE hostcall |
+| `0043-hosted-resched.patch` | Observe urgent remote reschedule requests at ARM64 preemption points even before IPI delivery |
 
 Numbers 0026 and 0035 remain unused after retiring the private block and
 network drivers. Apply all remaining patches in filename order.
