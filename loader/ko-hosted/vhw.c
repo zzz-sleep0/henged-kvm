@@ -32,7 +32,6 @@ void hosted_vhw_init(struct hosted_vhw *vhw)
 	spin_lock_irqsave(&vhw_lock, flags);
 	vhw->revoked_mask = 0;
 	vhw->reset_count = 0;
-	memset(vhw->revocations, 0, sizeof(vhw->revocations));
 	spin_unlock_irqrestore(&vhw_lock, flags);
 }
 
@@ -60,7 +59,6 @@ int hosted_vhw_revoke(struct hosted_vhw *vhw, const char *name)
 			rc = -EALREADY;
 		else {
 			vhw->revoked_mask |= 1U << i;
-			vhw->revocations[i]++;
 			rc = 0;
 		}
 		break;
@@ -100,9 +98,4 @@ u64 hosted_vhw_reset_count(struct hosted_vhw *vhw)
 	count = vhw->reset_count;
 	spin_unlock_irqrestore(&vhw_lock, flags);
 	return count;
-}
-
-const char *hosted_vhw_device_name(unsigned int dev)
-{
-	return dev < HOSTED_VHW_COUNT ? vhw_names[dev] : "?";
 }

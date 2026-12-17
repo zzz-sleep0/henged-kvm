@@ -26,9 +26,9 @@ int main(void)
 	alarm(5);
 	assert(!socketpair(AF_UNIX, SOCK_SEQPACKET, 0, s));
 	setenv("HOSTED_DNS", "invalid", 1);
-	assert(net_open(&net, s[0]) < 0 && errno == EINVAL);
+	assert(net_create(&net, s[0], NULL, NULL) < 0 && errno == EINVAL);
 	setenv("HOSTED_DNS", "1.1.1.1", 1);
-	assert(!net_open(&net, s[0]));
+	assert(!net_create(&net, s[0], NULL, NULL));
 	assert(read(s[1], &msg, sizeof(msg)) == sizeof(msg.h));
 	assert(msg.h.type == HIO_NET_ATTACH && !msg.h.len);
 	for (int id = 1; id <= 2; id++) {

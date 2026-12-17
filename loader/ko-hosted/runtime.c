@@ -1779,8 +1779,6 @@ int hosted_linux_probe(struct hosted_vcpu *vcpu, bool dry, bool boot)
 		ctx.text_va = text;
 		ctx.image_gpa = image_gpa;
 		ctx.image_size = end - text;
-		ctx.entry_va = entry;
-		ctx.map_va = map_va;
 		ctx.fdt_va = PROBE_FDT_VA;
 		ctx.fdt_gpa = fdt_gpa;
 		ctx.fdt_size = fdt_size;

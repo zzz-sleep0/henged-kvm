@@ -18,6 +18,5 @@ int hosted_vhw_revoke(struct hosted_vhw *vhw, const char *name);
 bool hosted_vhw_is_revoked(struct hosted_vhw *vhw, unsigned int dev);
 u32 hosted_vhw_revoked_mask(struct hosted_vhw *vhw);
 u64 hosted_vhw_reset_count(struct hosted_vhw *vhw);
-const char *hosted_vhw_device_name(unsigned int dev);
 
 #endif /* HOSTED_VHW_H */

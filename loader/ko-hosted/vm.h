@@ -45,8 +45,6 @@ struct linux_boot_ctx {
 	hosted_u64 text_va;
 	hosted_u64 image_gpa;
 	hosted_u64 image_size;
-	hosted_u64 entry_va;
-	hosted_u64 map_va;
 	hosted_u64 fdt_va;
 	hosted_u64 fdt_gpa;
 	hosted_u64 fdt_size;
@@ -101,7 +99,7 @@ static inline void hosted_vcpu_kick(struct hosted_vcpu *vcpu,
 
 struct hosted_vhw {
 	unsigned int revoked_mask;
-	hosted_u64 reset_count, revocations[HOSTED_VHW_COUNT];
+	hosted_u64 reset_count;
 };
 
 struct hosted_rootfs {

@@ -4,11 +4,13 @@ hosted_guest-y := main.o symbols.o runtime.o ledger.o switch.o vectors.o \
 	vhw.o rootfs.o io.o virtio.o \
 	kallrecon/access.o kallrecon/anchor.o kallrecon/core.o \
 	kallrecon/discover.o kallrecon/fastboot.o kallrecon/hint.o \
-	kallrecon/slide.o kallrecon/symbol.o kallrecon/variant.o
+	kallrecon/slide.o kallrecon/symbol.o
 ccflags-y += -I$(src)/../../abi -I$(obj) -I$(src)/kallrecon
-# Match KallRecon's own build flags without weakening kernel warnings.
-ccflags-y += -Wno-declaration-after-statement -Wno-unused-variable \
-	-Wno-unused-function -Wno-strict-prototypes
+# Limit the upstream warning exceptions to KallRecon objects.
+kallrecon-objs := $(filter kallrecon/%.o,$(hosted_guest-y))
+$(foreach objfile,$(kallrecon-objs),$(eval CFLAGS_$(objfile) += \
+	-Wno-declaration-after-statement -Wno-unused-variable \
+	-Wno-unused-function -Wno-strict-prototypes))
 
 # Keep the checked input set tied to the object even on incremental builds.
 $(obj)/main.o: $(obj)/guest-files.h

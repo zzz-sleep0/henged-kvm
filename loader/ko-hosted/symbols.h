@@ -17,19 +17,10 @@ struct hosted_symbol_state {
 	int layout;
 	int fail;
 	unsigned int count;
-	unsigned long kernel_base;
-	unsigned long offsets;
-	unsigned long names;
-	unsigned long markers;
-	unsigned long seqs;
-	unsigned long token_table;
-	unsigned long token_index;
 };
 
 void hosted_symbols_init(void);
 const struct hosted_symbol_state *hosted_symbols_state(void);
-unsigned long hosted_symbols_lookup(const char *name);
-unsigned long hosted_symbols_variant(const char *name, bool prefer_cfi_jt);
 
 /* Resolve the non-exported runtime helpers used by the probe/switch path. */
 struct page;

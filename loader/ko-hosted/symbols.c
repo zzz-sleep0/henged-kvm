@@ -7,7 +7,6 @@
 
 #include "kallrecon/core.h"
 #include "kallrecon/hint.h"
-#include "kallrecon/variant.h"
 #include "symbols.h"
 
 static struct hosted_symbol_state syms = {
@@ -65,9 +64,9 @@ __nocfi static void call_migrate(migrate_fn fn)
 
 static unsigned long lookup_required(const char *name, const char **missing)
 {
-	unsigned long addr = hosted_symbols_lookup(name);
+	unsigned long addr = kallsyms_name_to_addr(name);
 
-	if (!addr && missing && !*missing)
+	if (!addr && !*missing)
 		*missing = name;
 	return addr;
 }
@@ -147,19 +146,12 @@ void __init hosted_symbols_init(void)
 	syms.layout = layout.layout ? layout.layout : kl_layout;
 	syms.fail = kallrecon_fail_reason();
 	syms.count = klnum_val;
-	syms.kernel_base = layout.kernel_base ? layout.kernel_base : kernel_base;
-	syms.offsets = layout.offsets ? layout.offsets : kloffs_addr;
-	syms.names = layout.names ? layout.names : klnames_addr;
-	syms.markers = layout.markers ? layout.markers : klmarks_addr;
-	syms.seqs = layout.seqs ? layout.seqs : klseqs_addr;
-	syms.token_table = layout.token_table ? layout.token_table : kltable_addr;
-	syms.token_index = layout.token_index ? layout.token_index : klindex_addr;
 	syms.ready = kloffs_addr && klnames_addr && klnum_val &&
 		     klindex_addr && kltable_addr;
 
 	if (syms.ready) {
 		pr_info("hosted: kallrecon ready layout=%d symbols=%u seqs=%s\n",
-			syms.layout, syms.count, syms.seqs ? "yes" : "no");
+			syms.layout, syms.count, (layout.seqs || klseqs_addr) ? "yes" : "no");
 	} else {
 		pr_warn("hosted: kallrecon discovery failed fail=%d layout=%d\n",
 			syms.fail, syms.layout);
@@ -169,23 +161,4 @@ void __init hosted_symbols_init(void)
 const struct hosted_symbol_state *hosted_symbols_state(void)
 {
 	return &syms;
-}
-
-unsigned long hosted_symbols_lookup(const char *name)
-{
-	if (!syms.ready || !name || !*name)
-		return 0;
-	return kallsyms_name_to_addr(name);
-}
-
-unsigned long hosted_symbols_variant(const char *name, bool prefer_cfi_jt)
-{
-	unsigned long addr;
-
-	if (!syms.ready || !name || !*name)
-		return 0;
-	addr = kallsyms_name_to_addr(name);
-	if (addr)
-		return addr;
-	return kallrecon_find_variant(name, prefer_cfi_jt ? 1 : 0);
 }

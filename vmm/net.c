@@ -251,8 +251,3 @@ int net_tx(struct network *net, uint64_t generation, const void *frame, size_t l
 	return net_reset(net, generation);
 }
 #endif
-
-int net_open(struct network **net, int fd)
-{
-	return net_create(net, fd, NULL, NULL);
-}
