@@ -125,8 +125,12 @@ def check_switch(runtime, switch, main):
         sys.exit("missing probe guard around guest SP store")
     if not re.search(r"->exit_reason\s*=\s*GUEST_EXIT_FAILED\s*;", runtime):
         sys.exit("missing guest failure exit assignment")
-    if not re.search(r"\bqueue_work_on\s*\(\s*0\s*,\s*worker\s*,\s*&request\s*\)", main):
-        sys.exit("expected the KO request work to be queued on CPU0")
+    if not re.search(r"\bqueue_work_on\s*\(\s*vm\.vcpus\[0\]\.host_cpu\s*,\s*worker\s*,\s*&request\s*\)", main):
+        sys.exit("expected the KO request on the configured host CPU for vCPU 0")
+    if not re.search(r"hosted_queue_secondary\s*\(\s*slot->cpu->host_cpu\s*,", runtime):
+        sys.exit("expected secondary work on the configured host CPU")
+    if not re.search(r"cpumask_set_cpu\s*\(\s*cpu->vm->vcpus\[i\]\.host_cpu\s*,", runtime):
+        sys.exit("expected peer synchronization to use host CPU IDs")
 
 
 def abi_macros(path):

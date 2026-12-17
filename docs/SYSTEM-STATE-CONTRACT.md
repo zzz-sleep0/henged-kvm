@@ -1,6 +1,6 @@
 # Hosted Guest System-State Contract
 
-This contract covers the single-worker implementation. Validation of an older guest does not cover the 0031 return gate.
+This contract covers each pinned vCPU worker. Validation of an older guest does not cover the 0031 return gate.
 
 ## Execution model
 
@@ -13,7 +13,7 @@ guest build skips its own VBAR writes under CONFIG_HOSTED, and the loader
 rejects a saved guest VBAR that differs from the installed one. At TRACE 1
 the guest arms physical host IRQ handoff; its IRQ entry then hands physical
 host IRQs to the loader, which services them and resumes the guest. The
-single worker stays on CPU0 across host calls.
+worker stays on its assigned host CPU across host calls.
 
 The guest profile keeps KPTI, SDEI, Spectre-BHB hardening, suspend,
 hibernation and CPU PM disabled; `check-hosted-config.py` requires those
@@ -125,9 +125,9 @@ vector entries execute behind the forwarding stubs. The `guest_spin`
 parameter exercises the no-hostcall case: a TRACE return event loops in
 the guest until the next host IRQ handoff delivers the stop.
 
-On unload the KO stops admitting requests, removes its sysfs group, drains the
-private workqueue with destroy_workqueue(), discards uploads and staged files,
-and unregisters its device. The worker owns teardown; a guest that never
+On unload the KO stops admitting requests, drains the
+private workqueue with destroy_workqueue(), unregisters /dev/hkvm,
+and discards uploads and staged files. The worker owns teardown; a guest that never
 returns through a hostcall or host IRQ handoff can block cancellation and
 unload. No panic notifier or asynchronous timer holds a callback into the
 module. The KO owns its guest pages and staged firmware references and releases
@@ -135,7 +135,7 @@ them during teardown.
 
 ## P0 acceptance checks
 
-The following static evidence is required for changes to the single-worker runtime:
+The following static evidence is required for changes to the vCPU runtime:
 
 - C and assembly state offsets agree;
 - all system-register reads/writes are listed in the contract;

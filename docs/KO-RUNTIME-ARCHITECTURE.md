@@ -13,15 +13,15 @@ cooperative, trusted-guest design, not a security boundary. A guest that never
 returns through a hostcall can stall the pinned host worker. A faulty guest
 can still damage shared EL1 state or host memory if its mappings are wrong.
 
-Keep the current 4 KiB guest page size and 39-bit VA configuration. The
-   runtime initially remains single-CPU and keeps physical host IRQs owned
-by the host.
+Keep the current 4 KiB guest page size and 39-bit VA configuration. Each
+vCPU runs on a distinct online host CPU selected at startup. The host owns
+physical IRQs.
 
 ## Components
 
-1. **Control and lifecycle** — retain the current sysfs interface and one
-   serialized worker. The worker owns prepare, enter, stop, result publication,
-   and teardown. Guest entry must never happen in a sysfs callback.
+1. **Control and lifecycle** — /dev/hkvm serializes management requests.
+   The primary worker runs on the host CPU assigned to vCPU 0 and queues
+   secondary workers on their assigned CPUs. Guest entry occurs in workers.
 2. **Artifact verifier** — retain the paired Image, System.map, and DTB
    validation and immutable firmware references already implemented by the
    KO.
