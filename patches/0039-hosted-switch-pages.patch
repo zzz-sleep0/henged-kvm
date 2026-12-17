@@ -1,0 +1,48 @@
+--- a/include/linux/hosted-abi.h
++++ b/include/linux/hosted-abi.h
+@@ -135,6 +135,9 @@
+ #define HOSTED_TIME_FREQ	2
+ 
+ /* Read-only hint relative to hosted_hc_va. Only IDLE/POLL can claim it. */
++/* Bootstrap page list in the tail of the boot vCPU's second shared page. */
++#define HOSTED_SWITCH_PAGES_OFF 0x1f00
++#define HOSTED_SWITCH_PAGES 32
+ #define HOSTED_EVENT_HINT_OFF	0x1ea0
+ /* Loader return gate at hc_va + 2 pages + 0x100. x21=PC, x22=PSTATE. */
+ #define HOSTED_RETURN_PAGE	0x2000
+--- a/arch/arm64/kernel/pi/map_kernel.c
++++ b/arch/arm64/kernel/pi/map_kernel.c
+@@ -3,6 +3,7 @@
+ // Author: Ard Biesheuvel <ardb@google.com>
+ 
+ #include <linux/init.h>
++#include <linux/hosted-abi.h>
+ #include <linux/libfdt.h>
+ #include <linux/linkage.h>
+ #include <linux/types.h>
+@@ -131,10 +132,21 @@
+ 	map_segment(init_pg_dir, &pgdp, va_offset, (void *)t_data, (void *)t_end,
+ 		    data_prot, true, root_level, table_va_offset);
+ 	if (hosted) {
+-		/* Keep the switch code, diagnostic VBAR, and FDT across both roots. */
+-		map_range(&pgdp, hc_va, hc_va + 8 * 4 * PAGE_SIZE, hc_pa,
+-			  PAGE_KERNEL_EXEC, root_level, (pte_t *)init_pg_dir,
+-			  false, table_va_offset);
++		/* The bootstrap root already maps the first vCPU's switch area. */
++		const u64 *pages = (const u64 *)(hc_va + HOSTED_SWITCH_PAGES_OFF);
++
++		for (unsigned int i = 0; i < HOSTED_SWITCH_PAGES; i++) {
++			u64 pa = pages[i];
++
++			if (!pa || (pa & ~PAGE_MASK) || (!i && pa != hc_pa)) {
++				asm volatile("brk #0x107");
++				__builtin_unreachable();
++			}
++			map_range(&pgdp, hc_va + i * PAGE_SIZE,
++				  hc_va + (i + 1) * PAGE_SIZE, pa,
++				  PAGE_KERNEL_EXEC, root_level, (pte_t *)init_pg_dir,
++				  false, table_va_offset);
++		}
+ 		map_range(&pgdp, LINUX64_FDT_VA,
+ 			  LINUX64_FDT_VA + PAGE_ALIGN(fdt_size), fdt,
+ 			  PAGE_KERNEL, root_level, (pte_t *)init_pg_dir,

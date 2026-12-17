@@ -174,7 +174,7 @@ static_assert(__builtin_offsetof(struct sdata, guest_ssbs) == 568,
 static_assert(sizeof(struct sdata) == 680, "sdata size");
 static_assert(PROBE_SDATA_OFF + __builtin_offsetof(struct sdata, event_hint) ==
 	      HOSTED_EVENT_HINT_OFF, "event hint ABI");
-static_assert(PROBE_SDATA_OFF + sizeof(struct sdata) <= HOSTED_RETURN_PAGE,
+static_assert(PROBE_SDATA_OFF + sizeof(struct sdata) <= HOSTED_SWITCH_PAGES_OFF,
 	      "switch data must fit in shared page 1");
 
 extern char switch_blob_start[], switch_blob_end[];
@@ -187,9 +187,11 @@ extern char irq_stub_call_ptr[];
 #define VCPU_BYTES (PROBE_SHARED_PAGES * PROBE_PAGE_SIZE)
 #define SMP_PAGES (PROBE_SHARED_PAGES * HOSTED_MAX_VCPUS)
 
+static_assert(SMP_PAGES == HOSTED_SWITCH_PAGES);
+static_assert(HOSTED_SWITCH_PAGES_OFF + SMP_PAGES * sizeof(u64) <= HOSTED_RETURN_PAGE);
+
 struct probe_alloc {
 	unsigned int pages;
-	struct page *shared_block;
 	struct page *shared[SMP_PAGES];
 	struct page *tables[PROBE_MAX_TABLES];
 	unsigned int nr_tables;
@@ -819,8 +821,13 @@ static void host_handler(struct sdata *sd, struct hosted_vcpu *vcpu)
 		sd->retval = hosted_idle_host(vcpu, sd, 1000000ULL, false, false, 0);
 		break;
 	case HOSTED_CALL_EMUEL2_WFE:
-		if (a1 > 1 || a2)
+		/* a2 permits IPI delivery during an IRQ-enabled guest wait. */
+		if (a1 > 1 || a2 > 1)
 			sd->retval = HOSTED_EINVAL;
+		else if (a2 && hosted_events_enabled(ev) &&
+			 READ_ONCE(vcpu->pending_ipis) &&
+			 !hosted_vhw_is_revoked(&vcpu->vm->vhw, HOSTED_VHW_IRQ))
+			sd->retval = hosted_claim_ipis(vcpu);
 		else if (!hosted_wfe_ready(ev, hosted_counter(), a1, a0))
 			cond_resched();
 		break;
@@ -1014,12 +1021,11 @@ static void probe_release(struct probe_alloc *a)
 		vunmap(a->map);
 		a->map = NULL;
 	}
-	if (a->shared_block) {
-		__free_pages(a->shared_block,
-			     get_order(a->pages * PROBE_PAGE_SIZE));
-		a->shared_block = NULL;
+	for (i = 0; i < a->pages; i++) {
+		if (a->shared[i])
+			__free_page(a->shared[i]);
+		a->shared[i] = NULL;
 	}
-	memset(a->shared, 0, sizeof(a->shared));
 	for (i = 0; i < a->nr_tables; i++) {
 		if (a->tables[i]) {
 			__free_pages(a->tables[i], 0);
@@ -1209,12 +1215,11 @@ static int probe_setup(struct probe_alloc *a, u64 extra_va, u64 extra_pa,
 		return -EINVAL;
 
 	a->pages = fwd_stub && !extra_va ? SMP_PAGES : PROBE_SHARED_PAGES;
-	a->shared_block = alloc_pages(GFP_KERNEL | __GFP_ZERO,
-				      get_order(a->pages * PROBE_PAGE_SIZE));
-	if (!a->shared_block)
-		return -ENOMEM;
-	for (i = 0; i < a->pages; i++)
-		a->shared[i] = nth_page(a->shared_block, i);
+	for (i = 0; i < a->pages; i++) {
+		a->shared[i] = alloc_page(GFP_KERNEL | __GFP_ZERO);
+		if (!a->shared[i])
+			return -ENOMEM;
+	}
 
 	a->map = vmap(a->shared, a->pages, VM_MAP | VM_ALLOC,
 		      __pgprot(PROBE_PTE_ATTR | PTE_PXN));
@@ -1868,6 +1873,10 @@ int hosted_linux_probe(struct hosted_vcpu *vcpu, bool dry, bool boot)
 		rc = hosted_create_group(vcpu, &a, secondary);
 		if (rc)
 			goto out;
+		/* Publish after cloning; secondary slots do not need the list. */
+		for (i = 0; i < SMP_PAGES; i++)
+			((u64 *)(a.map + HOSTED_SWITCH_PAGES_OFF))[i] =
+				page_to_phys(a.shared[i]);
 		probe_guest_cache(ram, image_gpa, end - text);
 		a.sd->guest_entry = entry;
 		a.sd->guest_arg0 = ram->base + PROBE_GUEST_DTB_OFF;

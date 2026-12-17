@@ -160,6 +160,8 @@ static inline long hosted_send_ipi(struct hosted_vm *vm, hosted_u64 id, hosted_u
 	if (target->state != HOSTED_VCPU_RUNNING || target->request != HOSTED_FORCE_NONE)
 		return HOSTED_EPERM;
 #ifdef __KERNEL__
+	/* Publish guest writes before the receiver claims the IPI. */
+	smp_mb__before_atomic();
 	set_bit(nr, &target->pending_ipis);
 	wake_up(&target->wait);
 #else

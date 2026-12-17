@@ -135,6 +135,9 @@
 #define HOSTED_TIME_FREQ	2
 
 /* Read-only hint relative to hosted_hc_va. Only IDLE/POLL can claim it. */
+/* Bootstrap page list in the tail of the boot vCPU's second shared page. */
+#define HOSTED_SWITCH_PAGES_OFF 0x1f00
+#define HOSTED_SWITCH_PAGES 32
 #define HOSTED_EVENT_HINT_OFF	0x1ea0
 /* Loader return gate at hc_va + 2 pages + 0x100. x21=PC, x22=PSTATE. */
 #define HOSTED_RETURN_PAGE	0x2000
