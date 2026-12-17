@@ -126,13 +126,24 @@ static void test_vcpu_isolation(void)
 		hosted_vcpu_enter(cpu);
 		cpu->arch.events.armed = true;
 	}
+	assert(hosted_send_ipi(&vm, 8, 0) == HOSTED_EINVAL);
+	assert(hosted_send_ipi(&vm, 7, 8) == HOSTED_EINVAL);
+	assert(!hosted_send_ipi(&vm, 7, 0));
+	assert(!hosted_send_ipi(&vm, 7, 0));
+	assert(!hosted_send_ipi(&vm, 7, 7));
+	assert(!hosted_claim_ipis(&vm.vcpus[0]));
+	assert(hosted_claim_ipis(&vm.vcpus[7]) == (129UL << HOSTED_IPI_SHIFT));
+	assert(!hosted_claim_ipis(&vm.vcpus[7]));
+	assert(!hosted_send_ipi(&vm, 7, 1));
 	hosted_vcpu_kick(&vm.vcpus[7], HOSTED_FORCE_STOP);
+	assert(hosted_send_ipi(&vm, 7, 1) == HOSTED_EPERM);
 	hosted_vcpu_exit(&vm.vcpus[7], 1, GUEST_EXIT_STOPPED);
 	for (i = 0; i < 7; i++) {
 		assert(vm.vcpus[i].state == HOSTED_VCPU_RUNNING);
 		assert(vm.vcpus[i].arch.events.armed);
 		assert(vm.vcpus[i].request == HOSTED_FORCE_NONE);
 	}
+	assert(!hosted_claim_ipis(&vm.vcpus[7]));
 	assert(!vm.vcpus[7].arch.events.armed);
 	assert(vm.vcpus[7].request == HOSTED_FORCE_STOP);
 }

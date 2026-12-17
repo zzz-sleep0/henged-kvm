@@ -91,6 +91,16 @@ static const char * const exit_names[] = {
 	[GUEST_EXIT_INVALID] = "invalid",
 };
 
+long hosted_route_ipi(struct hosted_vm *target, u64 id, u64 nr)
+{
+	long rc;
+
+	mutex_lock(&lock);
+	rc = hosted_send_ipi(target, id, nr);
+	mutex_unlock(&lock);
+	return rc;
+}
+
 int hosted_run_begin(struct hosted_vcpu *vcpu)
 {
 	mutex_lock(&lock);

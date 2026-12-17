@@ -87,7 +87,8 @@
 #define HOSTED_CALL_SEV			37	/* set virtual event latch */
 #define HOSTED_CALL_CONSOLE_RX		38	/* no args, 0 empty or byte + 1 */
 #define HOSTED_CALL_VIRTIO		40	/* op, slot, argument */
-#define HOSTED_CALL_LAST		41
+#define HOSTED_CALL_IPI		41	/* target vCPU, ARM64 IPI number */
+#define HOSTED_CALL_LAST		42
 
 /* Fixed split queues, 16-byte alignment, one 4 KiB page per queue. */
 #define HOSTED_VIO_SLOTS		2
@@ -140,6 +141,8 @@
 #define HOSTED_RETURN_OFFSET	0x100
 /* TIMER replaces the deadline and unclaimed event. EOI retires a claim. */
 #define HOSTED_TIMER_MAX_NS	0x7fffffffUL
+#define HOSTED_IPI_COUNT	8
+#define HOSTED_IPI_SHIFT	8	/* event bits 8..15 */
 #define HOSTED_EVENT_TIMER	1
 #define HOSTED_EVENT_VIRTIO	32
 #define HOSTED_EVENT_CONSOLE_RX	8	/* wake hvc, no timer EOI */

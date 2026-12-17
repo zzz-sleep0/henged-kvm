@@ -53,9 +53,9 @@ For networking, build with `SLIRP=1` and put a reachable IPv4 DNS server address
 
 ## Build and verify
 
-1. **Guest** — Run [build-hosted](.github/workflows/build.yml) in GitHub Actions. The workflow applies the numbered patches to pinned Linux v7.4-rc5 on ARM64 with LLVM 18. Extract `guest-arm64-4k` and keep its directory layout, including `.config` and the ABI headers.
 For Android 14 GKI 6.1, extract the **hosted-android14-6.1** Actions artifact into `bundle/` and verify its checksums. It contains the module, KMI marker and matching firmware. Skip the local Guest and module build steps below.
 
+1. **Guest** — Run [build-hosted](.github/workflows/build.yml) in GitHub Actions. The workflow applies the numbered patches to pinned Linux v7.4-rc5 on ARM64 with LLVM 18. Extract `guest-arm64-4k` and keep its directory layout, including `.config` and the ABI headers.
 2. **Host module** — Prepare a [matching Android kernel build tree](docs/LOCAL-KO-BUILD.md) with generated headers, symbol CRCs and the required BTF inputs. On native ARM64 Linux, set the paths below and use a fresh bundle directory.
 3. **VMM** — The default build runs offline tests without networking. For the network build, install development files and static libraries for libslirp, GLib and PCRE2.
 

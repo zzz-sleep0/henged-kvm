@@ -226,7 +226,7 @@ static bool hosted_rx_ready(struct hosted_vcpu *vcpu)
 {
 	struct hosted_vm *vm = vcpu->vm;
 
-	if (hosted_io_vio_pending(vm->io))
+	if (READ_ONCE(vcpu->pending_ipis) || hosted_io_vio_pending(vm->io))
 		return true;
 	return hosted_io_rx_pending(vm->io) &&
 	       !hosted_vhw_is_revoked(&vm->vhw, HOSTED_VHW_CONSOLE);
@@ -239,6 +239,8 @@ static long hosted_claim_events(struct hosted_vcpu *vcpu, u64 enabled)
 	bool deliver = enabled == 1 && hosted_events_enabled(ev);
 	long events = hosted_events_claim(ev, enabled);
 
+	if (deliver)
+		events |= hosted_claim_ipis(vcpu);
 	if (deliver && hosted_io_vio_claim(vcpu->vm->io))
 		events |= HOSTED_EVENT_VIRTIO;
 	if (deliver && hosted_io_rx_pending(vcpu->vm->io) &&
@@ -606,6 +608,7 @@ static bool hosted_vhw_call_denied(struct hosted_vcpu *vcpu, u64 call_id)
 	case HOSTED_CALL_CONSOLE:
 		dev = HOSTED_VHW_CONSOLE;
 		break;
+	case HOSTED_CALL_IPI:
 	case HOSTED_CALL_IRQ_SET:
 		dev = HOSTED_VHW_IRQ;
 		break;
@@ -910,6 +913,9 @@ static void host_handler(struct sdata *sd, struct hosted_vcpu *vcpu)
 		sd->retval = HOSTED_OK;
 		break;
 	}
+	case HOSTED_CALL_IPI:
+		sd->retval = a2 ? HOSTED_EINVAL : hosted_route_ipi(vcpu->vm, a0, a1);
+		break;
 	case HOSTED_CALL_VIRTIO:
 		if (hosted_vhw_is_revoked(&vcpu->vm->vhw,
 					  a1 == HVI_NET ? HOSTED_VHW_NET : HOSTED_VHW_BLOCK))

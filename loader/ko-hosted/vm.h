@@ -74,6 +74,7 @@ enum hosted_vcpu_state {
 
 struct hosted_vcpu {
 	unsigned int id;
+	unsigned long pending_ipis;
 	struct hosted_vm *vm;
 	enum hosted_vcpu_state state;
 	enum hosted_exit exit_reason;
@@ -143,6 +144,36 @@ static inline enum hosted_vm_state hosted_vm_state(const struct hosted_vm *vm)
 	return vm->files.ram.count ? HOSTED_VM_READY : HOSTED_VM_STAGED;
 }
 
+/* Serialize send and exit with the control lock. The receiving vCPU
+ * atomically takes all pending types, coalescing duplicate notifications.
+ */
+static inline long hosted_send_ipi(struct hosted_vm *vm, hosted_u64 id, hosted_u64 nr)
+{
+	struct hosted_vcpu *target;
+
+	if (id >= HOSTED_MAX_VCPUS || nr >= HOSTED_IPI_COUNT)
+		return HOSTED_EINVAL;
+	target = &vm->vcpus[id];
+	if (target->state != HOSTED_VCPU_RUNNING || target->request != HOSTED_FORCE_NONE)
+		return HOSTED_EPERM;
+#ifdef __KERNEL__
+	set_bit(nr, &target->pending_ipis);
+	wake_up(&target->wait);
+#else
+	__atomic_fetch_or(&target->pending_ipis, 1UL << nr, __ATOMIC_RELEASE);
+#endif
+	return HOSTED_OK;
+}
+
+static inline unsigned long hosted_claim_ipis(struct hosted_vcpu *vcpu)
+{
+#ifdef __KERNEL__
+	return xchg(&vcpu->pending_ipis, 0UL) << HOSTED_IPI_SHIFT;
+#else
+	return __atomic_exchange_n(&vcpu->pending_ipis, 0, __ATOMIC_ACQUIRE) << HOSTED_IPI_SHIFT;
+#endif
+}
+
 /* The worker holds the control mutex for publication, never across entry. */
 static inline void hosted_vcpu_enter(struct hosted_vcpu *vcpu)
 {
@@ -157,6 +188,7 @@ static inline void hosted_vcpu_exit(struct hosted_vcpu *vcpu, hosted_u64 flag,
 	vcpu->exit_reason = flag == 1 && reason > GUEST_EXIT_NONE &&
 			    reason < GUEST_EXIT_INVALID ? reason : GUEST_EXIT_INVALID;
 	vcpu->arch.events = (struct hosted_events){};
+	vcpu->pending_ipis = 0;
 	vcpu->state = HOSTED_VCPU_EXITED;
 }
 

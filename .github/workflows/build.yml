@@ -118,8 +118,8 @@ jobs:
           # 0033: the hosted guest must not probe or enable the real GIC CPU interface
           grep -q 'A hosted guest has no GIC CPU interface' arch/arm64/kernel/cpufeature.c
           grep -q 'Never read or enable' include/linux/irqchip/arm-gic-v3.h
-          # 0034: a single-vCPU guest has no IPI controller and must fail closed
-          grep -q 'requested without an IPI controller' arch/arm64/kernel/smp.c
+          # 0037: route software IPIs without a physical GIC
+          grep -q 'hosted_ipi_send(cpu, nr)' arch/arm64/kernel/smp.c
           git diff --stat
 
       - name: Configure guest
