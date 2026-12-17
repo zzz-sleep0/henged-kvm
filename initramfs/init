@@ -29,6 +29,15 @@ done
 ROOTDEV=/dev/hostedblk0
 [ ! -b /dev/vda ] || ROOTDEV=/dev/vda
 if [ -b "$ROOTDEV" ]; then
+	if [ "$ROOTDEV" = /dev/vda ] && [ "$(cat /sys/block/vda/ro)" = 0 ]; then
+		mkdir -p /newroot
+		if /bin/busybox mount -t ext4 -o rw "$ROOTDEV" /newroot; then
+			echo "hosted persistent ext4 root ready"
+			exec /bin/busybox switch_root /newroot /sbin/init
+		fi
+		echo "hosted ext4 mount failed, leaving disk untouched"
+		exec /bin/sh
+	fi
 	mkdir -p /lower /upper /newroot
 	if /bin/busybox mount -t squashfs -o ro "$ROOTDEV" /lower; then
 		echo "hosted guest rootfs mounted"
