@@ -20,6 +20,7 @@ export PATH=/bin:/sbin
 /bin/busybox mount -t proc proc /proc
 /bin/busybox mount -t sysfs sysfs /sys
 /bin/busybox mount -t devtmpfs devtmpfs /dev
+echo "hosted: CPUs $(/bin/busybox cat /sys/devices/system/cpu/online)"
 for CONSOLE in /dev/console /dev/hvc0; do
 	if attach_console "$CONSOLE"; then
 		echo "hosted guest initramfs ready"
