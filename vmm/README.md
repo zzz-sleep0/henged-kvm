@@ -1,6 +1,6 @@
 # Hosted VMM 与 VirtIO 设备
 
-支持可信 ARM64 EL1 单 Guest、单 vCPU。CPU0 工作线程保存执行现场。Android 拥有物理中断、定时器和调度权。Guest 与宿主共享 EL1，错误的 Guest 可以使手机失去响应。只在已验证的测试宿主上使用配对的 KO、Guest 和根文件系统。
+支持可信 ARM64 EL1 单 Guest、1–8 个 vCPU。各 vCPU 工作线程保存执行现场。Android 拥有物理中断、定时器和调度权。Guest 与宿主共享 EL1，错误的 Guest 可以使手机失去响应。只在已验证的测试宿主上使用配对的 KO、Guest 和根文件系统。
 
 ## Termux
 
@@ -27,17 +27,19 @@ reset 异步接受，在同一 VMM 内重新加载内存。stop 终止 Guest 并
 
 在 ARM64 Linux 上执行 make -B -C vmm LDFLAGS=-static check。按 docs/LOCAL-KO-BUILD.md 为当前补丁集的 GitHub Actions Guest 生成配套 KO。验证固件摘要后，依次拼接 Image、System.map 和 guest.dtb 生成 input。Android 脚本使用 root 私有的 /data/local/tmp/hl/machine 目录和上级的 rootfs.squashfs。machine 下放 hosted、input、hosted_guest.ko、kernel 和 checksums。kernel 记录已验证的宿主 uname -r，checksums 覆盖前三个文件及 ../rootfs.squashfs。使用脚本前确保 hosted 可执行。
 
-也可以先加载配套 KO，从 sysfs 上传并 stage 固件，再执行 ./hosted machine /path/to/rootfs.squashfs。VMM 完成 populate 和 linux boot dry 后，使用控制序列号提交运行请求。标准输入输出连接 hvc0。独立的 ./hosted status、stop、reset 仍可用。
+加载配套 KO 后可直接执行 `./hosted run --firmware input --disk ../rootfs.squashfs --cpus 3 --pin 6,2,4`。标准输入输出连接 hvc0。用 `./hosted --help` 查看命令。默认 512 MiB、8 核、只读盘、无网卡。
+
+`sh m start` 同样接受 `--memory MiB`、`--cpus N` 和 `--pin LIST`。只指定列表时按列表长度启动，只指定核数时从宿主 CPU 0 顺序分配。列表按 vCPU 编号排列，要求宿主核在线且互不重复。客体通过 maxcpus 限制启动核数，设备树仍描述八个可能的 CPU。运行中不支持改绑或热插拔。
 
 ## 运行边界
 
-参考 Linux 6.1 virt/kvm/kvm_main.c 的 vCPU 文件、KVM_RUN 用户态退出及阻塞唤醒流程。当前 VM 的生命周期仍由模块管理。/dev/hosted-vcpu 是单实例独占的 misc 设备，采用 poll、read、write，帧格式见 abi/hosted-io.h。不兼容 KVM ioctl。VirtIO 配置请求等待期间，工作线程保留切换栈，不支持跨线程恢复或迁移。
+参考 Linux 6.1 virt/kvm/kvm_main.c 的 vCPU 文件、KVM_RUN 用户态退出及阻塞唤醒流程。当前 VM 的生命周期仍由模块管理。/dev/hkvm 是单实例独占的 misc 设备，采用 poll、read、write，帧格式见 abi/hosted-io.h。不兼容 KVM ioctl。VirtIO 配置请求等待期间，工作线程保留切换栈，不支持跨线程恢复或迁移。
 
 - HIO_RUN 只接受刚通过启动预演的 VM 和匹配的控制序列。每次打开只能启动一次。磁盘容量由 VMM 通过 VirtIO 配置提供。
-- 设备帧使用 HIO_VERSION 2，sysfs 管理命令仍用 v1。KO 和 VMM 须同步更新。HIO_VIO_EXIT 和 HIO_VIO_REPLY 传递配置操作及结果。队列通知走 eventfd，VMM 通过 HVI_READ 和 HVI_WRITE 访问客体物理内存，通过 HIO_VIO_IRQ 请求中断。
+- 设备帧使用 HIO_VERSION 2，管理命令使用 HKVM_COMMAND。KO 和 VMM 须同步更新。HIO_VIO_EXIT 和 HIO_VIO_REPLY 传递配置操作及结果。队列通知走 eventfd，VMM 通过 HVI_READ 和 HVI_WRITE 访问客体物理内存，通过 HIO_VIO_IRQ 请求中断。
 - 同时最多一个请求。工作线程仅在可调度的宿主上下文等待，应答、控制请求或 5 秒超时结束等待。停止和重置先处理退出，超时作为设备失败返回 Guest。最后一个 VMM 文件引用关闭会请求停止。无法保证收回不再执行 hostcall 或 IRQ 交接的 CPU。
 - HIO_TX 和 HIO_RX 使用 64 KiB 输出队列及 4 KiB 输入队列。输出拥塞允许丢弃并在结束时报告，输入空间不足时返回 EAGAIN。接收队列有新数据时唤醒空闲 vCPU。IDLE 或 EVENT_POLL 返回 HOSTED_EVENT_CONSOLE_RX，Guest 唤醒 khvcd。字节通过 Guest ABI 38 非阻塞读取，0 表示队列空，1 到 256 表示一个字节加一。诊断 ledger 不记录输入字节。VMM 的标准输出应持续可写，输出阻塞时读盘也可能延迟。
-- 终止时可继续读剩余输出，然后 poll 返回 HUP。管理状态和退出原因通过 sysfs 读取。一次运行后先释放并重新 stage，或卸载再加载。
+- 终止时可继续读剩余输出，然后 poll 返回 HUP。管理状态和退出原因通过 HKVM_STATUS 读取。一次运行后先释放并重新 stage，或卸载再加载。
 
 ## 验证
 
@@ -50,21 +52,21 @@ make check 在 vmm 目录下运行无设备测试。test-virtio-device.c 在专�
 
 执行 `make -B -C vmm SLIRP=1 LDFLAGS=-static check` 编译带网络的 VMM。需要 ARM64 libslirp 4.7、glib-2.0 和 pcre2-8 的开发头文件及静态库。默认构建不依赖这些库。网络测试覆盖帧长度、ARP 和重置后的代次检查。
 
-使用配套的 Guest、KO 和 VMM。启动前在 Android 的 hl 目录执行以下命令，选择 DHCP 下发的 IPv4 DNS 服务器。示例使用公共 DNS，按当地网络情况选择可达的地址。删除 machine/net.dns 且不设置 HOSTED_DNS 即可在下次启动关闭网卡。
+使用配套的 Guest、KO 和 VMM。启动前在 Android 的 hl 目录执行以下命令，选择 DHCP 下发的 IPv4 DNS 服务器。示例使用公共 DNS，按当地网络情况选择可达的地址。删除 machine/net.dns  即可在下次启动关闭网卡。
 
     echo 223.5.5.5 >machine/net.dns
     sh m start
     sh m console
 
-也可以直接执行 `HOSTED_DNS=223.5.5.5 ./hosted machine IMAGE`。VMM 在 RUN 前提交 HIO_VIO_ATTACH。无网络后端时 Guest 不注册网卡。已有 Arch 镜像由 systemd-networkd 管理 eth0，DHCP 分配 10.0.2.15/24，网关为 10.0.2.2。使用 `ip route`、`getent ahostsv4 mirror.archlinuxarm.org` 和 `pacman -S fastfetch` 检查路由、解析和包下载。使用临时 overlay 时重启会丢失安装结果。
+也可以直接执行 `./hosted run --firmware input --dns 223.5.5.5 --disk IMAGE`。VMM 在 RUN 前提交 HIO_VIO_ATTACH。无网络后端时 Guest 不注册网卡。已有 Arch 镜像由 systemd-networkd 管理 eth0，DHCP 分配 10.0.2.15/24，网关为 10.0.2.2。使用 `ip route`、`getent ahostsv4 mirror.archlinuxarm.org` 和 `pacman -S fastfetch` 检查路由、解析和包下载。使用临时 overlay 时重启会丢失安装结果。
 
 Guest 使用 virtio-net 的 RX 和 TX 队列。VMM 直接在队列和 libslirp 之间转发以太帧，MTU 为 1500。重置时设备代次改变，VMM 重建 libslirp 实例。VMM 只启用 IPv4 出站用户态网络，关闭宿主回环映射，不创建 TAP 或端口转发。DNS 查询发给指定服务器。网络使用 VMM 进程的联网权限，当前平台只运行可信 Guest。
 
 ## Hosted VirtIO
 
-使用包含补丁 0036 的 Guest 和配套 KO。磁盘通过 Linux virtio-blk 驱动注册为 /dev/vda。设置 HOSTED_DNS 并使用 SLIRP=1 构建时，网卡同时使用 virtio-net。默认的 SquashFS 仍使用临时 overlay，关机后丢失写入。
+使用包含补丁 0036 的 Guest 和配套 KO。磁盘通过 Linux virtio-blk 驱动注册为 /dev/vda。指定 --dns 并使用 SLIRP=1 构建时，网卡同时使用 virtio-net。默认的 SquashFS 仍使用临时 overlay，关机后丢失写入。
 
-    HOSTED_DNS=223.5.5.5 ./hosted machine IMAGE
+    ./hosted run --firmware input --dns 223.5.5.5 --disk IMAGE
 
 磁盘和网卡固定使用 VirtIO。通过 machine/vmm.log 查看设备代次、协商特性和退出时完成的请求数。Guest 内可检查 /sys/bus/virtio/devices 和 /sys/class/net/eth0/device/driver。
 
@@ -80,4 +82,4 @@ Guest 使用 virtio-net 的 RX 和 TX 队列。VMM 直接在队列和 libslirp �
 
 关机后将镜像放到 Android 的 `/data/local/tmp/hl/rootfs.ext4`，权限设为 0600。在 hl 目录执行 `touch machine/persistent` 启用，然后正常 `sh m start`。启动后用 `findmnt /` 确认根盘是可写的 ext4。可写镜像不加入静态 checksums。保留原有 rootfs.squashfs，关机后移除 persistent 标记即可切回只读盘，ext4 文件仍保留。仅在 Guest 关机且 VMM 退出后复制或检查可写镜像。
 
-直接启动 VMM 时执行 `HOSTED_DISK_RW=1 ./hosted machine /path/to/rootfs.ext4`。
+直接启动 VMM 时执行 `./hosted run --firmware input --writable --disk /path/to/rootfs.ext4`。

@@ -5,7 +5,7 @@
 #include "hosted-virtio.h"
 
 /* ARM64 native byte order, one complete frame per read/write. */
-#define HIO_DEVICE "/dev/hosted-vcpu"
+#define HIO_DEVICE "/dev/hkvm"
 #define HIO_VERSION 2
 #define HIO_CONSOLE_MAX 512
 enum hosted_io_type {

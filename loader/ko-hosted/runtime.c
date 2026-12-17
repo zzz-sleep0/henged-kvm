@@ -231,7 +231,7 @@ static void hosted_sync_peers(struct hosted_vcpu *cpu, bool icache)
 	cpumask_clear(&peers);
 	for (i = 0; i < HOSTED_MAX_VCPUS; i++)
 		if (READ_ONCE(cpu->vm->vcpus[i].state) == HOSTED_VCPU_RUNNING)
-			cpumask_set_cpu(i, &peers);
+			cpumask_set_cpu(cpu->vm->vcpus[i].host_cpu, &peers);
 	preempt_disable();
 	smp_call_function_many(&peers, hosted_sync_local, icache ? cpu : NULL, true);
 	preempt_enable();
@@ -1394,8 +1394,8 @@ static int probe_prepare(struct hosted_vcpu *vcpu)
 		set_probe_detail(vcpu, hosted_runtime_missing());
 		return -ENOENT;
 	}
-	if (smp_processor_id() != vcpu->id) {
-		set_probe_detail(vcpu, "not-cpu0");
+	if (smp_processor_id() != vcpu->host_cpu) {
+		set_probe_detail(vcpu, "wrong-host-cpu");
 		return -EOPNOTSUPP;
 	}
 	if (hosted_pending_request(vcpu) != HOSTED_FORCE_NONE) {
@@ -1637,7 +1637,7 @@ static void hosted_secondary_worker(struct work_struct *work)
 	struct probe_alloc a = { .map = (void *)slot->sd->guest_arg2, .sd = slot->sd };
 	int rc;
 
-	if (smp_processor_id() != cpu->id || read_sysreg(CurrentEL) != CurrentEL_EL1 ||
+	if (smp_processor_id() != cpu->host_cpu || read_sysreg(CurrentEL) != CurrentEL_EL1 ||
 	    read_sysreg(cntfrq_el0) != cpu->arch.events.hz) {
 		hosted_abort_group(cpu);
 		return;
@@ -1655,8 +1655,8 @@ static long hosted_start_secondary(struct hosted_vcpu *cpu, struct sdata *sd,
 	unsigned int i;
 	u64 leaf;
 
-	if (cpu->id || !group || !id || id >= HOSTED_MAX_VCPUS ||
-	    entry != group->entry || id >= nr_cpu_ids || !cpu_online(id))
+	if (cpu->id || !group || !id || id >= cpu->vm->nr_vcpus ||
+	    entry != group->entry)
 		return HOSTED_EINVAL;
 	slot = &group->slots[id];
 	if (slot->started)
@@ -1670,7 +1670,7 @@ static long hosted_start_secondary(struct hosted_vcpu *cpu, struct sdata *sd,
 	slot->sd->guest_ttbr = sd->guest_ttbr;
 	slot->sd->guest_entry = entry;
 	slot->cpu->arch.events.hz = cpu->arch.events.hz;
-	slot->started = hosted_queue_secondary(id, &slot->work);
+	slot->started = hosted_queue_secondary(slot->cpu->host_cpu, &slot->work);
 	return slot->started ? HOSTED_OK : HOSTED_EBUSY;
 }
 

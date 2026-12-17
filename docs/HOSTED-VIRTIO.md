@@ -1,6 +1,6 @@
 # Hosted VirtIO transport
 
-The single-vCPU profile supports the upstream Linux virtio-blk and virtio-net
+The 1–8 vCPU profile supports the upstream Linux virtio-blk and virtio-net
 drivers on a built-in bus. The transport uses Hosted calls and software
 interrupts. It needs neither PCI nor MMIO traps. The loader, FDT, memory
 layout and Android interrupt controller stay unchanged.
@@ -25,8 +25,8 @@ The reference paths in Linux v7.4-rc5 are virt/kvm/kvm_main.c
 directly. No physical MMIO trap is required. A configuration access publishes
 one HIO_VIO_EXIT and suspends the worker until the matching HIO_VIO_REPLY.
 The VM file checks the sequence and slot before accepting a reply once.
-The VMM and KO must both use HIO_VERSION 2. The sysfs control protocol
-remains v1. HIO_RUN carries the control sequence and a zero slot. Only the
+The VMM and KO must both use HIO_VERSION 2. Management and device I/O share
+/dev/hkvm. HIO_RUN carries the control sequence and a zero slot. Only the
 VMM knows the image capacity. The KO exposes no root disk upload endpoint.
 
 Reset disables DMA, invalidates the generation and clears pending interrupts

@@ -78,7 +78,8 @@ static inline void take_upload(struct preflight_state *s, struct guest_files *pe
 	struct guest_upload *u = s->incoming;
 
 	if (u) {
-		fput(u->writer);
+		if (u->writer)
+			fput(u->writer);
 		u->writer = NULL;
 		pending->upload = u;
 		s->incoming = NULL;
@@ -125,7 +126,7 @@ static inline bool running_guest(const struct preflight_state *s)
 	       s->vm->vcpus[0].request == HOSTED_FORCE_NONE;
 }
 
-/* Called after control_prefix has validated the sysfs buffer. */
+/* Called after control_prefix has validated the management command. */
 static inline int submit(struct preflight_state *s, const char *buf,
 			 int (*enqueue)(void))
 {

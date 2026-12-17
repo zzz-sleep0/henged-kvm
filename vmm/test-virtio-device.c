@@ -17,10 +17,10 @@
 
 static void status(char s[4096])
 {
-	FILE *f = fopen(HOSTED_SYSFS_PATH "/status", "r");
+	int fd = open(HIO_DEVICE, O_RDONLY);
 
-	assert(f && fgets(s, 4096, f));
-	fclose(f);
+	assert(fd >= 0 && !ioctl(fd, HKVM_STATUS, s));
+	close(fd);
 }
 
 static struct hvi_dma wait_ready(struct vio_bus *bus)
@@ -107,8 +107,14 @@ int main(void)
 	assert(ioctl(fd, HVI_READ, &test) == -1 && errno == ERANGE);
 	test.gpa = UINT64_MAX - 4095;
 	assert(ioctl(fd, HVI_READ, &test) == -1 && errno == ERANGE);
-	control = open(HOSTED_SYSFS_PATH "/control", O_WRONLY);
-	assert(control >= 0 && write(control, "reset", 5) == 5);
+	struct hkvm_command cmd = {};
+	unsigned long long seq;
+
+	status(s);
+	assert(sscanf(strstr(s, " seq="), " seq=%llu", &seq) == 1);
+	snprintf(cmd.text, sizeof(cmd.text), HOSTED_CONTROL_PREFIX "%llu reset", seq);
+	control = open(HIO_DEVICE, O_WRONLY);
+	assert(control >= 0 && !ioctl(control, HKVM_COMMAND, &cmd));
 	close(control);
 	fresh = wait_ready(&bus);
 	assert(fresh.generation > old.generation);

@@ -8,7 +8,7 @@ Hosted Linux 可以在不依赖 EL2 的 Android ARM64 宿主上运行一个独�
 
 ## 当前能力
 
-本实验分支运行一个八 vCPU 客体，需要宿主 CPU 0–7 在线。登录客体后执行 `cat /sys/devices/system/cpu/online`，预期输出 `0-7`。以下持久化和网络测试来自单 vCPU 版本。
+本实验分支支持单客体、1–8 个 vCPU。默认使用宿主 CPU 0–7。用 `sh m start --cpus 3 --pin 6,2,4` 将 vCPU 0、1、2 分别绑定到在线宿主核 6、2、4。客体内 `cat /sys/devices/system/cpu/online` 应显示 `0-2`。目前仅支持启动时一对一绑核。
 
 真机测试中，Arch Linux ARM 已在 Android ARM64 宿主上启动到 systemd 登录界面，可通过 `hvc0` 交互。已验证文件在冷启动后仍然存在，DHCP 和 DNS 可用，能用 pacman 安装 `fastfetch`。
 
@@ -18,7 +18,13 @@ Hosted Linux 可以在不依赖 EL2 的 Android ARM64 宿主上运行一个独�
 | [宿主内核模块](loader/ko-hosted/) | 管理 VM 和 vCPU 生命周期、客体内存、CPU 上下文、虚拟时间、中断交接和设备通知。 |
 | [用户态 VMM](vmm/) | 处理 VirtIO 配置、队列和磁盘镜像读写，可通过 libslirp 提供 IPv4 网络。 |
 
-项目借鉴 KVM 的职责划分，使用自有接口。sysfs 控制协议为 **v1**，`/dev/hosted-vcpu` 上的[设备协议](abi/hosted-io.h)为 **v2**。请配套更新客体内核、KO 和 VMM。两种磁盘模式均使用 VirtIO，旧的私有磁盘和网络通道已移除。
+通过单一设备 `/dev/hkvm` 提供[管理 ioctl](abi/hosted-uapi.h) 和[设备帧](abi/hosted-io.h)。请配套更新 KO、Guest、VMM 和脚本。
+
+CI 产物 `hosted-vmm-arm64` 包含静态二进制和可选脚本。加载配套 KO 后可从 machine 目录直接运行
+
+```sh
+./hosted run --firmware input --disk ../rootfs.squashfs --cpus 3 --pin 6,2,4
+```
 
 ## 在已部署的 Android 设备上运行
 
@@ -51,7 +57,7 @@ vmm/make-ext4-root rootfs.squashfs rootfs.ext4 4096
 
 客体关机后，将新镜像放到手机上的上述目录，权限设为 `0600`，并在该目录执行 `touch machine/persistent`。启动脚本仍会校验原始 SquashFS 文件，请保留它。转换只读取原始镜像，内存写入层里的临时改动不会迁移。启动后可在客体内执行 `findmnt /` 确认根盘挂载方式。
 
-需要网络时，使用 `SLIRP=1` 构建 VMM，启动前将一个可达的 IPv4 DNS 服务器地址写入 `machine/net.dns`。客体通过 DHCP 获取地址、路由和 DNS。若要关闭网卡，移除该文件并取消设置 `HOSTED_DNS`。
+需要网络时，使用 `SLIRP=1` 构建 VMM，启动前将一个可达的 IPv4 DNS 服务器地址写入 `machine/net.dns`。客体通过 DHCP 获取地址、路由和 DNS。若要关闭网卡，移除该文件。
 
 ## 构建与验证
 

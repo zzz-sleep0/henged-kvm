@@ -10,6 +10,7 @@ on:
       - 'scripts/**'
       - 'tools/**'
       - 'loader/ko-hosted/**'
+      - 'vmm/**'
       - '.github/workflows/build.yml'
   workflow_dispatch:
 
@@ -21,6 +22,29 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  vmm:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build and test the standalone ARM64 VMM
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential libslirp-dev libglib2.0-dev libpcre2-dev
+          make -C vmm SLIRP=1 LDFLAGS=-static check
+          vmm/hosted --help
+          tar -czf hosted-vmm-arm64.tar.gz -C vmm hosted -C android m
+          sha256sum hosted-vmm-arm64.tar.gz > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hosted-vmm-arm64
+          if-no-files-found: error
+          path: |
+            hosted-vmm-arm64.tar.gz
+            SHA256SUMS
+
   guest:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 360

@@ -73,7 +73,7 @@ enum hosted_vcpu_state {
 #define HOSTED_MAX_VCPUS 8
 
 struct hosted_vcpu {
-	unsigned int id;
+	unsigned int id, host_cpu;
 	unsigned long pending_ipis;
 	struct hosted_vm *vm;
 	enum hosted_vcpu_state state;
@@ -111,6 +111,7 @@ struct hosted_vm {
 	struct hosted_io *io;
 	struct hosted_smp *smp;
 	struct guest_files files;
+	unsigned int nr_vcpus;
 	struct hosted_vcpu vcpus[HOSTED_MAX_VCPUS];
 	struct hosted_vhw vhw;
 };
@@ -123,6 +124,7 @@ static inline void hosted_init_vcpus(struct hosted_vm *vm)
 	for (id = 0; id < HOSTED_MAX_VCPUS; id++) {
 		struct hosted_vcpu *vcpu = &vm->vcpus[id];
 
+		vcpu->host_cpu = id;
 		vcpu->id = id;
 		vcpu->vm = vm;
 #ifdef __KERNEL__

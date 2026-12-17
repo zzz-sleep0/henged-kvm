@@ -42,6 +42,11 @@ static int io_open(struct inode *inode, struct file *file)
 	struct hosted_io *io = &backend;
 	int rc = 0;
 
+	/* Management opens never attach to the vCPU or reset its queues. */
+	if ((file->f_flags & O_ACCMODE) != O_RDWR) {
+		file->private_data = NULL;
+		return 0;
+	}
 	mutex_lock(&io->lock);
 	if (io->opened || io->live) {
 		rc = -EBUSY;
@@ -62,6 +67,8 @@ static int io_release(struct inode *inode, struct file *file)
 {
 	struct hosted_io *io = file->private_data;
 
+	if (!io)
+		return 0;
 	hosted_io_detach(io);
 	mutex_lock(&io->lock);
 	io->opened = false;
@@ -144,6 +151,8 @@ static __poll_t io_poll(struct file *file, poll_table *wait)
 	struct hosted_io *io = file->private_data;
 	__poll_t mask = 0;
 
+	if (!io)
+		return EPOLLERR;
 	poll_wait(file, &io->poll, wait);
 	mutex_lock(&io->lock);
 	if (io->phase == IO_READY || !kfifo_is_empty(&io->tx))
@@ -163,6 +172,8 @@ static ssize_t io_read(struct file *file, char __user *buf, size_t count, loff_t
 	} msg = { .h.version = HIO_VERSION };
 	ssize_t rc;
 
+	if (!io)
+		return -EBADF;
 	if (count < sizeof(msg.h) + HIO_CONSOLE_MAX)
 		return -EMSGSIZE;
 	mutex_lock(&io->lock);
@@ -204,6 +215,8 @@ static ssize_t io_write(struct file *file, const char __user *buf, size_t count,
 	void *payload = NULL;
 	ssize_t rc = count;
 
+	if (!io)
+		return -EBADF;
 	if (count < sizeof(h) || count > sizeof(h) + HIO_CONSOLE_MAX)
 		return -EMSGSIZE;
 	if (copy_from_user(&h, buf, sizeof(h)))
@@ -336,7 +349,9 @@ static long io_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	int rc;
 
 	if (cmd != HVI_READ && cmd != HVI_WRITE)
-		return -ENOTTY;
+		return hosted_manage(file, cmd, (void __user *)arg);
+	if (!io)
+		return -EBADF;
 	if (copy_from_user(&dma, (void __user *)arg, sizeof(dma)))
 		return -EFAULT;
 	if (!dma.len || dma.len > HVI_PAGE)
@@ -372,10 +387,15 @@ static const struct file_operations io_ops = {
 
 static struct miscdevice io_device = {
 	.minor = MISC_DYNAMIC_MINOR,
-	.name = "hosted-vcpu",
+	.name = "hkvm",
 	.fops = &io_ops,
 	.mode = 0600,
 };
+
+struct device *hosted_device(void)
+{
+	return io_device.this_device;
+}
 
 int hosted_io_register(struct hosted_vm *vm)
 {

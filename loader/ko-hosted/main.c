@@ -5,6 +5,7 @@
 #include <linux/cpu.h>
 #include <linux/device.h>
 #include <linux/file.h>
+#include <linux/uaccess.h>
 #include <linux/firmware.h>
 #include <linux/mm.h>
 #include <linux/module.h>
@@ -33,16 +34,16 @@ static void set_diagnostic(const char *stage, const char *file, const char *deta
 #include "populate.h"
 
 static unsigned int ram_mib = GUEST_MIN_MIB;
-module_param(ram_mib, uint, 0400);
+module_param(ram_mib, uint, 0);
 MODULE_PARM_DESC(ram_mib, "Total guest MiB for populate, including 128 MiB of bootstrap space");
 unsigned int hosted_boot_checkpoint;
-module_param_named(checkpoint, hosted_boot_checkpoint, uint, 0644);
+module_param_named(checkpoint, hosted_boot_checkpoint, uint, 0);
 MODULE_PARM_DESC(checkpoint, "Stop at this guest trace id or initcall stage (0 disables)");
 unsigned int hosted_guest_spin;
-module_param_named(guest_spin, hosted_guest_spin, uint, 0644);
+module_param_named(guest_spin, hosted_guest_spin, uint, 0);
 MODULE_PARM_DESC(guest_spin, "Return HOSTED_EVENT_SPIN from TRACE 1 for a no-hostcall stop test");
 unsigned int hosted_guest_vhw;
-module_param_named(guest_vhw, hosted_guest_vhw, uint, 0644);
+module_param_named(guest_vhw, hosted_guest_vhw, uint, 0);
 MODULE_PARM_DESC(guest_vhw, "Return HOSTED_EVENT_VHW from TRACE 1 for the guest-visible vhw query test");
 static_assert(sizeof(struct hosted_ledger_rec) == 56);
 static_assert(sizeof(struct hosted_ledger_hdr) == 32);
@@ -57,7 +58,7 @@ static_assert(ARRAY_SIZE(files) == GUEST_FILE_COUNT);
 
 static const char * const phases[] = { "idle", "queued", "running", "stopping", "done", "uploading" };
 static size_t upload_size;
-static struct device *host;
+
 static struct workqueue_struct *worker;
 static DEFINE_MUTEX(lock);
 static struct hosted_vm vm;
@@ -171,8 +172,8 @@ static int check_host(void)
 	int rc = -EOPNOTSUPP;
 
 	preempt_disable();
-	if (smp_processor_id() != 0) {
-		reason = "worker-not-cpu0";
+	if (smp_processor_id() != vm.vcpus[0].host_cpu) {
+		reason = "wrong-host-cpu";
 		goto out;
 	}
 	if (read_sysreg(CurrentEL) != CurrentEL_EL1) {
@@ -346,7 +347,7 @@ static int verify_file(const struct guest_file *file, const struct firmware *upl
 	int rc;
 
 	if (!uploaded) {
-		rc = request_firmware_direct(&fw, file->name, host);
+		rc = request_firmware_direct(&fw, file->name, hosted_device());
 		if (rc) {
 			set_diagnostic(source, file->name, "request-failed");
 			return rc;
@@ -445,8 +446,13 @@ static void preflight(struct work_struct *work)
 
 		for (;;) {
 			if (boot) {
+				unsigned char count = '0' + vm.nr_vcpus;
+
 				rc = guest_seed_boot(&vm.files, HOSTED_DTB_REG_OFFSET,
 						     HOSTED_DTB_SEED_OFFSET);
+				if (!rc)
+					rc = guest_copy(&vm.files.ram, GUEST_DTB_OFF +
+							HOSTED_DTB_CPUS_OFFSET, &count, 1);
 				if (rc) {
 					set_diagnostic("linux-boot", "guest.dtb", "seed-failed");
 					break;
@@ -510,17 +516,17 @@ done:
 		strscpy(state.detail, "ok", sizeof(state.detail));
 	}
 	if (state.rc)
-		dev_err(host, "op=%s failed rc=%d stage=%s file=%s detail=%s\n",
+		dev_err(hosted_device(), "op=%s failed rc=%d stage=%s file=%s detail=%s\n",
 			operations[state.op], state.rc, state.stage, state.file, state.detail);
 	else
-		dev_info(host, "op=%s complete verified=%u staged=%u ram_pages=%u\n",
+		dev_info(hosted_device(), "op=%s complete verified=%u staged=%u ram_pages=%u\n",
 			 operations[state.op], state.verified, !!vm.files.refs[0],
 			 vm.files.ram.count);
 	mutex_unlock(&lock);
 }
 static DECLARE_WORK(request, preflight);
 
-static ssize_t status_show(struct device *dev, struct device_attribute *attr, char *buf)
+static ssize_t format_status(char *buf)
 {
 	const struct hosted_map *ram = &vm.files.ram;
 	ssize_t n;
@@ -528,8 +534,13 @@ static ssize_t status_show(struct device *dev, struct device_attribute *attr, ch
 	mutex_lock(&lock);
 	{
 		const struct hosted_symbol_state *syms = hosted_symbols_state();
+		unsigned int running = 0;
 
-		n = sysfs_emit(buf, "mode=preflight state=%s op=%s rc=%d verified=%u staged=%u "
+		for (unsigned int i = 0; i < vm.nr_vcpus; i++)
+			if (vm.vcpus[i].state == HOSTED_VCPU_RUNNING)
+				running |= BIT(i);
+
+		n = scnprintf(buf, sizeof(struct hkvm_status), "mode=preflight state=%s op=%s rc=%d verified=%u staged=%u "
 			       "ram_mib=%llu pages_4k=%u index_bytes=%zu "
 			       "received=%zu expected=%zu stage=%s file=%s detail=%s "
 			       "sym_ready=%u sym_layout=%d sym_count=%u sym_fail=%d "
@@ -540,7 +551,7 @@ static ssize_t status_show(struct device *dev, struct device_attribute *attr, ch
 			       "last_fp_saved=%u "
 			       "hosted_uapi=" HOSTED_UAPI_VERSION " seq=%llu vm=%s vcpu=%s "
 			       "runs=%llu exit_reason=%s "
-			       "io=%s\n",
+			       "io=%s",
 			       phases[state.phase], operations[state.op], state.rc, state.verified,
 			       !!vm.files.refs[0], ram->count * HOSTED_PAGE_SIZE >> 20,
 			       ram->count,
@@ -566,26 +577,31 @@ static ssize_t status_show(struct device *dev, struct device_attribute *attr, ch
 			       vcpu_states[vm.vcpus[0].state],
 			       vm.vcpus[0].runs, exit_names[vm.vcpus[0].exit_reason],
 			       vm.io ? "vmm" : "none");
+		n += scnprintf(buf + n, 4096 - n, " cpus=%u pin=", vm.nr_vcpus);
+		for (unsigned int i = 0; i < vm.nr_vcpus; i++)
+			n += scnprintf(buf + n, 4096 - n, "%s%u", i ? "," : "",
+				       vm.vcpus[i].host_cpu);
+		n += scnprintf(buf + n, 4096 - n, " running_mask=%#x\n", running);
 	}
 	mutex_unlock(&lock);
 	return n;
 }
-static DEVICE_ATTR_ADMIN_RO(status);
+
 
 static int enqueue_preflight(void)
 {
 	int rc = 0;
 
 	cpus_read_lock();
-	if (!cpu_online(0))
+	if (!cpu_online(vm.vcpus[0].host_cpu))
 		rc = -ENODEV;
-	else if (!queue_work_on(0, worker, &request))
+	else if (!queue_work_on(vm.vcpus[0].host_cpu, worker, &request))
 		rc = -EBUSY;
 	cpus_read_unlock();
 	return rc;
 }
 
-/* Publish transport and queue entry under the same lock as sysfs. */
+/* Publish transport and queue entry under the control mutex. */
 int hosted_io_start(struct hosted_io *io, u64 seq)
 {
 	int rc;
@@ -622,15 +638,32 @@ void hosted_io_detach(struct hosted_io *io)
 	mutex_unlock(&lock);
 }
 
-static ssize_t control_store(struct device *dev, struct device_attribute *attr,
-			     const char *buf, size_t count)
+static int manage_command(const char *buf, size_t count, bool owner)
 {
+	static const char * const allowed[] = {
+		"stop", "reset", "release",
+		"check", "run", "irq run", "stage", "populate",
+		"linux run", "linux boot dry",
+	};
+	const char *cmd = buf;
+	size_t len = count;
+	unsigned int i;
 	int rc;
 
 	mutex_lock(&lock);
+	rc = control_prefix(&state, &cmd, &len);
+	if (rc)
+		goto out;
+	for (i = 0; i < ARRAY_SIZE(allowed); i++)
+		if (len == strlen(allowed[i]) && !memcmp(cmd, allowed[i], len))
+			break;
+	if (i == ARRAY_SIZE(allowed) || (!owner && i >= 3)) {
+		rc = -EPERM;
+		goto out;
+	}
 	rc = control_write(&state, buf, count, force_command, enqueue_preflight);
 	if (rc) {
-		dev_err(host, "control rejected rc=%d bytes=%zu\n", rc, count);
+		dev_err(hosted_device(), "control rejected rc=%d bytes=%zu\n", rc, count);
 	} else if (state.phase == QUEUED) {
 		strscpy(state.stage, "queued", sizeof(state.stage));
 		strscpy(state.file, "-", sizeof(state.file));
@@ -648,48 +681,121 @@ static ssize_t control_store(struct device *dev, struct device_attribute *attr,
 		strscpy(state.file, "-", sizeof(state.file));
 		strscpy(state.detail, "complete", sizeof(state.detail));
 	}
+out:
 	mutex_unlock(&lock);
-	if (rc)
-		return rc;
-	return count;
+	return rc;
 }
-static DEVICE_ATTR_WO(control);
 
-/* Leave i_size at zero so sysfs cannot silently truncate a write at EOF. */
-static ssize_t upload_write(struct file *writer, struct kobject *kobj,
-			    struct bin_attribute *attr, char *buf, loff_t pos, size_t count)
+/* Publish a complete immutable upload or nothing. No file reference may
+ * remain on the upload: this misc fd itself pins the module. */
+static int manage_image(struct file *file, const struct hkvm_image *image)
 {
+	void *data;
 	int rc;
 
+	if (image->size != upload_size)
+		return -EMSGSIZE;
+	data = vmalloc(upload_size);
+	if (!data)
+		return -ENOMEM;
+	if (copy_from_user(data, u64_to_user_ptr(image->address), upload_size)) {
+		vfree(data);
+		return -EFAULT;
+	}
 	mutex_lock(&lock);
-	rc = upload_chunk(&state, writer, files, upload_size, buf, pos, count);
-	if (!rc && (!pos || state.incoming->received == upload_size)) {
+	rc = image->seq != state.sequence ? -ESTALE :
+		upload_chunk(&state, file, files, upload_size, data, 0, upload_size);
+	if (!rc) {
+		fput(state.incoming->writer);
+		state.incoming->writer = NULL;
 		strscpy(state.stage, "upload", sizeof(state.stage));
-		strscpy(state.file, "-", sizeof(state.file));
-		strscpy(state.detail, state.incoming->received == upload_size ?
-			"ready-for-verification" : "receiving", sizeof(state.detail));
+		strscpy(state.detail, "ready-for-verification", sizeof(state.detail));
 	}
 	mutex_unlock(&lock);
-	if (rc)
-		return rc;
-	return count;
+	vfree(data);
+	return rc;
 }
-static BIN_ATTR_WO(upload, 0);
 
-static struct bin_attribute *hosted_bin_attrs[] = {
-	&bin_attr_upload,
-	NULL,
-};
+static int manage_config(const struct hkvm_config *cfg)
+{
+	unsigned int i, j;
+	int rc = 0;
 
-static struct attribute *hosted_attrs[] = {
-	&dev_attr_status.attr,
-	&dev_attr_control.attr,
-	NULL,
-};
-static const struct attribute_group hosted_group = {
-	.attrs = hosted_attrs,
-	.bin_attrs = hosted_bin_attrs,
-};
+	static_assert(HKVM_MAX_CPUS == HOSTED_MAX_VCPUS);
+	if (!cfg->count || cfg->count > HOSTED_MAX_VCPUS ||
+	    cfg->ram_mib < GUEST_MIN_MIB || cfg->ram_mib > GUEST_MAX_MIB)
+		return -EINVAL;
+	mutex_lock(&lock);
+	if (state.sequence != cfg->seq)
+		rc = -ESTALE;
+	else if ((state.phase != IDLE && state.phase != DONE) ||
+		 hosted_vm_state(&vm) != HOSTED_VM_EMPTY || state.closing)
+		rc = -EBUSY;
+	cpus_read_lock();
+	for (i = 0; !rc && i < cfg->count; i++) {
+		unsigned int cpu = cfg->host_cpu[i];
+
+		if (cpu >= nr_cpu_ids || !cpu_online(cpu))
+			rc = -ENODEV;
+		for (j = 0; j < i; j++)
+			if (cfg->host_cpu[j] == cpu)
+				rc = -EINVAL;
+	}
+	if (!rc) {
+		for (i = 0; i < cfg->count; i++)
+			vm.vcpus[i].host_cpu = cfg->host_cpu[i];
+		vm.nr_vcpus = cfg->count;
+		ram_mib = cfg->ram_mib;
+		state.sequence++;
+	}
+	cpus_read_unlock();
+	mutex_unlock(&lock);
+	return rc;
+}
+
+long hosted_manage(struct file *file, unsigned int cmd, void __user *arg)
+{
+	struct hkvm_command request;
+	struct hkvm_status *status;
+	struct hkvm_image image;
+	struct hkvm_config cfg;
+	size_t n;
+	int rc;
+
+	if (cmd == HKVM_STATUS) {
+		status = kzalloc(sizeof(*status), GFP_KERNEL);
+		if (!status)
+			return -ENOMEM;
+		format_status(status->text);
+		rc = copy_to_user(arg, status, sizeof(*status)) ? -EFAULT : 0;
+		kfree(status);
+		return rc;
+	}
+	if (!(file->f_mode & FMODE_WRITE))
+		return -EBADF;
+	if (cmd == HKVM_COMMAND) {
+		if (copy_from_user(&request, arg, sizeof(request)))
+			return -EFAULT;
+		n = strnlen(request.text, sizeof(request.text));
+		if (n == sizeof(request.text) || strncmp(request.text, HOSTED_CONTROL_PREFIX,
+						       sizeof(HOSTED_CONTROL_PREFIX) - 1))
+			return -EINVAL;
+		return manage_command(request.text, n, !!file->private_data);
+	}
+	if (!file->private_data)
+		return -EBADF;
+	if (cmd == HKVM_IMAGE) {
+		if (copy_from_user(&image, arg, sizeof(image)))
+			return -EFAULT;
+		return manage_image(file, &image);
+	}
+	if (cmd == HKVM_CONFIG) {
+		if (copy_from_user(&cfg, arg, sizeof(cfg)))
+			return -EFAULT;
+		return manage_config(&cfg);
+	}
+	return -ENOTTY;
+}
 
 static int __init hosted_init(void)
 {
@@ -703,30 +809,19 @@ static int __init hosted_init(void)
 	upload_size = files[GUEST_IMAGE].size + files[GUEST_SYMBOLS].size + files[GUEST_DTB].size;
 	if (ram_mib < GUEST_MIN_MIB || ram_mib > GUEST_MAX_MIB)
 		return -EINVAL;
-	if (!IS_ENABLED(CONFIG_SYSFS) || !IS_ENABLED(CONFIG_FW_LOADER))
+	if (!IS_ENABLED(CONFIG_FW_LOADER))
 		return -EOPNOTSUPP;
 	hosted_symbols_init();
 	hosted_ledger_reset();
 	hosted_init_vcpus(&vm);
+	vm.nr_vcpus = 1;
 	hosted_vhw_init(&vm.vhw);
-	host = root_device_register(KBUILD_MODNAME);
-	if (IS_ERR(host))
-		return PTR_ERR(host);
 	worker = alloc_workqueue(KBUILD_MODNAME, 0, 1);
-	if (!worker) {
-		rc = -ENOMEM;
-		goto unregister;
-	}
-	rc = sysfs_create_group(&host->kobj, &hosted_group);
-	if (!rc) {
-		rc = hosted_io_register(&vm);
-		if (!rc)
-			return 0;
-		sysfs_remove_group(&host->kobj, &hosted_group);
-	}
-	destroy_workqueue(worker);
-unregister:
-	root_device_unregister(host);
+	if (!worker)
+		return -ENOMEM;
+	rc = hosted_io_register(&vm);
+	if (rc)
+		destroy_workqueue(worker);
 	return rc;
 }
 
@@ -738,13 +833,10 @@ static void __exit hosted_exit(void)
 	    vm.vcpus[0].request == HOSTED_FORCE_NONE)
 		hosted_vcpu_kick(&vm.vcpus[0], HOSTED_FORCE_STOP);
 	mutex_unlock(&lock);
-	hosted_io_unregister();
-	/* Drain sysfs callbacks before flushing the private queue. */
-	sysfs_remove_group(&host->kobj, &hosted_group);
 	destroy_workqueue(worker);
+	hosted_io_unregister();
 	discard_upload(state.incoming);
 	drop_files(&vm.files);
-	root_device_unregister(host);
 }
 module_init(hosted_init);
 module_exit(hosted_exit);

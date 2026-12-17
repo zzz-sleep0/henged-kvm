@@ -14,7 +14,9 @@ check: hosted
 	@set -e; t=$$(mktemp); trap 'rm -f "$$t"' EXIT; \
 		$(CC) $(CFLAGS) -std=gnu11 -Wall -Wextra -Werror test-virtio.c net.c -Wl,--wrap=ioctl,--wrap=fdatasync $(LDFLAGS) $(LDLIBS) -o "$$t"; \
 		"$$t"
-	python3 test-manager.py ./hosted
+	@set -e; t=$$(mktemp); trap 'rm -f "$$t"' EXIT; \
+		$(CC) $(CFLAGS) -std=gnu11 -Wall -Wextra -Werror hosted.c console.c machine.c net.c virtio.c test-ioctl.c -Wl,--wrap=ioctl $(LDFLAGS) $(LDLIBS) -o "$$t"; \
+		python3 test-manager.py "$$t"
 	python3 test-console.py ./hosted
 	@set -e; t=$$(mktemp); trap 'rm -f "$$t"' EXIT; \
 		$(CC) $(CFLAGS) -std=gnu11 -Wall -Wextra -Werror test-machine.c machine.c net.c virtio.c $(LDFLAGS) $(LDLIBS) -o "$$t"; \

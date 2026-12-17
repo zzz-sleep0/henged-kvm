@@ -4,6 +4,10 @@
 
 #include "vm.h"
 #include "hosted-io.h"
+#include "hosted-uapi.h"
+
+struct device *hosted_device(void);
+long hosted_manage(struct file *file, unsigned int cmd, void __user *arg);
 
 struct hosted_io;
 int hosted_io_register(struct hosted_vm *vm);

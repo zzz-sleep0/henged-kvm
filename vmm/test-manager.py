@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Drive the native manager against a temporary sysfs stand-in."""
+"""Drive the native manager against a test-only ioctl adapter."""
 import fcntl
 import os
 from pathlib import Path
@@ -22,7 +22,7 @@ def exercise(directory, action, initial, exchanges, success=True):
     pipe.unlink(missing_ok=True)
     os.mkfifo(pipe)
     with open(pipe, "r+b", buffering=0) as channel:
-        process = subprocess.Popen([sys.argv[1], "--device", directory, action],
+        process = subprocess.Popen([Path(sys.argv[1]).resolve(), "--device", directory / "device", action], cwd=directory,
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         try:
             for expected, reply in exchanges:
@@ -44,33 +44,28 @@ def exercise(directory, action, initial, exchanges, success=True):
 
 with tempfile.TemporaryDirectory() as temp:
     d = Path(temp)
+    (d / "device").touch()
     staged = snapshot(7, "staged")
     ready = snapshot(8, "ready", op="populate")
-    dry = snapshot(9, "ready", op="linux-boot-dry")
     running = snapshot(10, "ready", "running", "linux-boot", -115, "running")
-    steps = [("v1 7 populate", ready), ("v1 8 linux boot dry", dry)]
+
     assert exercise(d, "status", running, []) == running
-    assert exercise(d, "prepare", staged, steps) == dry
-    exercise(d, "start", staged, steps + [("v1 9 linux boot", None)])
     for action in ("reset", "stop"):
         exercise(d, action, running, [(f"v1 10 {action}", None)])
         exercise(d, action, staged, [], False)
     exercise(d, "release", ready, [("v1 8 release", None)])
-    exercise(d, "release", running, [], False)
-    exercise(d, "start", snapshot(0, "empty"), [], False)
-    exercise(d, "start", ready.replace("hosted_uapi=1", "hosted_uapi=2"), [], False)
-    exercise(d, "start", ready.replace("seq=8", "seq=-1"), [], False)
-    for reply in (snapshot(9, "ready", op="linux-boot-dry", rc=-5),
-                  snapshot(10, "ready", op="linux-boot-dry"),
-                  snapshot(9, "ready", op="check")):
-        exercise(d, "start", ready, [("v1 8 linux boot dry", reply)], False)
-print("PASS manager preparation, guarded control, failed and superseded operations")
+    exercise(d, "status", ready.replace("hosted_uapi=1", "hosted_uapi=2"), [], False)
+    exercise(d, "status", ready.replace("seq=8", "seq=-1"), [], False)
+print("PASS manager status, guarded control and invalid snapshots")
 
 with tempfile.NamedTemporaryFile() as disk:
     fcntl.flock(disk, fcntl.LOCK_EX)
-    for rw in ("0", "1"):
-        result = subprocess.run([sys.argv[1], "machine", disk.name],
-                                env=dict(os.environ, HOSTED_DISK_RW=rw),
-                                capture_output=True, text=True, timeout=3)
+    run = [sys.argv[1], "run", "--firmware", "input", "--disk", disk.name]
+    for args in ([], ["--writable"], ["--cpus", "3", "--pin", "6,2,4"]):
+        result = subprocess.run(run + args, capture_output=True, text=True, timeout=3)
         assert result.returncode and "Disk image is busy" in result.stderr, result
+    for args in (["--cpus", "0"], ["--cpus", "9"], ["--pin", "1,1"],
+                 ["--pin", "1,"], ["--cpus", "2", "--pin", "1"], ["--dns", "bad"]):
+        result = subprocess.run(run + args, capture_output=True, text=True, timeout=3)
+        assert result.returncode and "Disk image is busy" not in result.stderr, result
 print("PASS read-only and writable image locking")

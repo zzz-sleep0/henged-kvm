@@ -8,7 +8,7 @@ Hosted Linux runs a separate, patched Linux kernel on an Android ARM64 host with
 
 ## What works
 
-This experimental profile runs one guest with eight vCPUs. It requires host CPUs 0–7 online. Check the guest with `cat /sys/devices/system/cpu/online` and look for `0-7`. The following persistence and network tests were performed on the single-vCPU profile.
+One guest supports 1–8 vCPUs, defaulting to host CPUs 0–7. Use `sh m start --cpus 3 --pin 6,2,4` to map vCPUs 0, 1 and 2 to online host CPUs 6, 2 and 4. Check for `0-2` with `cat /sys/devices/system/cpu/online` in the guest. Pinning is one-to-one and fixed at startup.
 
 On an Android ARM64 test device, Arch Linux ARM booted to a systemd login on `hvc0`. Tests covered a cold boot with persistent files, DHCP, DNS and installing `fastfetch` with pacman.
 
@@ -18,7 +18,13 @@ On an Android ARM64 test device, Arch Linux ARM booted to a systemd login on `hv
 | [Kernel backend](loader/ko-hosted/) | VM and vCPU lifetime, guest RAM, CPU context, virtual time, IRQ handoff and device notifications. |
 | [Userspace VMM](vmm/) | VirtIO configuration, queue processing, disk image I/O and optional IPv4 networking through libslirp. |
 
-The design borrows KVM's division of responsibilities. It uses its own interfaces. The sysfs control protocol is **v1** and the [device protocol](abi/hosted-io.h) on `/dev/hosted-vcpu` is **v2**. Update the guest, KO and VMM together. Both disk modes use VirtIO, and the private disk and network transports have been removed.
+A single device `/dev/hkvm` provides [management ioctls](abi/hosted-uapi.h) and [device frames](abi/hosted-io.h). Update the KO, guest, VMM and launcher together.
+
+The CI artifact `hosted-vmm-arm64` includes a static binary and optional launcher. With the matching module loaded, run this from the machine directory.
+
+```sh
+./hosted run --firmware input --disk ../rootfs.squashfs --cpus 3 --pin 6,2,4
+```
 
 ## Use a provisioned Android device
 
@@ -51,7 +57,7 @@ vmm/make-ext4-root rootfs.squashfs rootfs.ext4 4096
 
 With the VM off, install the new image with mode `0600` in the Android directory above and run `touch machine/persistent` there. Keep the original SquashFS file for the launcher checksum check. The conversion excludes temporary overlay changes. Verify the mounted root with `findmnt /` inside the guest.
 
-For networking, build with `SLIRP=1` and put a reachable IPv4 DNS server address in `machine/net.dns` before starting. DHCP supplies the guest address, route and DNS. Omit the file and unset `HOSTED_DNS` to run without a NIC.
+For networking, build with `SLIRP=1` and put a reachable IPv4 DNS server address in `machine/net.dns` before starting. DHCP supplies the guest address, route and DNS. Omit the file to run without a NIC.
 
 ## Build and verify
 

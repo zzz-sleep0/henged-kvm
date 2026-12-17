@@ -5,23 +5,10 @@ PATH=/system/bin:/system/xbin
 export PATH
 umask 077
 cd /data/local/tmp/hl/machine
-S=/sys/devices/hosted_guest
+S=/dev/hkvm
 fail() { echo "$*" >&2; exit 1; }
 [ "$(id -u)" = 0 ] || fail 'Run tsu first'
-status() { cat "$S/status"; }
-step() {
-    name=$(echo "$1" | tr ' ' '-')
-    printf '%s' "$1" >"$S/control"
-    for i in $(seq 1 100); do
-        st=$(status)
-        case "$st" in
-          *"state=done op=$name rc=0 "*) return 0 ;;
-          *"state=done op=$name "*) return 1 ;;
-        esac
-        sleep 0.2
-    done
-    return 1
-}
+status() { ./hosted status; }
 stop_vm() {
     [ -d /sys/module/hosted_guest ] || { echo 'Guest off'; return 0; }
     [ -f owner ] || fail 'Different backend loaded'
@@ -34,7 +21,7 @@ stop_vm() {
                 echo 'Guest off, module unloaded'
                 return 0
             fi ;;
-          *state=queued\ *|*state=running\ *) printf stop >"$S/control" || : ;;
+          *state=queued\ *|*state=running\ *) ./hosted stop || : ;;
         esac
         sleep 0.15
     done
@@ -58,40 +45,48 @@ start)
         *) [ "$release" = "$target" ] || fail 'Check the host kernel version' ;;
     esac
     image=../rootfs.squashfs
-    export HOSTED_DISK_RW=0
+    shift
+    expect_value=no
+    for option in "$@"; do
+        if [ "$expect_value" = yes ]; then
+            case "$option" in ''|*[!0-9,]*) fail 'Expected a number or CPU list' ;; esac
+            expect_value=no
+        else
+            case "$option" in
+                --cpus|--pin|--memory) expect_value=yes ;;
+                *) fail 'Use start [--cpus N] [--pin LIST] [--memory MiB]' ;;
+            esac
+        fi
+    done
+    [ "$expect_value" = no ] || fail 'Missing option value'
+    set -- "$@" --firmware input
     if [ -f persistent ]; then
         image=../rootfs.ext4
         [ -f "$image" ] && [ -s "$image" ] && [ ! -L "$image" ] ||
             fail 'Missing persistent rootfs.ext4'
-        export HOSTED_DISK_RW=1
+        set -- "$@" --writable
     fi
     sha256sum -c checksums
     [ -p keys ] || mkfifo keys
-    insmod ./hosted_guest.ko ram_mib=512
+    insmod ./hosted_guest.ko
     : >owner
     trap stop_vm EXIT
-    step check || fail "$st"
-    step run || fail "$st"
-    step 'irq run' || fail "$st"
-    cat input >"$S/upload"
-    step stage || fail "$st"
-    for n in 1 2 3; do
-        if step populate; then break; fi
-        case "$st" in *'rc=-12 '*) [ "$n" != 3 ] || fail "$st"; sleep 2 ;; *) fail "$st" ;; esac
+    for n in $(seq 1 50); do
+        [ -c "$S" ] && break
+        sleep 0.1
     done
-    step 'linux run' || fail "$st"
-    [ -c /dev/hosted-vcpu ] || fail 'Missing /dev/hosted-vcpu'
+    [ -c "$S" ] || fail 'Missing /dev/hkvm'
     : >console
     : >vmm.log
     if [ -f net.dns ]; then
-        export HOSTED_DNS="${HOSTED_DNS-$(cat net.dns)}"
+        set -- "$@" --dns "$(cat net.dns)"
     fi
     echo "Guest disk $image"
-    nohup ./hosted machine "$image" <>keys >console 2>vmm.log &
+    nohup ./hosted run "$@" --disk "$image" <>keys >console 2>vmm.log &
     pid=$!
     echo "$pid" >pid
     echo 'Starting VMM...'
-    for n in $(seq 1 60); do
+    for n in $(seq 1 90); do
         sleep 1
         kill -0 "$pid" 2>/dev/null || { cat vmm.log; fail 'VMM exited'; }
         if grep -q 'login:' console; then
@@ -103,7 +98,7 @@ start)
     trap - EXIT
     echo 'No login yet. Inspect sh m log and sh m status'
     ;;
-status) if [ -e "$S/status" ]; then status; else echo 'Guest off'; fi ;;
+status) if [ -c "$S" ]; then status; else echo 'Guest off'; fi ;;
 stop) stop_vm ;;
 reset) [ -f owner ] || fail 'Start first'; ./hosted reset ;;
 log) tail -45 console ;;
@@ -123,5 +118,5 @@ send)
     fi
     put_line "$line"
     ;;
-*) echo 'sh m start | status | console | log | send [line] | reset | stop' ;;
+*) echo 'sh m start [--cpus N --pin LIST --memory MiB] | status | console | log | send [line] | reset | stop' ;;
 esac
