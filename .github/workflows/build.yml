@@ -215,7 +215,6 @@ jobs:
         run: |
           docker run --rm -v "$PWD:/work" -w /work --entrypoint /bin/bash "$DDK_IMAGE" -ec '
             make -C "$KDIR" M=/work/loader/ko-hosted ARCH=arm64 LLVM=1 -j"$(nproc)" modules
-            cp "$KDIR/include/config/kernel.release" metadata/include/config/
           ' 2>&1 | tee build.log
           if grep -E 'error:|warning:' build.log; then exit 1; fi
         shell: bash
