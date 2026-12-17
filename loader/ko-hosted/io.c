@@ -244,12 +244,12 @@ static ssize_t io_write(struct file *file, const char __user *buf, size_t count,
 				io->bus.enabled &= ~BIT(io->slot);
 			io->result = reply->result;
 			WRITE_ONCE(io->phase, IO_DONE);
-			wake_up(&io->vm->vcpu.wait);
+			wake_up(&io->vm->vcpus[0].wait);
 		}
 	} else if (h.type == HIO_VIO_IRQ) {
 		rc = h.len ? -EINVAL : hvi_interrupt(&io->bus, h.slot, h.id);
 		if (!rc) {
-			wake_up(&io->vm->vcpu.wait);
+			wake_up(&io->vm->vcpus[0].wait);
 			rc = count;
 		}
 	} else if (h.type == HIO_RX) {
@@ -260,7 +260,7 @@ static ssize_t io_write(struct file *file, const char __user *buf, size_t count,
 		else {
 			kfifo_in(&io->rx, payload, h.len);
 			atomic_set(&io->rx_kick, 1);
-			wake_up(&io->vm->vcpu.wait);
+			wake_up(&io->vm->vcpus[0].wait);
 		}
 	} else {
 		rc = -EINVAL;
@@ -287,7 +287,7 @@ long hosted_io_virtio(struct hosted_io *io, u64 op, u64 slot, u64 arg)
 
 	if (!io || slot >= HVI_SLOTS || !io->bus.kick[slot])
 		return op == HOSTED_VIO_ID ? 0 : HOSTED_ENOSYS;
-	vcpu = &io->vm->vcpu;
+	vcpu = &io->vm->vcpus[0];
 	mutex_lock(&io->lock);
 	/* Queue doorbells are posted writes, like KVM ioeventfd. */
 	if (op == HOSTED_VIO_KICK) {

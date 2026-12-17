@@ -130,7 +130,8 @@
 	.equ HOSTED_CALL_HOST_IRQ, 27
 
 	/* x19-x30: six pairs; keep the host stack 16-byte aligned. */
-	.equ HOST_FRAME_SIZE, 96
+	.equ HOST_VCPU, 96
+	.equ HOST_FRAME_SIZE, 112
 
 	.section .text
 	.global switch_blob_start
@@ -352,6 +353,7 @@ switch_guest_call:
 	msr	daif, x10
 	ldr	x10, [x9, #HANDLER]
 	mov	x0, x9
+	ldr	x1, [sp, #HOST_VCPU]
 	blr	x10
 	msr	daifset, #0xf
 	load_sdata
@@ -451,7 +453,7 @@ switch_guest_call:
 	isb
 	ret
 
-/* entered once by the loader: x0 = guest TTBR, x1 = guest entry */
+/* entered once by the loader: x0 = guest TTBR, x1 = guest entry, x2 = vCPU */
 switch_host_enter:
 	/* guest entry is not an AAPCS64 callee: it may replace all x19-x28. */
 	stp	x29, x30, [sp, #-HOST_FRAME_SIZE]!
@@ -460,6 +462,8 @@ switch_host_enter:
 	stp	x23, x24, [sp, #48]
 	stp	x25, x26, [sp, #64]
 	stp	x27, x28, [sp, #80]
+	/* Keep the binding on this worker host stack, outside guest RAM. */
+	str	x2, [sp, #HOST_VCPU]
 	load_sdata
 	mrs	x10, daif
 	msr	daifset, #0xf

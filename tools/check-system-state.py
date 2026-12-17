@@ -29,9 +29,13 @@ def check_layout(runtime, switch):
             sys.exit(f"unsupported or duplicate sdata field {decl.strip()!r}")
         fields[field[1].upper()] = len(fields) * 8
 
+    # Six saved register pairs precede the per-entry vCPU pointer.
+    for name, expected in (("HOST_VCPU", 96), ("HOST_FRAME_SIZE", 112)):
+        if not re.search(rf"^\s*\.equ\s+{name},\s*{expected}$", switch, re.M):
+            sys.exit(f"unexpected host stack frame offset: {name}")
     offsets = {}
     for name, value in re.findall(r"^\s*\.equ\s+(\w+)\s*,\s*(.+)$", switch, re.M):
-        if name in {"HOST_FRAME_SIZE", "HOSTED_CALL_HOST_IRQ"}:  # not sdata fields
+        if name in {"HOST_FRAME_SIZE", "HOST_VCPU", "HOSTED_CALL_HOST_IRQ"}:  # not sdata fields
             continue
         if name in offsets:
             sys.exit(f"duplicate switch.S offset {name}")

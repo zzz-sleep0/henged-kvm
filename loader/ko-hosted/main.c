@@ -60,7 +60,7 @@ static size_t upload_size;
 static struct device *host;
 static struct workqueue_struct *worker;
 static DEFINE_MUTEX(lock);
-static struct hosted_vm vm = { .vcpu.vm = &vm };
+static struct hosted_vm vm;
 static struct preflight_state state = { .vm = &vm };
 
 static const char * const vm_states[] = {
@@ -178,7 +178,7 @@ static bool stopping(void)
 
 	mutex_lock(&lock);
 	stop = cancelled(&state) ||
-	       vm.vcpu.request != HOSTED_FORCE_NONE;
+	       vm.vcpus[0].request != HOSTED_FORCE_NONE;
 	mutex_unlock(&lock);
 	return stop;
 }
@@ -198,7 +198,7 @@ enum hosted_force_reason hosted_pending_request(const struct hosted_vcpu *vcpu)
 static void hosted_force_clear(void)
 {
 	mutex_lock(&lock);
-	vm.vcpu.request = HOSTED_FORCE_NONE;
+	vm.vcpus[0].request = HOSTED_FORCE_NONE;
 	mutex_unlock(&lock);
 }
 
@@ -229,7 +229,7 @@ static int force_command(const char *buf, size_t count)
 		if (!running_guest(&state))
 			return -EALREADY;
 		hosted_vhw_reset(&vm.vhw);
-		hosted_vcpu_kick(&vm.vcpu, HOSTED_FORCE_RESET);
+		hosted_vcpu_kick(&vm.vcpus[0], HOSTED_FORCE_RESET);
 		strscpy(state.stage, "reset", sizeof(state.stage));
 		strscpy(state.file, "-", sizeof(state.file));
 		strscpy(state.detail, "reset-requested", sizeof(state.detail));
@@ -245,7 +245,7 @@ static int force_command(const char *buf, size_t count)
 		rc = hosted_vhw_revoke(&vm.vhw, name);
 		if (rc && rc != -EALREADY)
 			return rc;
-		hosted_vcpu_kick(&vm.vcpu, HOSTED_FORCE_REVOKE);
+		hosted_vcpu_kick(&vm.vcpus[0], HOSTED_FORCE_REVOKE);
 		strscpy(state.stage, "revoke", sizeof(state.stage));
 		strscpy(state.file, "-", sizeof(state.file));
 		strscpy(state.detail, "revoke-requested", sizeof(state.detail));
@@ -388,15 +388,15 @@ static void preflight(struct work_struct *work)
 	}
 	if (!rc && (op == OP_DRY || op == OP_RUN)) {
 		set_diagnostic("probe", NULL, "in-progress");
-		rc = hosted_probe(&vm.vcpu, op == OP_DRY);
+		rc = hosted_probe(&vm.vcpus[0], op == OP_DRY);
 		if (rc)
-			set_diagnostic("probe", NULL, vm.vcpu.detail);
+			set_diagnostic("probe", NULL, vm.vcpus[0].detail);
 	}
 	if (!rc && op == OP_IRQ_RUN) {
 		set_diagnostic("irq-probe", NULL, "in-progress");
-		rc = hosted_irq_probe(&vm.vcpu);
+		rc = hosted_irq_probe(&vm.vcpus[0]);
 		if (rc)
-			set_diagnostic("irq-probe", NULL, vm.vcpu.detail);
+			set_diagnostic("irq-probe", NULL, vm.vcpus[0].detail);
 	}
 	if (!rc && (op == OP_LINUX_DRY || op == OP_LINUX_RUN ||
 		    op == OP_LINUX_BOOT_DRY || op == OP_LINUX_BOOT)) {
@@ -413,11 +413,11 @@ static void preflight(struct work_struct *work)
 				}
 			}
 			set_diagnostic("linux-probe", NULL, "in-progress");
-			rc = hosted_linux_probe(&vm.vcpu,
+			rc = hosted_linux_probe(&vm.vcpus[0],
 						op == OP_LINUX_DRY || op == OP_LINUX_BOOT_DRY,
 						op == OP_LINUX_BOOT_DRY || boot);
 			if (!boot || rc != -EINTR ||
-			    vm.vcpu.exit_reason != GUEST_EXIT_FORCED_RESET) {
+			    vm.vcpus[0].exit_reason != GUEST_EXIT_FORCED_RESET) {
 				probe_report = rc != 0;
 				break;
 			}
@@ -436,7 +436,7 @@ static void preflight(struct work_struct *work)
 			}
 		}
 		if (rc && probe_report)
-			set_diagnostic("linux-probe", NULL, vm.vcpu.detail);
+			set_diagnostic("linux-probe", NULL, vm.vcpus[0].detail);
 	}
 	for (i = 0; (op == OP_VERIFY || op == OP_STAGE) && !rc && i < ARRAY_SIZE(files); i++) {
 		const struct firmware *view = pending.upload ? &pending.upload->views[i] : NULL;
@@ -514,17 +514,17 @@ static ssize_t status_show(struct device *dev, struct device_attribute *attr, ch
 			       (unsigned long long)hosted_ledger_refusals(),
 			       hosted_vhw_revoked_mask(&vm.vhw),
 			       (unsigned long long)hosted_vhw_reset_count(&vm.vhw),
-			       READ_ONCE(vm.vcpu.arch.probe_progress),
-			       READ_ONCE(vm.vcpu.arch.trace1_seen),
-			       READ_ONCE(vm.vcpu.arch.host_irq_count),
-			       READ_ONCE(vm.vcpu.arch.guest_masked_calls),
-			       READ_ONCE(vm.vcpu.arch.last_guest_daif),
-			       READ_ONCE(vm.vcpu.arch.guest_fp_saved_calls),
-			       READ_ONCE(vm.vcpu.arch.last_guest_cpacr),
-			       READ_ONCE(vm.vcpu.arch.last_fpsimd_saved),
+			       READ_ONCE(vm.vcpus[0].arch.probe_progress),
+			       READ_ONCE(vm.vcpus[0].arch.trace1_seen),
+			       READ_ONCE(vm.vcpus[0].arch.host_irq_count),
+			       READ_ONCE(vm.vcpus[0].arch.guest_masked_calls),
+			       READ_ONCE(vm.vcpus[0].arch.last_guest_daif),
+			       READ_ONCE(vm.vcpus[0].arch.guest_fp_saved_calls),
+			       READ_ONCE(vm.vcpus[0].arch.last_guest_cpacr),
+			       READ_ONCE(vm.vcpus[0].arch.last_fpsimd_saved),
 			       state.sequence, vm_states[hosted_vm_state(&vm)],
-			       vcpu_states[vm.vcpu.state],
-			       vm.vcpu.runs, exit_names[vm.vcpu.exit_reason],
+			       vcpu_states[vm.vcpus[0].state],
+			       vm.vcpus[0].runs, exit_names[vm.vcpus[0].exit_reason],
 			       vm.io ? "vmm" : "none");
 	}
 	mutex_unlock(&lock);
@@ -577,7 +577,7 @@ void hosted_io_detach(struct hosted_io *io)
 	if (vm.io == io && state.phase != STOPPING) {
 		state.phase = STOPPING;
 		state.sequence++;
-		hosted_vcpu_kick(&vm.vcpu, HOSTED_FORCE_STOP);
+		hosted_vcpu_kick(&vm.vcpus[0], HOSTED_FORCE_STOP);
 	}
 	mutex_unlock(&lock);
 }
@@ -667,7 +667,7 @@ static int __init hosted_init(void)
 		return -EOPNOTSUPP;
 	hosted_symbols_init();
 	hosted_ledger_reset();
-	init_waitqueue_head(&vm.vcpu.wait);
+	hosted_init_vcpus(&vm);
 	hosted_vhw_init(&vm.vhw);
 	host = root_device_register(KBUILD_MODNAME);
 	if (IS_ERR(host))
@@ -694,9 +694,9 @@ static void __exit hosted_exit(void)
 {
 	mutex_lock(&lock);
 	state.closing = true;
-	if (vm.vcpu.state == HOSTED_VCPU_RUNNING &&
-	    vm.vcpu.request == HOSTED_FORCE_NONE)
-		hosted_vcpu_kick(&vm.vcpu, HOSTED_FORCE_STOP);
+	if (vm.vcpus[0].state == HOSTED_VCPU_RUNNING &&
+	    vm.vcpus[0].request == HOSTED_FORCE_NONE)
+		hosted_vcpu_kick(&vm.vcpus[0], HOSTED_FORCE_STOP);
 	mutex_unlock(&lock);
 	hosted_io_unregister();
 	/* Drain sysfs callbacks before flushing the private queue. */

@@ -193,11 +193,6 @@ struct probe_alloc {
 
 #define HOSTED_IRQ_VECTOR_MAGIC 0x51a7ULL
 
-/* switch.S supplies only sdata. One synchronous switch on CPU0 owns this
- * binding until control returns. Never put a kernel pointer in guest RAM.
- */
-static struct hosted_vcpu *active_vcpu;
-
 static void set_probe_detail(struct hosted_vcpu *vcpu, const char *detail)
 {
 	strscpy(vcpu->detail, detail, sizeof(vcpu->detail));
@@ -673,9 +668,8 @@ static long emuel2_host_smccc(struct sdata *sd, u64 frame_va)
 	return HOSTED_OK;
 }
 
-static void host_handler(struct sdata *sd)
+static void host_handler(struct sdata *sd, struct hosted_vcpu *vcpu)
 {
-	struct hosted_vcpu *vcpu = READ_ONCE(active_vcpu);
 	u64 a0 = sd->arg0, a1 = sd->arg1, a2 = sd->arg2;
 	struct hosted_events *ev = &vcpu->arch.events;
 	u64 daif = 0;
@@ -943,12 +937,12 @@ after_switch:
 			     0 : (s64)sd->retval);
 }
 
-typedef void (*switch_enter_fn)(u64 guest_ttbr, u64 guest_entry);
+typedef void (*switch_enter_fn)(u64 guest_ttbr, u64 guest_entry, struct hosted_vcpu *vcpu);
 
 __nocfi static void probe_switch_enter(switch_enter_fn fn, u64 guest_ttbr,
-				       u64 guest_entry)
+				       u64 guest_entry, struct hosted_vcpu *vcpu)
 {
-	fn(guest_ttbr, guest_entry);
+	fn(guest_ttbr, guest_entry, vcpu);
 }
 
 static struct page *probe_alloc_page(void)
@@ -1376,11 +1370,9 @@ static int probe_flush_and_enter(struct hosted_vcpu *vcpu, struct probe_alloc *a
 		return -ECANCELED;
 	}
 	hosted_migrate_disable();
-	WRITE_ONCE(active_vcpu, vcpu);
 	probe_switch_enter((switch_enter_fn)((char *)a->map +
 			    (switch_host_enter - switch_blob_start)),
-			   a->sd->guest_ttbr, a->sd->guest_entry);
-	WRITE_ONCE(active_vcpu, NULL);
+			   a->sd->guest_ttbr, a->sd->guest_entry, vcpu);
 	hosted_migrate_enable();
 	hosted_run_end(vcpu, a->sd->exit_flag, a->sd->exit_reason);
 	if (vcpu->exit_reason == GUEST_EXIT_INVALID) {

@@ -70,7 +70,10 @@ enum hosted_vcpu_state {
 	HOSTED_VCPU_EXITED,
 };
 
+#define HOSTED_MAX_VCPUS 8
+
 struct hosted_vcpu {
+	unsigned int id;
 	struct hosted_vm *vm;
 	enum hosted_vcpu_state state;
 	enum hosted_exit exit_reason;
@@ -106,9 +109,25 @@ struct hosted_vhw {
 struct hosted_vm {
 	struct hosted_io *io;
 	struct guest_files files;
-	struct hosted_vcpu vcpu;
+	struct hosted_vcpu vcpus[HOSTED_MAX_VCPUS];
 	struct hosted_vhw vhw;
 };
+
+/* Initialize before publishing the VM. Only the boot CPU starts runnable. */
+static inline void hosted_init_vcpus(struct hosted_vm *vm)
+{
+	unsigned int id;
+
+	for (id = 0; id < HOSTED_MAX_VCPUS; id++) {
+		struct hosted_vcpu *vcpu = &vm->vcpus[id];
+
+		vcpu->id = id;
+		vcpu->vm = vm;
+#ifdef __KERNEL__
+		init_waitqueue_head(&vcpu->wait);
+#endif
+	}
+}
 
 enum hosted_vm_state {
 	HOSTED_VM_EMPTY,

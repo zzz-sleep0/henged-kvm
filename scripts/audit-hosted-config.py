@@ -83,8 +83,8 @@ def main():
                 break
 
     nr_cpus = config.get("CONFIG_NR_CPUS")
-    if nr_cpus and nr_cpus.isdigit() and int(nr_cpus) > 2:
-        findings.append(("CONFIG_NR_CPUS", nr_cpus, "single-vCPU guest profile (DT has one CPU)"))
+    if nr_cpus != "8":
+        findings.append(("CONFIG_NR_CPUS", nr_cpus, "expected eight vCPU slots, online count determined by DT"))
 
     if not findings:
         print("No host-facing config options found")

@@ -112,12 +112,38 @@ static void acquire(struct guest_files *pending, unsigned int count)
 	}
 }
 
+static void test_vcpu_isolation(void)
+{
+	struct hosted_vm vm = {};
+	unsigned int i;
+
+	hosted_init_vcpus(&vm);
+	assert(HOSTED_MAX_VCPUS == 8);
+	for (i = 0; i < HOSTED_MAX_VCPUS; i++) {
+		struct hosted_vcpu *cpu = &vm.vcpus[i];
+
+		assert(cpu->vm == &vm && cpu->id == i);
+		hosted_vcpu_enter(cpu);
+		cpu->arch.events.armed = true;
+	}
+	hosted_vcpu_kick(&vm.vcpus[7], HOSTED_FORCE_STOP);
+	hosted_vcpu_exit(&vm.vcpus[7], 1, GUEST_EXIT_STOPPED);
+	for (i = 0; i < 7; i++) {
+		assert(vm.vcpus[i].state == HOSTED_VCPU_RUNNING);
+		assert(vm.vcpus[i].arch.events.armed);
+		assert(vm.vcpus[i].request == HOSTED_FORCE_NONE);
+	}
+	assert(!vm.vcpus[7].arch.events.armed);
+	assert(vm.vcpus[7].request == HOSTED_FORCE_STOP);
+}
+
 static void test_vm_lifecycle(void)
 {
-	struct hosted_vm vm = { .vcpu.vm = &vm };
+	struct hosted_vm vm = {};
 	struct preflight_state state = { .vm = &vm };
 	struct guest_files pending = {};
 
+	hosted_init_vcpus(&vm);
 	assert(hosted_vm_state(&vm) == HOSTED_VM_EMPTY);
 	assert(command("v1 1 stage") == -ESTALE);
 	assert(command("v1 18446744073709551616 stage") == -EINVAL);
@@ -135,42 +161,42 @@ static void test_vm_lifecycle(void)
 	assert(command("v1 1 release") == -ESTALE);
 	assert(!command("v1 2 linux boot dry"));
 	finish(&state, &pending, 0);
-	assert(vm.vcpu.state == HOSTED_VCPU_IDLE && !vm.vcpu.runs);
+	assert(vm.vcpus[0].state == HOSTED_VCPU_IDLE && !vm.vcpus[0].runs);
 
 	assert(!command("v1 3 linux boot"));
 	state.phase = RUNNING;
 	assert(!running_guest(&state));
-	hosted_vcpu_enter(&vm.vcpu);
-	assert(running_guest(&state) && vm.vcpu.runs == 1);
-	vm.vcpu.arch.events.armed = true;
-	hosted_vcpu_kick(&vm.vcpu, HOSTED_FORCE_RESET);
-	assert(vm.vcpu.request == HOSTED_FORCE_RESET && vm.vcpu.arch.events.armed);
+	hosted_vcpu_enter(&vm.vcpus[0]);
+	assert(running_guest(&state) && vm.vcpus[0].runs == 1);
+	vm.vcpus[0].arch.events.armed = true;
+	hosted_vcpu_kick(&vm.vcpus[0], HOSTED_FORCE_RESET);
+	assert(vm.vcpus[0].request == HOSTED_FORCE_RESET && vm.vcpus[0].arch.events.armed);
 	assert(!running_guest(&state) && command("stop") == -EALREADY);
-	hosted_vcpu_exit(&vm.vcpu, 1, GUEST_EXIT_FORCED_RESET);
-	assert(!vm.vcpu.arch.events.armed);
-	assert(vm.vcpu.exit_reason == GUEST_EXIT_FORCED_RESET && state.phase == RUNNING);
-	vm.vcpu.request = HOSTED_FORCE_NONE;
-	hosted_vcpu_enter(&vm.vcpu);
-	assert(vm.vcpu.exit_reason == GUEST_EXIT_NONE && vm.vcpu.runs == 2);
-	vm.vcpu.arch.events.pending = true;
+	hosted_vcpu_exit(&vm.vcpus[0], 1, GUEST_EXIT_FORCED_RESET);
+	assert(!vm.vcpus[0].arch.events.armed);
+	assert(vm.vcpus[0].exit_reason == GUEST_EXIT_FORCED_RESET && state.phase == RUNNING);
+	vm.vcpus[0].request = HOSTED_FORCE_NONE;
+	hosted_vcpu_enter(&vm.vcpus[0]);
+	assert(vm.vcpus[0].exit_reason == GUEST_EXIT_NONE && vm.vcpus[0].runs == 2);
+	vm.vcpus[0].arch.events.pending = true;
 	assert(!command("v1 4 stop"));
 	/* A kick publishes a request, never claims or clears a virtual IRQ. */
-	assert(vm.vcpu.arch.events.pending && !vm.vcpu.arch.events.active);
-	assert(vm.vcpu.request == HOSTED_FORCE_STOP && !running_guest(&state));
-	hosted_vcpu_exit(&vm.vcpu, 1, GUEST_EXIT_STOPPED);
-	assert(!vm.vcpu.arch.events.pending);
+	assert(vm.vcpus[0].arch.events.pending && !vm.vcpus[0].arch.events.active);
+	assert(vm.vcpus[0].request == HOSTED_FORCE_STOP && !running_guest(&state));
+	hosted_vcpu_exit(&vm.vcpus[0], 1, GUEST_EXIT_STOPPED);
+	assert(!vm.vcpus[0].arch.events.pending);
 	finish(&state, &pending, 0);
-	assert(state.rc == -ECANCELED && vm.vcpu.state == HOSTED_VCPU_EXITED);
-	assert(vm.vcpu.request == HOSTED_FORCE_NONE && vm.vcpu.exit_reason == GUEST_EXIT_STOPPED);
+	assert(state.rc == -ECANCELED && vm.vcpus[0].state == HOSTED_VCPU_EXITED);
+	assert(vm.vcpus[0].request == HOSTED_FORCE_NONE && vm.vcpus[0].exit_reason == GUEST_EXIT_STOPPED);
 	assert(!command("release"));
 	assert(hosted_vm_state(&vm) == HOSTED_VM_EMPTY && !ram_held && !held);
-	assert(vm.vcpu.runs == 2 && vm.vcpu.exit_reason == GUEST_EXIT_STOPPED);
-	hosted_vcpu_enter(&vm.vcpu);
-	hosted_vcpu_exit(&vm.vcpu, 1, ~0ULL);
-	assert(vm.vcpu.exit_reason == GUEST_EXIT_INVALID);
-	hosted_vcpu_enter(&vm.vcpu);
-	hosted_vcpu_exit(&vm.vcpu, 0, GUEST_EXIT_FORCED_RESET);
-	assert(vm.vcpu.exit_reason == GUEST_EXIT_INVALID);
+	assert(vm.vcpus[0].runs == 2 && vm.vcpus[0].exit_reason == GUEST_EXIT_STOPPED);
+	hosted_vcpu_enter(&vm.vcpus[0]);
+	hosted_vcpu_exit(&vm.vcpus[0], 1, ~0ULL);
+	assert(vm.vcpus[0].exit_reason == GUEST_EXIT_INVALID);
+	hosted_vcpu_enter(&vm.vcpus[0]);
+	hosted_vcpu_exit(&vm.vcpus[0], 0, GUEST_EXIT_FORCED_RESET);
+	assert(vm.vcpus[0].exit_reason == GUEST_EXIT_INVALID);
 }
 
 static void test_shutdown_after_stage(void)
@@ -240,10 +266,10 @@ static void test_populate(bool unload)
 	state.phase = RUNNING;
 	acquire_ram(&pending.ram, true);
 	assert(!command("stop") && state.phase == STOPPING);
-	assert(vm.vcpu.request == HOSTED_FORCE_NONE);
+	assert(vm.vcpus[0].request == HOSTED_FORCE_NONE);
 	finish(&state, &pending, 0);
 	assert(state.rc == -ECANCELED && !ram_held && held == 7);
-	assert(vm.vcpu.request == HOSTED_FORCE_NONE);
+	assert(vm.vcpus[0].request == HOSTED_FORCE_NONE);
 	assert(ram_releases == releases + 3 && !vm.files.ram.g2h);
 
 	assert(!command("populate\n"));
@@ -392,10 +418,10 @@ int main(void)
 	assert(state.phase == QUEUED && state.rc == -EINPROGRESS);
 	assert(command("stage") == -EBUSY);
 	assert(!command("linux stop") && cancelled(&state));
-	assert(vm.vcpu.request == HOSTED_FORCE_NONE);
+	assert(vm.vcpus[0].request == HOSTED_FORCE_NONE);
 	finish(&state, &pending, 0);
 	assert(state.phase == DONE && state.rc == -ECANCELED);
-	assert(vm.vcpu.request == HOSTED_FORCE_NONE);
+	assert(vm.vcpus[0].request == HOSTED_FORCE_NONE);
 
 	for (i = 0; i <= GUEST_FILE_COUNT; i++) {
 		assert(!command("stage") && state.op == OP_STAGE);
@@ -442,6 +468,7 @@ int main(void)
 	test_upload();
 	test_populate(false);
 	test_populate(true);
+	test_vcpu_isolation();
 	test_vm_lifecycle();
 	puts("PASS KO commands, admission, upload, cancellation, staging, RAM population, release and shutdown");
 	return 0;

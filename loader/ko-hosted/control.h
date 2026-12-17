@@ -121,8 +121,8 @@ static inline int control_prefix(const struct preflight_state *s,
 static inline bool running_guest(const struct preflight_state *s)
 {
 	return s->phase == RUNNING && s->op == OP_LINUX_BOOT &&
-	       s->vm->vcpu.state == HOSTED_VCPU_RUNNING &&
-	       s->vm->vcpu.request == HOSTED_FORCE_NONE;
+	       s->vm->vcpus[0].state == HOSTED_VCPU_RUNNING &&
+	       s->vm->vcpus[0].request == HOSTED_FORCE_NONE;
 }
 
 /* Called after control_prefix has validated the sysfs buffer. */
@@ -136,7 +136,7 @@ static inline int submit(struct preflight_state *s, const char *buf,
 	if (sysfs_streq(buf, "stop") || sysfs_streq(buf, "linux stop")) {
 		if (!busy || s->phase == STOPPING)
 			return -EALREADY;
-		if (s->vm->vcpu.request != HOSTED_FORCE_NONE)
+		if (s->vm->vcpus[0].request != HOSTED_FORCE_NONE)
 			return -EALREADY;
 		if (s->phase == UPLOADING) {
 			discard_upload(s->incoming);
@@ -148,7 +148,7 @@ static inline int submit(struct preflight_state *s, const char *buf,
 		s->phase = STOPPING;
 		if (s->op == OP_RUN || s->op == OP_IRQ_RUN ||
 		    s->op == OP_LINUX_RUN || s->op == OP_LINUX_BOOT)
-			hosted_vcpu_kick(&s->vm->vcpu, HOSTED_FORCE_STOP);
+			hosted_vcpu_kick(&s->vm->vcpus[0], HOSTED_FORCE_STOP);
 		return 0;
 	}
 	if (sysfs_streq(buf, "irq run")) {
@@ -260,7 +260,7 @@ static inline void finish(struct preflight_state *s, struct guest_files *pending
 	}
 	s->rc = rc;
 	s->phase = DONE;
-	s->vm->vcpu.request = HOSTED_FORCE_NONE;
+	s->vm->vcpus[0].request = HOSTED_FORCE_NONE;
 }
 
 #endif

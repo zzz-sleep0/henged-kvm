@@ -63,7 +63,7 @@ index e45691904..d226ef733 100644
  	int "Maximum number of CPUs (2-4096)"
 -	range 2 4096
 +	range 2 4096 if !HOSTED
-+	range 2 2 if HOSTED
++	range 2 8 if HOSTED
  	default "512"
 +	default "2" if HOSTED
  
