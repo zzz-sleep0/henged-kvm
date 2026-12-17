@@ -70,6 +70,9 @@ start)
     [ -c /dev/hosted-vcpu ] || fail 'Missing /dev/hosted-vcpu'
     : >console
     : >vmm.log
+    if [ -f net.dns ]; then
+        export HOSTED_DNS="${HOSTED_DNS-$(cat net.dns)}"
+    fi
     nohup ./hosted machine ../rootfs.squashfs <>keys >console 2>vmm.log &
     pid=$!
     echo "$pid" >pid

@@ -20,6 +20,7 @@ static const char * const vhw_names[HOSTED_VHW_COUNT] = {
 	[HOSTED_VHW_CONSOLE] = "console",
 	[HOSTED_VHW_IRQ] = "irq",
 	[HOSTED_VHW_BLOCK] = "block",
+	[HOSTED_VHW_NET] = "net",
 };
 
 static DEFINE_SPINLOCK(vhw_lock);

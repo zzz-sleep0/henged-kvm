@@ -19,7 +19,11 @@ struct hosted_io {
 	wait_queue_head_t poll;
 	struct hosted_vm *vm;
 	bool opened, started, live;
-	atomic_t rx_kick;
+	atomic_t rx_kick, net_kick;
+	bool net, net_reset;
+	u64 generation, net_drops;
+	STRUCT_KFIFO_REC_2(65536) net_tx;
+	STRUCT_KFIFO_REC_2(65536) net_rx;
 	enum io_phase phase;
 	u64 blocks, serial, index, dropped;
 	DECLARE_KFIFO(tx, u8, 65536);
@@ -29,6 +33,7 @@ struct hosted_io {
 
 static struct hosted_io backend;
 static_assert(sizeof(struct hosted_io_header) == 24);
+static_assert(HIO_NET_MAX == HOSTED_NET_MAX);
 static_assert(HIO_BLOCK_SIZE == HOSTED_BLOCK_SIZE);
 
 static int io_open(struct inode *inode, struct file *file)
@@ -42,6 +47,11 @@ static int io_open(struct inode *inode, struct file *file)
 	} else {
 		io->opened = true;
 		io->started = false;
+		io->net = io->net_reset = false;
+		io->net_drops = 0;
+		kfifo_reset(&io->net_rx);
+		kfifo_reset(&io->net_tx);
+		atomic_set(&io->net_kick, 0);
 		kfifo_reset(&io->tx);
 		kfifo_reset(&io->rx);
 		atomic_set(&io->rx_kick, 0);
@@ -74,6 +84,8 @@ void hosted_io_begin(struct hosted_io *io, u64 blocks)
 	io->dropped = 0;
 	io->started = true;
 	io->live = true;
+	io->net_reset = io->net;
+	io->generation++;
 	mutex_unlock(&io->lock);
 }
 
@@ -83,6 +95,12 @@ void hosted_io_reset(struct hosted_io *io)
 	kfifo_reset(&io->rx);
 	atomic_set(&io->rx_kick, 0);
 	kfifo_reset(&io->tx);
+	kfifo_reset(&io->net_tx);
+	kfifo_reset(&io->net_rx);
+	atomic_set(&io->net_kick, 0);
+	io->generation++;
+	io->net_reset = io->net;
+	wake_up(&io->poll);
 	mutex_unlock(&io->lock);
 }
 
@@ -90,6 +108,8 @@ void hosted_io_end(struct hosted_io *io)
 {
 	mutex_lock(&io->lock);
 	io->live = false;
+	if (io->net_drops)
+		pr_warn("hosted: net dropped %llu frames\n", io->net_drops);
 	if (io->dropped)
 		pr_warn("hosted: VMM console dropped %llu bytes\n", io->dropped);
 	mutex_unlock(&io->lock);
@@ -131,6 +151,40 @@ long hosted_io_rx(struct hosted_io *io)
 	return result;
 }
 
+bool hosted_net_pending(struct hosted_io *io)
+{
+	return io && atomic_read(&io->net_kick);
+}
+
+bool hosted_net_claim(struct hosted_io *io)
+{
+	return io && atomic_xchg(&io->net_kick, 0);
+}
+
+long hosted_net_io(struct hosted_io *io, u64 op, void *page, u64 len)
+{
+	long rc = HOSTED_EINVAL;
+
+	if (!io)
+		return op == HOSTED_NET_QUERY ? 0 : HOSTED_EPERM;
+	mutex_lock(&io->lock);
+	if (op == HOSTED_NET_QUERY) {
+		rc = io->net;
+	} else if (io->net && op == HOSTED_NET_TX && len >= 14 && len <= HIO_NET_MAX) {
+		if (kfifo_in(&io->net_tx, page, len) != len) {
+			io->net_drops++;
+			rc = HOSTED_EBUSY;
+		} else {
+			rc = 0;
+			wake_up(&io->poll);
+		}
+	} else if (io->net && op == HOSTED_NET_RX && len == HIO_NET_MAX) {
+		rc = kfifo_out(&io->net_rx, page, len);
+	}
+	mutex_unlock(&io->lock);
+	return rc;
+}
+
 /* The only writer of the bounce buffer is HIO_DATA in IO_SENT. After
  * completion it is immutable until this worker issues the next request.
  */
@@ -165,7 +219,8 @@ static __poll_t io_poll(struct file *file, poll_table *wait)
 
 	poll_wait(file, &io->poll, wait);
 	mutex_lock(&io->lock);
-	if (io->phase == IO_READY || !kfifo_is_empty(&io->tx))
+	if (io->phase == IO_READY || !kfifo_is_empty(&io->tx) ||
+	    io->net_reset || !kfifo_is_empty(&io->net_tx))
 		mask |= EPOLLIN;
 	if (io->started && !io->live)
 		mask |= EPOLLHUP;
@@ -178,11 +233,11 @@ static ssize_t io_read(struct file *file, char __user *buf, size_t count, loff_t
 	struct hosted_io *io = file->private_data;
 	struct {
 		struct hosted_io_header h;
-		u8 data[HIO_CONSOLE_MAX];
+		u8 data[HIO_NET_MAX];
 	} msg = { .h.version = HIO_VERSION };
 	ssize_t rc;
 
-	if (count < sizeof(msg))
+	if (count < sizeof(msg.h) + HIO_CONSOLE_MAX)
 		return -EMSGSIZE;
 	mutex_lock(&io->lock);
 	if (io->phase == IO_READY) {
@@ -192,7 +247,19 @@ static ssize_t io_read(struct file *file, char __user *buf, size_t count, loff_t
 		WRITE_ONCE(io->phase, IO_SENT);
 	} else if (!kfifo_is_empty(&io->tx)) {
 		msg.h.type = HIO_TX;
-		msg.h.len = kfifo_out(&io->tx, msg.data, sizeof(msg.data));
+		msg.h.len = kfifo_out(&io->tx, msg.data, HIO_CONSOLE_MAX);
+	} else if (io->net_reset) {
+		msg.h.type = HIO_NET_RESET;
+		msg.h.id = io->generation;
+		io->net_reset = false;
+	} else if (!kfifo_is_empty(&io->net_tx)) {
+		if (count < sizeof(msg.h) + kfifo_peek_len(&io->net_tx)) {
+			mutex_unlock(&io->lock);
+			return -EMSGSIZE;
+		}
+		msg.h.type = HIO_NET_TX;
+		msg.h.id = io->generation;
+		msg.h.len = kfifo_out(&io->net_tx, msg.data, HIO_NET_MAX);
 	} else {
 		rc = io->live ? -EAGAIN : 0;
 		mutex_unlock(&io->lock);
@@ -205,6 +272,10 @@ static ssize_t io_read(struct file *file, char __user *buf, size_t count, loff_t
 	mutex_lock(&io->lock);
 	if (msg.h.type == HIO_READ && msg.h.id == io->serial && io->phase == IO_SENT)
 		WRITE_ONCE(io->phase, IO_READY);
+	else if (msg.h.type == HIO_NET_RESET)
+		io->net_reset = true;
+	else if (msg.h.type == HIO_NET_TX)
+		io->net_drops++;
 	else if (msg.h.type == HIO_TX)
 		io->dropped += msg.h.len;
 	mutex_unlock(&io->lock);
@@ -226,6 +297,17 @@ static ssize_t io_write(struct file *file, const char __user *buf, size_t count,
 		return -EFAULT;
 	if (h.version != HIO_VERSION || h.len != count - sizeof(h))
 		return -EINVAL;
+	if (h.type == HIO_NET_ATTACH) {
+		if (h.len || h.block || h.id)
+			return -EINVAL;
+		mutex_lock(&io->lock);
+		if (io->started || io->net)
+			rc = -EBUSY;
+		else
+			io->net = true;
+		mutex_unlock(&io->lock);
+		return rc;
+	}
 	if (h.type == HIO_RUN) {
 		if (h.len || !h.block || h.block > (1ULL << 32))
 			return -EINVAL;
@@ -240,6 +322,18 @@ static ssize_t io_write(struct file *file, const char __user *buf, size_t count,
 	mutex_lock(&io->lock);
 	if (!io->live) {
 		rc = -EPIPE;
+	} else if (h.type == HIO_NET_RX) {
+		if (!io->net || h.block || h.len < 14 || h.len > HIO_NET_MAX)
+			rc = -EINVAL;
+		else if (h.id != io->generation)
+			rc = -ESTALE;
+		else if (kfifo_in(&io->net_rx, payload, h.len) != h.len) {
+			io->net_drops++;
+			rc = -EAGAIN;
+		} else {
+			atomic_set(&io->net_kick, 1);
+			wake_up(&io->vm->vcpu.wait);
+		}
 	} else if (h.type == HIO_RX) {
 		if (!h.len || h.len > HIO_CONSOLE_MAX || h.id || h.block)
 			rc = -EINVAL;
@@ -290,6 +384,8 @@ int hosted_io_register(struct hosted_vm *vm)
 	backend.vm = vm;
 	mutex_init(&backend.lock);
 	init_waitqueue_head(&backend.poll);
+	INIT_KFIFO(backend.net_rx);
+	INIT_KFIFO(backend.net_tx);
 	INIT_KFIFO(backend.tx);
 	INIT_KFIFO(backend.rx);
 	return misc_register(&io_device);

@@ -42,3 +42,17 @@ reset 异步接受，在同一 VMM 内重新加载内存。stop 终止 Guest 并
 ## 验证
 
 make check 在 vmm 目录下运行无设备测试。test-device.c 要求真机已经完成 linux boot dry，且使用 4 KiB 对齐的只读镜像。它主动启动、重置和断开 vCPU，普通构建不会执行它。用静态 ARM64 编译器构建后在测试机上执行 ./test-device ../rootfs.squashfs。
+
+## Hosted Ethernet
+
+执行 `make -B -C vmm SLIRP=1 LDFLAGS=-static check` 编译带网络的 VMM。需要 ARM64 libslirp 4.7、glib-2.0 和 pcre2-8 的开发头文件及静态库。默认构建不依赖这些库。网络测试覆盖帧长度、ARP 和重置后的代次检查。
+
+使用配套的 Guest、KO 和 VMM。启动前在 Android 的 hl 目录执行以下命令，选择 DHCP 下发的 IPv4 DNS 服务器。示例使用公共 DNS，按当地网络情况选择可达的地址。删除 machine/net.dns 且不设置 HOSTED_DNS 即可在下次启动关闭网卡。
+
+    echo 223.5.5.5 >machine/net.dns
+    sh m start
+    sh m console
+
+也可以直接执行 `HOSTED_DNS=223.5.5.5 ./hosted machine IMAGE`。VMM 在 RUN 前提交 HIO_NET_ATTACH。无网络后端时 Guest 不注册网卡。已有 Arch 镜像由 systemd-networkd 管理 eth0，DHCP 分配 10.0.2.15/24，网关为 10.0.2.2。使用 `ip route`、`getent ahostsv4 mirror.archlinuxarm.org` 和 `pacman -S fastfetch` 检查路由、解析和包下载。重启 Guest 会丢弃 overlay 中的安装结果。
+
+Guest 每次用一个页对齐的客体物理页传递一帧，MTU 为 1500。KO 校验地址归属和长度，收发队列各 64 KiB，满时丢帧。收包事件唤醒 Guest 工作队列。重置会清空队列并改变帧代次，用户态随之重建 libslirp 实例。VMM 只启用 IPv4 出站用户态网络，关闭宿主回环映射，不创建 TAP 或端口转发。DNS 查询发给指定服务器。网络使用 VMM 进程的联网权限，当前平台只运行可信 Guest。

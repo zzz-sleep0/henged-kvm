@@ -232,6 +232,9 @@ static bool hosted_rx_ready(struct hosted_vcpu *vcpu)
 {
 	struct hosted_vm *vm = vcpu->vm;
 
+	if (hosted_net_pending(vm->io) &&
+	    !hosted_vhw_is_revoked(&vm->vhw, HOSTED_VHW_NET))
+		return true;
 	return hosted_io_rx_pending(vm->io) &&
 	       !hosted_vhw_is_revoked(&vm->vhw, HOSTED_VHW_CONSOLE);
 }
@@ -243,7 +246,13 @@ static long hosted_claim_events(struct hosted_vcpu *vcpu, u64 enabled)
 	bool deliver = enabled == 1 && hosted_events_enabled(ev);
 	long events = hosted_events_claim(ev, enabled);
 
-	if (deliver && hosted_rx_ready(vcpu) && hosted_io_claim_rx(vcpu->vm->io))
+	if (deliver && hosted_net_pending(vcpu->vm->io) &&
+	    !hosted_vhw_is_revoked(&vcpu->vm->vhw, HOSTED_VHW_NET) &&
+	    hosted_net_claim(vcpu->vm->io))
+		events |= HOSTED_EVENT_NET_RX;
+	if (deliver && hosted_io_rx_pending(vcpu->vm->io) &&
+	    !hosted_vhw_is_revoked(&vcpu->vm->vhw, HOSTED_VHW_CONSOLE) &&
+	    hosted_io_claim_rx(vcpu->vm->io))
 		events |= HOSTED_EVENT_CONSOLE_RX;
 	return events;
 }
@@ -606,6 +615,9 @@ static bool hosted_vhw_call_denied(struct hosted_vcpu *vcpu, u64 call_id)
 	case HOSTED_CALL_CONSOLE:
 		dev = HOSTED_VHW_CONSOLE;
 		break;
+	case HOSTED_CALL_NET:
+		dev = HOSTED_VHW_NET;
+		break;
 	case HOSTED_CALL_BLOCK:
 		dev = HOSTED_VHW_BLOCK;
 		break;
@@ -912,6 +924,21 @@ static void host_handler(struct sdata *sd)
 			printk_deferred(KERN_INFO "hosted: guest console: %.*s\n",
 					(int)len, buf);
 		sd->retval = HOSTED_OK;
+		break;
+	}
+	case HOSTED_CALL_NET: {
+		const struct hosted_map *ram = vcpu->arch.boot.ram;
+		u64 hpa;
+
+		sd->retval = HOSTED_EINVAL;
+		if (a0 == HOSTED_NET_QUERY) {
+			if (!a1 && !a2)
+				sd->retval = hosted_net_io(vcpu->vm->io, a0, NULL, 0);
+		} else if (ram && !(a2 & (PROBE_PAGE_SIZE - 1)) &&
+			   !hosted_gpa_to_hpa(ram, a2, &hpa)) {
+			sd->retval = hosted_net_io(vcpu->vm->io, a0,
+						   page_address(phys_to_page(hpa)), a1);
+		}
 		break;
 	}
 	case HOSTED_CALL_BLOCK: {

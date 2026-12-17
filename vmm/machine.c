@@ -10,6 +10,7 @@
 
 #include "../abi/hosted-io.h"
 #include "machine.h"
+#include "net.h"
 
 struct frame {
 	struct hosted_io_header h;
@@ -52,11 +53,15 @@ static int read_disk(int disk, off_t size, struct frame *f)
 	return 0;
 }
 
-static int service(int fd, int disk, off_t size, struct frame *f, ssize_t n)
+static int service(struct network *net, int fd, int disk, off_t size, struct frame *f, ssize_t n)
 {
 	if (n < (ssize_t)sizeof(f->h) || f->h.version != HIO_VERSION ||
 	    f->h.len != (size_t)n - sizeof(f->h))
 		goto invalid;
+	if (f->h.type == HIO_NET_RESET && !f->h.len && !f->h.block)
+		return net_reset(net, f->h.id);
+	if (f->h.type == HIO_NET_TX && !f->h.block)
+		return net_tx(net, f->h.id, f->bytes, f->h.len);
 	if (f->h.type == HIO_TX && f->h.len && f->h.len <= HIO_CONSOLE_MAX) {
 		if (fwrite(f->bytes, 1, f->h.len, stdout) != f->h.len)
 			return -1;
@@ -79,7 +84,7 @@ invalid:
 	return -1;
 }
 
-int machine_run(int fd, int disk, unsigned long long sequence)
+static int run(struct network *net, int fd, int disk, unsigned long long sequence)
 {
 	struct stat st;
 	struct frame msg = { .h = { HIO_VERSION, HIO_RUN, 0, sequence, 0 } };
@@ -97,7 +102,7 @@ int machine_run(int fd, int disk, unsigned long long sequence)
 	if (send_frame(fd, &msg))
 		return -1;
 	for (;;) {
-		int rc = poll(p, 2, input.h.len ? 20 : -1);
+		int rc = net_poll(net, p, input.h.len ? 20 : -1);
 
 		if (rc < 0 && errno == EINTR)
 			continue;
@@ -108,7 +113,7 @@ int machine_run(int fd, int disk, unsigned long long sequence)
 
 			if (n < 0 && (errno == EINTR || errno == EAGAIN))
 				continue;
-			if (n < 0 || (n && service(fd, disk, st.st_size, &msg, n)))
+			if (n < 0 || (n && service(net, fd, disk, st.st_size, &msg, n)))
 				return -1;
 			if (!n)
 				break;
@@ -143,4 +148,18 @@ int machine_run(int fd, int disk, unsigned long long sequence)
 	}
 	fprintf(stderr, "Hosted vCPU returned, disk requests=%llu\n", requests);
 	return 0;
+}
+
+int machine_run(int fd, int disk, unsigned long long sequence)
+{
+	struct network *net;
+	int rc, saved;
+
+	if (net_open(&net, fd))
+		return -1;
+	rc = run(net, fd, disk, sequence);
+	saved = errno;
+	net_close(net);
+	errno = saved;
+	return rc;
 }
