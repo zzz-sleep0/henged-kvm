@@ -7,7 +7,7 @@
 
 #include "../abi/hosted-memory.h"
 
-enum { GFP_NOWAIT = 1, __GFP_ZERO = 2, __GFP_NOWARN = 4, __GFP_NOMEMALLOC = 8 };
+enum { GFP_KERNEL = 1, __GFP_NORETRY = 16, __GFP_ZERO = 2, __GFP_NOWARN = 4, __GFP_NOMEMALLOC = 8 };
 struct page {
 	unsigned char order;
 	bool live;
@@ -25,7 +25,7 @@ static struct page *alloc_pages(unsigned int flags, unsigned int order)
 {
 	struct page *page;
 
-	assert(flags == (GFP_NOWAIT | __GFP_ZERO | __GFP_NOWARN | __GFP_NOMEMALLOC));
+	assert(flags == (GFP_KERNEL | __GFP_NORETRY | __GFP_ZERO | __GFP_NOWARN | __GFP_NOMEMALLOC));
 	assert(sim.live_tables == 2 && order == 0);
 	if (++sim.single == sim.fail_single)
 		return NULL;
@@ -103,6 +103,7 @@ static bool stopping(void)
 
 static void cond_resched(void) {}
 
+#define pr_warn(...) fprintf(stderr, __VA_ARGS__)
 #include "../loader/ko-hosted/ram.h"
 
 static void reset(void)
@@ -154,6 +155,7 @@ int main(void)
 
 	success(1);
 	success(19);
+	success(512U << (20 - HOSTED_PAGE_SHIFT));
 	success(HOSTED_MAX_PAGES);
 	reset();
 	reject(0, -EINVAL);

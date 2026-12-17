@@ -41,8 +41,10 @@ static int guest_ram_alloc(struct hosted_map *map, unsigned int pages)
 		return -EBUSY;
 	if (stopping())
 		return -ECANCELED;
-	if (!guest_has_room(pages))
+	if (!guest_has_room(pages)) {
+		pr_warn("hkvm: insufficient headroom for %u guest pages\n", pages);
 		return -ENOMEM;
+	}
 	map->base = HOSTED_GPA_BASE;
 	map->capacity = pages;
 	map->slots = hosted_map_slots(pages);
@@ -50,6 +52,8 @@ static int guest_ram_alloc(struct hosted_map *map, unsigned int pages)
 	if (map->g2h)
 		map->h2g = vzalloc(map->slots * sizeof(*map->h2g));
 	if (!map->h2g) {
+		pr_warn("hkvm: guest %s index allocation failed for %u pages\n",
+			map->g2h ? "reverse" : "forward", pages);
 		guest_index_release(map);
 		return -ENOMEM;
 	}
@@ -63,12 +67,20 @@ static int guest_ram_alloc(struct hosted_map *map, unsigned int pages)
 				goto fail;
 			}
 			if (!guest_has_room(0)) {
+				pr_warn("hkvm: host reserve reached at %u/%u pages\n",
+					map->count, pages);
 				rc = -ENOMEM;
 				goto fail;
 			}
 		}
-		page = alloc_pages(GFP_NOWAIT | __GFP_ZERO | __GFP_NOWARN | __GFP_NOMEMALLOC, 0);
+		/* The populate worker may sleep. Allow light direct reclaim
+		 * without invoking the OOM killer or using emergency reserves.
+		 */
+		page = alloc_pages(GFP_KERNEL | __GFP_NORETRY | __GFP_ZERO |
+				   __GFP_NOWARN | __GFP_NOMEMALLOC, 0);
 		if (!page) {
+			pr_warn("hkvm: page allocation failed at %u/%u, available=%ld pages\n",
+				map->count, pages, (long)si_mem_available());
 			rc = -ENOMEM;
 			goto fail;
 		}
