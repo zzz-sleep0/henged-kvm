@@ -13,6 +13,7 @@
 #include <unistd.h>
 #include "../abi/hosted-io.h"
 #include "../abi/hosted-uapi.h"
+#include "virtio.c"
 
 static void status(char s[4096])
 {
@@ -22,42 +23,59 @@ static void status(char s[4096])
 	fclose(f);
 }
 
-static struct hvi_dma wait_ready(int fd)
+static struct hvi_dma wait_ready(struct vio_bus *bus)
 {
-	struct pollfd p = { fd, POLLIN, 0 };
+	int fd = bus->fd;
+	struct pollfd p[] = { {fd, POLLIN, 0}, {bus->kick[0], POLLIN, 0} };
 	struct {
 		struct hosted_io_header h;
 		unsigned char data[HIO_BLOCK_SIZE];
 	} msg;
-	struct hvi_state state;
+	struct hvi_dma dma = { .slot = HVI_DISK, .len = 16 };
 
 	for (;;) {
-		assert(poll(&p, 1, 20000) == 1 && p.revents & POLLIN);
+		assert(poll(p, 2, 20000) > 0);
+		if (p[1].revents & POLLIN) {
+			uint64_t count;
+
+			assert(read(p[1].fd, &count, sizeof(count)) == sizeof(count));
+			if (dma.gpa)
+				return dma;
+		}
+		if (!(p[0].revents & POLLIN))
+			continue;
 		assert(read(fd, &msg, sizeof(msg)) >= (ssize_t)sizeof(msg.h));
 		if (msg.h.type == HIO_TX)
 			continue;
-		assert(msg.h.type == HIO_VIO_STATE && msg.h.block == HVI_DISK);
-		assert(msg.h.len == sizeof(state));
-		memcpy(&state, msg.data, sizeof(state));
-		if (state.status == HVI_READY && state.kicks) {
-			assert(state.ring[0] && state.accepted == ((1ULL << 32) | 32));
-			return (struct hvi_dma){
-				.slot = HVI_DISK, .generation = msg.h.id,
-				.gpa = state.ring[0], .len = 16
-			};
+		assert(msg.h.type == HIO_VIO_EXIT && msg.h.block == HVI_DISK);
+		struct hvi_exit x;
+		struct {
+			struct hosted_io_header h;
+			struct hvi_reply r;
+		} reply = { .h = msg.h };
+
+		assert(msg.h.len == sizeof(x));
+		memcpy(&x, msg.data, sizeof(x));
+		if (dma.generation != x.generation) {
+			bus->state[0] = (struct hvi_state){0};
+			dma.generation = x.generation;
+			dma.gpa = 0;
 		}
+		reply.h.type = HIO_VIO_REPLY;
+		reply.h.len = sizeof(reply.r);
+		reply.r.result = config_access(bus, 0, x.op, x.arg);
+		reply.r.dma_enabled = bus->state[0].status == HVI_READY;
+		if (reply.r.dma_enabled)
+			dma.gpa = bus->state[0].ring[0];
+		assert(write(fd, &reply, sizeof(reply)) == sizeof(reply));
+		assert(write(fd, &reply, sizeof(reply)) == -1 && errno == ESTALE);
 	}
 }
 
 int main(void)
 {
-	struct {
-		struct hosted_io_header h;
-		struct hvi_device cfg;
-	} attach = {
-		.h = { HIO_VERSION, HIO_VIO_ATTACH, sizeof(struct hvi_device), 0, HVI_DISK },
-		.cfg = { .features = (1ULL << 32) | 32, .id = 2, .queues = 1 },
-	};
+	struct vio_bus bus = { .enabled = true, .bytes = 32768 * 512 };
+	struct hosted_io_header attach = {HIO_VERSION, HIO_VIO_ATTACH, 0, 0, HVI_DISK};
 	uint64_t sectors = 32768;
 	struct hosted_io_header h = { HIO_VERSION, HIO_RUN, 0, 0, sectors / 8 };
 	struct hvi_dma old, test, fresh;
@@ -70,11 +88,12 @@ int main(void)
 	assert(sscanf(strstr(s, " seq="), " seq=%llu", &h.id) == 1);
 	fd = open(HIO_DEVICE, O_RDWR | O_NONBLOCK);
 	assert(fd >= 0);
-	memcpy(attach.cfg.config, &sectors, sizeof(sectors));
-	assert(write(fd, &attach, sizeof(attach)) == sizeof(attach));
+	bus.fd = fd;
+	assert(!vio_attach(&bus));
+	attach.id = bus.kick[0];
 	assert(write(fd, &attach, sizeof(attach)) == -1 && errno == EINVAL);
 	assert(write(fd, &h, sizeof(h)) == sizeof(h));
-	old = wait_ready(fd);
+	old = wait_ready(&bus);
 	old.buffer = (uintptr_t)desc;
 	assert(!ioctl(fd, HVI_READ, &old));
 	test = old;
@@ -85,7 +104,7 @@ int main(void)
 	control = open(HOSTED_SYSFS_PATH "/control", O_WRONLY);
 	assert(control >= 0 && write(control, "reset", 5) == 5);
 	close(control);
-	fresh = wait_ready(fd);
+	fresh = wait_ready(&bus);
 	assert(fresh.generation > old.generation);
 	fresh.buffer = (uintptr_t)desc;
 	assert(!ioctl(fd, HVI_READ, &fresh));
@@ -93,6 +112,7 @@ int main(void)
 	assert(ioctl(fd, HVI_WRITE, &old) == -1 && errno == ESTALE);
 	h = (struct hosted_io_header){ HIO_VERSION, HIO_VIO_IRQ, 0, old.generation, HVI_DISK };
 	assert(write(fd, &h, sizeof(h)) == -1 && errno == ESTALE);
+	close(bus.kick[0]);
 	close(fd);
 	for (int i = 0; i < 300; i++) {
 		status(s);
@@ -101,5 +121,5 @@ int main(void)
 		usleep(10000);
 	}
 	assert(strstr(s, "state=done ") && strstr(s, "exit_reason=stopped "));
-	puts("PASS VirtIO duplicate attach, GPA bounds, reset, stale DMA and IRQ, disconnect");
+	puts("PASS eventfd, duplicate reply and attach, GPA bounds, reset, stale DMA and IRQ, disconnect");
 }

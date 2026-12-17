@@ -21,7 +21,7 @@ struct network {
 	uint64_t generation;
 	unsigned long rx, tx, dropped;
 	unsigned int count;
-	struct pollfd fds[1026];
+	struct pollfd fds[1028];
 	bool overflow;
 };
 
@@ -194,15 +194,15 @@ static int revents(int idx, void *opaque)
 	       (ev & POLLHUP ? SLIRP_POLL_HUP : 0);
 }
 
-int net_poll(struct network *net, struct pollfd *fds, int timeout)
+int net_poll(struct network *net, struct pollfd *fds, unsigned count, int timeout)
 {
 	uint32_t ms = timeout;
 	int rc;
 
 	if (!net || !net->stack)
-		return poll(fds, 2, timeout);
-	memcpy(net->fds, fds, 2 * sizeof(*fds));
-	net->count = 2;
+		return poll(fds, count, timeout);
+	memcpy(net->fds, fds, count * sizeof(*fds));
+	net->count = count;
 	slirp_pollfds_fill(net->stack, &ms, add_fd, net);
 	if (net->overflow) {
 		errno = EMFILE;
@@ -210,7 +210,7 @@ int net_poll(struct network *net, struct pollfd *fds, int timeout)
 	}
 	rc = poll(net->fds, net->count, ms == UINT32_MAX ? -1 : (int)ms);
 	if (rc >= 0) {
-		memcpy(fds, net->fds, 2 * sizeof(*fds));
+		memcpy(fds, net->fds, count * sizeof(*fds));
 		slirp_pollfds_poll(net->stack, 0, revents, net);
 	}
 	return rc;
@@ -230,10 +230,10 @@ int net_create(struct network **net, int fd, net_rx_fn rx, void *opaque)
 	return -1;
 }
 void net_close(struct network *net) { (void)net; }
-int net_poll(struct network *net, struct pollfd *fds, int timeout)
+int net_poll(struct network *net, struct pollfd *fds, unsigned count, int timeout)
 {
 	(void)net;
-	return poll(fds, 2, timeout);
+	return poll(fds, count, timeout);
 }
 int net_reset(struct network *net, uint64_t generation)
 {

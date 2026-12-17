@@ -60,7 +60,7 @@ static int service(struct vio_bus *bus, int fd, int disk, off_t size, struct fra
 	if (n < (ssize_t)sizeof(f->h) || f->h.version != HIO_VERSION ||
 	    f->h.len != (size_t)n - sizeof(f->h))
 		goto invalid;
-	if (f->h.type == HIO_VIO_STATE) {
+	if (f->h.type == HIO_VIO_EXIT) {
 		if (!vio_service(bus, &f->h, f->bytes))
 			return 0;
 		return errno == ESTALE || errno == EPIPE ? 0 : -1;
@@ -96,7 +96,7 @@ static int run(struct vio_bus *bus, int fd, int disk, unsigned long long sequenc
 	struct stat st;
 	struct frame msg = { .h = { HIO_VERSION, HIO_RUN, 0, sequence, 0 } };
 	struct frame input = { .h = { HIO_VERSION, HIO_RX, 0, 0, 0 } };
-	struct pollfd p[] = { {fd, POLLIN, 0}, {STDIN_FILENO, POLLIN, 0} };
+	struct pollfd p[2 + HVI_SLOTS] = { {fd, POLLIN, 0}, {STDIN_FILENO, POLLIN, 0} };
 	unsigned long long requests = 0;
 
 	if (fstat(disk, &st))
@@ -108,11 +108,13 @@ static int run(struct vio_bus *bus, int fd, int disk, unsigned long long sequenc
 	bus->bytes = st.st_size;
 	if (bus->enabled && vio_attach(bus))
 		return -1;
+	for (unsigned i = 0; i < HVI_SLOTS; i++)
+		p[2 + i] = (struct pollfd){ bus->kick[i], POLLIN, 0 };
 	msg.h.block = (st.st_size + HIO_BLOCK_SIZE - 1) / HIO_BLOCK_SIZE;
 	if (send_frame(fd, &msg))
 		return -1;
 	for (;;) {
-		int rc = net_poll(bus->net, p, input.h.len ? 20 : -1);
+		int rc = net_poll(bus->net, p, 2 + HVI_SLOTS, input.h.len ? 20 : -1);
 
 		if (rc < 0 && errno == EINTR)
 			continue;
@@ -133,6 +135,19 @@ static int run(struct vio_bus *bus, int fd, int disk, unsigned long long sequenc
 		} else if (p[0].revents & (POLLERR | POLLNVAL)) {
 			errno = EIO;
 			return -1;
+		}
+		for (unsigned i = 0; i < HVI_SLOTS; i++) {
+			uint64_t kicks;
+
+			if (!(p[2 + i].revents & POLLIN))
+				continue;
+			if (read(bus->kick[i], &kicks, sizeof(kicks)) != sizeof(kicks)) {
+				if (errno == EINTR || errno == EAGAIN)
+					continue;
+				return -1;
+			}
+			if (vio_dispatch(bus, i) && errno != ESTALE && errno != EPIPE)
+				return -1;
 		}
 		if (p[1].revents) {
 			ssize_t n = read(STDIN_FILENO, input.bytes, HIO_CONSOLE_MAX);
@@ -163,7 +178,7 @@ static int run(struct vio_bus *bus, int fd, int disk, unsigned long long sequenc
 int machine_run(int fd, int disk, unsigned long long sequence)
 {
 	const char *mode = getenv("HOSTED_VIRTIO");
-	struct vio_bus bus = { .disk = disk, .fd = fd,
+	struct vio_bus bus = { .kick = { -1, -1 }, .disk = disk, .fd = fd,
 			       .enabled = mode && !strcmp(mode, "1") };
 	int rc, saved;
 
@@ -171,6 +186,9 @@ int machine_run(int fd, int disk, unsigned long long sequence)
 		return -1;
 	rc = run(&bus, fd, disk, sequence);
 	saved = errno;
+	for (unsigned i = 0; i < HVI_SLOTS; i++)
+		if (bus.kick[i] >= 0)
+			close(bus.kick[i]);
 	vio_report(&bus);
 	net_close(bus.net);
 	errno = saved;

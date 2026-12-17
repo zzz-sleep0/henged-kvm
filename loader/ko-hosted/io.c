@@ -20,6 +20,10 @@ struct hosted_io {
 	wait_queue_head_t poll;
 	struct hosted_vm *vm;
 	struct hosted_bus bus;
+	struct hvi_exit access;
+	u64 slot;
+	long result;
+	bool config;
 	bool opened, started, live;
 	atomic_t rx_kick, net_kick;
 	bool net, net_reset;
@@ -71,6 +75,8 @@ static int io_release(struct inode *inode, struct file *file)
 	hosted_io_detach(io);
 	mutex_lock(&io->lock);
 	io->opened = false;
+	if (!io->live)
+		hvi_release(&io->bus);
 	mutex_unlock(&io->lock);
 	return 0;
 }
@@ -113,6 +119,8 @@ void hosted_io_end(struct hosted_io *io)
 {
 	mutex_lock(&io->lock);
 	io->live = false;
+	if (!io->opened)
+		hvi_release(&io->bus);
 	if (io->net_drops)
 		pr_warn("hosted: net dropped %llu frames\n", io->net_drops);
 	if (io->dropped)
@@ -225,7 +233,7 @@ static __poll_t io_poll(struct file *file, poll_table *wait)
 	poll_wait(file, &io->poll, wait);
 	mutex_lock(&io->lock);
 	if (io->phase == IO_READY || !kfifo_is_empty(&io->tx) ||
-	    io->bus.changed || io->net_reset || !kfifo_is_empty(&io->net_tx))
+	    io->net_reset || !kfifo_is_empty(&io->net_tx))
 		mask |= EPOLLIN;
 	if (io->started && !io->live)
 		mask |= EPOLLHUP;
@@ -246,15 +254,19 @@ static ssize_t io_read(struct file *file, char __user *buf, size_t count, loff_t
 		return -EMSGSIZE;
 	mutex_lock(&io->lock);
 	if (io->phase == IO_READY) {
-		msg.h.type = HIO_READ;
+		if (io->config) {
+			msg.h.type = HIO_VIO_EXIT;
+			msg.h.len = sizeof(io->access);
+			memcpy(msg.data, &io->access, msg.h.len);
+		} else {
+			msg.h.type = HIO_READ;
+		}
 		msg.h.id = io->serial;
-		msg.h.block = io->index;
+		msg.h.block = io->config ? io->slot : io->index;
 		WRITE_ONCE(io->phase, IO_SENT);
 	} else if (!kfifo_is_empty(&io->tx)) {
 		msg.h.type = HIO_TX;
 		msg.h.len = kfifo_out(&io->tx, msg.data, HIO_CONSOLE_MAX);
-	} else if (io->bus.changed) {
-		hvi_snapshot(&io->bus, &msg.h, msg.data);
 	} else if (io->net_reset) {
 		msg.h.type = HIO_NET_RESET;
 		msg.h.id = io->generation;
@@ -277,10 +289,9 @@ static ssize_t io_read(struct file *file, char __user *buf, size_t count, loff_t
 	if (!copy_to_user(buf, &msg, rc))
 		return rc;
 	mutex_lock(&io->lock);
-	if (msg.h.type == HIO_READ && msg.h.id == io->serial && io->phase == IO_SENT)
+	if ((msg.h.type == HIO_READ || msg.h.type == HIO_VIO_EXIT) &&
+	    msg.h.id == io->serial && io->phase == IO_SENT)
 		WRITE_ONCE(io->phase, IO_READY);
-	else if (msg.h.type == HIO_VIO_STATE)
-		io->bus.changed |= BIT(msg.h.block);
 	else if (msg.h.type == HIO_NET_RESET)
 		io->net_reset = true;
 	else if (msg.h.type == HIO_NET_TX)
@@ -310,7 +321,7 @@ static ssize_t io_write(struct file *file, const char __user *buf, size_t count,
 		if (h.len || h.block || h.id)
 			return -EINVAL;
 		mutex_lock(&io->lock);
-		if (io->started || io->net || io->bus.dev[HVI_NET].config.id)
+		if (io->started || io->net || io->bus.kick[HVI_NET])
 			rc = -EBUSY;
 		else
 			io->net = true;
@@ -330,13 +341,31 @@ static ssize_t io_write(struct file *file, const char __user *buf, size_t count,
 	}
 	mutex_lock(&io->lock);
 	if (h.type == HIO_VIO_ATTACH) {
-		if (io->started || h.id || h.len != sizeof(struct hvi_device) ||
+		if (io->started || h.len ||
 		    (h.block == HVI_NET && io->net))
 			rc = -EINVAL;
 		else
-			rc = hvi_attach(&io->bus, h.block, payload) ?: count;
+			rc = hvi_attach(&io->bus, h.block, h.id) ?: count;
 	} else if (!io->live) {
 		rc = -EPIPE;
+	} else if (h.type == HIO_VIO_REPLY) {
+		struct hvi_reply *reply = payload;
+
+		if (!io->config || io->phase != IO_SENT ||
+		    h.block != io->slot || h.id != io->serial)
+			rc = -ESTALE;
+		else if (h.len != sizeof(*reply) || reply->reserved ||
+			 reply->dma_enabled > 1)
+			rc = -EINVAL;
+		else {
+			if (reply->dma_enabled)
+				io->bus.enabled |= BIT(io->slot);
+			else
+				io->bus.enabled &= ~BIT(io->slot);
+			io->result = reply->result;
+			WRITE_ONCE(io->phase, IO_DONE);
+			wake_up(&io->vm->vcpu.wait);
+		}
 	} else if (h.type == HIO_VIO_IRQ) {
 		rc = h.len ? -EINVAL : hvi_interrupt(&io->bus, h.block, h.id);
 		if (!rc) {
@@ -367,7 +396,7 @@ static ssize_t io_write(struct file *file, const char __user *buf, size_t count,
 		}
 	} else if ((h.type == HIO_DATA && h.len == HIO_BLOCK_SIZE) ||
 		   (h.type == HIO_ERROR && !h.len)) {
-		if (io->phase != IO_SENT || h.id != io->serial || h.block != io->index) {
+		if (io->config || io->phase != IO_SENT || h.id != io->serial || h.block != io->index) {
 			rc = -ESTALE;
 		} else {
 			if (h.len)
@@ -395,19 +424,46 @@ bool hosted_io_vio_claim(struct hosted_io *io)
 
 bool hosted_io_vio_disk(struct hosted_io *io)
 {
-	return io && io->bus.dev[HVI_DISK].config.id;
+	return io && io->bus.kick[HVI_DISK];
 }
 
 long hosted_io_virtio(struct hosted_io *io, u64 op, u64 slot, u64 arg)
 {
-	long rc;
+	long rc = HOSTED_EINVAL;
+	struct hosted_vcpu *vcpu;
 
-	if (!io)
+	if (!io || slot >= HVI_SLOTS || !io->bus.kick[slot])
 		return op == HOSTED_VIO_ID ? 0 : HOSTED_ENOSYS;
+	vcpu = &io->vm->vcpu;
 	mutex_lock(&io->lock);
-	rc = hvi_call(&io->bus, &io->vm->files.ram, op, slot, arg);
-	if (io->bus.changed)
-		wake_up(&io->poll);
+	/* Queue doorbells are posted writes, like KVM ioeventfd. */
+	if (op == HOSTED_VIO_KICK) {
+		if (arg < HVI_QUEUES) {
+			eventfd_signal(io->bus.kick[slot], 1);
+			rc = 0;
+		}
+		goto out;
+	}
+	if (irqs_disabled() || in_atomic())
+		goto out;
+	if (op == HOSTED_VIO_SET_STATUS && !arg)
+		hvi_revoke(&io->bus, slot);
+	/* Equivalent to the pending MMIO access in arm64/kvm/mmio.c.
+	 * Retain the worker stack until userspace supplies the return value. */
+	io->access = (struct hvi_exit){ io->bus.generation[slot], op, arg };
+	io->slot = slot;
+	io->serial++;
+	io->config = true;
+	WRITE_ONCE(io->phase, IO_READY);
+	mutex_unlock(&io->lock);
+	wake_up(&io->poll);
+	wait_event_timeout(vcpu->wait, READ_ONCE(io->phase) == IO_DONE ||
+			   READ_ONCE(vcpu->request) != HOSTED_FORCE_NONE, 5 * HZ);
+	mutex_lock(&io->lock);
+	rc = io->phase == IO_DONE ? io->result : HOSTED_EBUSY;
+	io->config = false;
+	WRITE_ONCE(io->phase, IO_IDLE);
+out:
 	mutex_unlock(&io->lock);
 	return rc;
 }

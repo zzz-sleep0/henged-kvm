@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Hosted little-endian split rings, no indirect, packed or event-index features. */
 #include <errno.h>
+#include <sys/eventfd.h>
+#include <linux/types.h>
+#include "../abi/hosted-abi.h"
 #include <linux/virtio_blk.h>
 #include <linux/virtio_net.h>
 #include <linux/virtio_ring.h>
@@ -53,33 +56,37 @@ static int send_msg(int fd, const void *msg, size_t n)
 
 int vio_attach(struct vio_bus *bus)
 {
-	struct {
-		struct hosted_io_header h;
-		struct hvi_device cfg;
-	} msg = {
-		.h = { HIO_VERSION, HIO_VIO_ATTACH, sizeof(msg.cfg), 0, HVI_DISK },
-		.cfg = { .id = 2, .queues = 1, .features = FEATURE(32) |
-			 FEATURE(VIRTIO_BLK_F_RO) | FEATURE(VIRTIO_BLK_F_SEG_MAX) |
-			 FEATURE(VIRTIO_BLK_F_SIZE_MAX) },
-	};
 	struct virtio_blk_config disk = {
 		.capacity = (bus->bytes + 511) / 512,
 		.seg_max = SEGMENTS, .size_max = SEGMENT_BYTES,
 	};
 	const uint8_t mac[] = { 2, 0x48, 0x4c, 0, 0, 1 };
 
-	memcpy(msg.cfg.config, &disk, offsetof(struct virtio_blk_config, seg_max) +
-	       sizeof(disk.seg_max));
-	if (send_msg(bus->fd, &msg, sizeof(msg)))
-		return -1;
-	if (!bus->net)
-		return 0;
-	msg.h.block = HVI_NET;
-	msg.cfg = (struct hvi_device){
-		.id = 1, .queues = 2, .features = FEATURE(32) | FEATURE(VIRTIO_NET_F_MAC),
+	bus->cfg[HVI_DISK] = (struct hvi_device){
+		.id = 2, .queues = 1, .features = FEATURE(32) |
+			FEATURE(VIRTIO_BLK_F_RO) | FEATURE(VIRTIO_BLK_F_SEG_MAX) |
+			FEATURE(VIRTIO_BLK_F_SIZE_MAX),
 	};
-	memcpy(msg.cfg.config, mac, sizeof(mac));
-	return send_msg(bus->fd, &msg, sizeof(msg));
+	memcpy(bus->cfg[HVI_DISK].config, &disk, 16);
+	if (bus->net) {
+		bus->cfg[HVI_NET] = (struct hvi_device){
+			.id = 1, .queues = 2, .features = FEATURE(32) | FEATURE(VIRTIO_NET_F_MAC),
+		};
+		memcpy(bus->cfg[HVI_NET].config, mac, sizeof(mac));
+	}
+	for (unsigned i = 0; i < HVI_SLOTS; i++) {
+		if (!bus->cfg[i].id)
+			continue;
+		bus->kick[i] = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+		if (bus->kick[i] < 0)
+			return -1;
+		struct hosted_io_header h = {
+			HIO_VERSION, HIO_VIO_ATTACH, 0, bus->kick[i], i
+		};
+		if (send_msg(bus->fd, &h, sizeof(h)))
+			return -1;
+	}
+	return 0;
 }
 
 /* No long-lived guest pointers. Every page access checks the generation. */
@@ -273,38 +280,99 @@ int vio_receive(void *opaque, const void *pkt, size_t n)
 	return complete(bus, HVI_NET, 0, &c, pos == n ? n : 0);
 }
 
+static long config_access(struct vio_bus *bus, unsigned slot, uint64_t op, uint64_t arg)
+{
+	struct hvi_device *cfg = &bus->cfg[slot];
+	struct hvi_state *s = &bus->state[slot];
+	unsigned q = arg % HVI_PAGE;
+
+	switch (op) {
+	case HOSTED_VIO_ID:
+		return cfg->id;
+	case HOSTED_VIO_CONFIG:
+		return arg < sizeof(cfg->config) ? cfg->config[arg] : HOSTED_EINVAL;
+	case HOSTED_VIO_FEATURES:
+		return cfg->features;
+	case HOSTED_VIO_ACCEPT:
+		if (s->status != 3 || arg & ~cfg->features || !(arg & FEATURE(32)))
+			break;
+		s->accepted = arg;
+		return 0;
+	case HOSTED_VIO_STATUS:
+		return s->status;
+	case HOSTED_VIO_SET_STATUS:
+		if (!arg) {
+			*s = (struct hvi_state){0};
+			return 0;
+		}
+		if (arg > 255 || (arg & s->status) != s->status)
+			break;
+		if (!(arg & 128) && arg != s->status &&
+		    !((s->status == 0 && arg == 1) ||
+		      (s->status == 1 && arg == 3) ||
+		      (s->status == 3 && s->accepted && arg == 11) ||
+		      (s->status == 11 && arg == HVI_READY)))
+			break;
+		if (arg == HVI_READY)
+			for (unsigned i = 0; i < cfg->queues; i++)
+				if (!s->ring[i])
+					return HOSTED_EINVAL;
+		s->status = arg;
+		return 0;
+	case HOSTED_VIO_BIND:
+		if (s->status != 11 || q >= cfg->queues || s->ring[q] || arg < HVI_PAGE)
+			break;
+		s->ring[q] = arg - q;
+		return 0;
+	}
+	return HOSTED_EINVAL;
+}
+
 int vio_service(struct vio_bus *bus, const struct hosted_io_header *h, const void *payload)
 {
-	struct hvi_state state;
-	struct vio_device *d;
-	unsigned slot;
-	struct chain c;
+	struct hvi_exit x;
+	struct {
+		struct hosted_io_header h;
+		struct hvi_reply r;
+	} reply = { .h = { HIO_VERSION, HIO_VIO_REPLY, sizeof(reply.r), h->id, h->block } };
 
 	if (!bus->enabled || h->block >= HVI_SLOTS || !h->id ||
-	    h->len != sizeof(state) || (h->block == HVI_NET && !bus->net))
+	    h->len != sizeof(x) || !bus->cfg[h->block].id)
 		return invalid();
-	memcpy(&state, payload, sizeof(state));
-	slot = h->block;
-	d = &bus->device[slot];
-	if (h->id != d->generation) {
-		memset(d, 0, sizeof(*d));
-		d->generation = h->id;
-		if (slot == HVI_NET && net_reset(bus->net, h->id))
+	memcpy(&x, payload, sizeof(x));
+	unsigned slot = h->block;
+	struct vio_device *d = &bus->device[slot];
+	if (d->generation != x.generation) {
+		*d = (struct vio_device){ .generation = x.generation };
+		bus->state[slot] = (struct hvi_state){0};
+		if (slot == HVI_NET && net_reset(bus->net, x.generation))
 			return -1;
 	}
-	if (state.status != HVI_READY) {
+	reply.r.result = config_access(bus, slot, x.op, x.arg);
+	reply.r.dma_enabled = bus->state[slot].status == HVI_READY;
+	if (send_msg(bus->fd, &reply, sizeof(reply)))
+		return -1;
+	if (!reply.r.dma_enabled) {
 		d->ready = false;
 		return 0;
 	}
+	return d->ready ? 0 : vio_dispatch(bus, slot);
+}
+
+int vio_dispatch(struct vio_bus *bus, unsigned slot)
+{
+	struct hvi_state state = bus->state[slot];
+	struct vio_device *d = &bus->device[slot];
+	struct chain c;
+
+	if (state.status != HVI_READY)
+		return 0;
 	if (!d->ready) {
-		for (unsigned i = 0; i < (slot == HVI_NET ? 2u : 1u); i++) {
-			if (!state.ring[i] || state.ring[i] % HVI_PAGE)
-				return invalid();
+		for (unsigned i = 0; i < bus->cfg[slot].queues; i++)
 			d->q[i].base = state.ring[i];
-		}
 		d->ready = true;
 		fprintf(stderr, "virtio-%s ready generation=%llu features=%#llx\n",
-			slot ? "net" : "blk", (unsigned long long)h->id,
+			slot ? "net" : "blk", (unsigned long long)d->generation,
 			(unsigned long long)state.accepted);
 	}
 	/* Disk queue 0, net TX queue 1. RX consumes buffers on arrival. */

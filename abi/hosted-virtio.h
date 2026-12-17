@@ -12,18 +12,14 @@
 #define HVI_SIZE 128
 #define HVI_ALIGN 16
 #define HVI_PAGE 4096
-#define HVI_READY 15 /* ACKNOWLEDGE | DRIVER | FEATURES_OK | DRIVER_OK */
-struct hvi_device {
-	__aligned_u64 features;
-	__u32 id, queues;
-	__u8 config[64];
+/* Hosted calls supply the register operation instead of an MMIO fault IPA.
+ * The frame ID identifies one outstanding access, block identifies the slot. */
+struct hvi_exit {
+	__aligned_u64 generation, op, arg;
 };
-
-/* One snapshot per wakeup. Multiple kicks can coalesce. */
-struct hvi_state {
-	__aligned_u64 ring[HVI_QUEUES];
-	__aligned_u64 accepted;
-	__u32 status, kicks;
+struct hvi_reply {
+	__aligned_s64 result;
+	__u32 dma_enabled, reserved;
 };
 
 /* Guest physical access is scoped to a live device generation. No host PFNs. */

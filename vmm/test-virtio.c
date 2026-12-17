@@ -54,13 +54,10 @@ static void check_arp(struct vio_bus *bus, int fd)
 		0,1,8,0,6,4,0,1, 2,72,76,0,0,1, 10,0,2,15,
 		0,0,0,0,0,0, 10,0,2,2,
 	};
-	struct hosted_io_header h = { HIO_VERSION, HIO_VIO_STATE,
-				       sizeof(struct hvi_state), generation, HVI_NET };
-	struct hvi_state state = {
-		.ring = { 4096, 8192 },
-		.accepted = FEATURE(32) | FEATURE(VIRTIO_NET_F_MAC),
-		.status = HVI_READY, .kicks = 3,
+	bus->state[HVI_NET] = (struct hvi_state){
+		.ring = { 4096, 8192 }, .status = HVI_READY,
 	};
+	bus->cfg[HVI_NET].queues = 2;
 	struct split *rx = (void *)(ram + 4096);
 	struct split *tx = (void *)(ram + 8192);
 
@@ -74,7 +71,9 @@ static void check_arp(struct vio_bus *bus, int fd)
 	tx->desc[1] = (struct vring_desc){ 20480, sizeof(arp), 0, 0 };
 	memcpy(ram + 20480, arp, sizeof(arp));
 	tx->avail = 1;
-	assert(!vio_service(bus, &h, &state));
+	bus->device[HVI_NET].generation = generation;
+	assert(!net_reset(bus->net, generation));
+	assert(!vio_dispatch(bus, HVI_NET));
 	irq(fd, HVI_NET);
 	irq(fd, HVI_NET);
 	assert(tx->used == 1 && !tx->done[0].len && rx->used == 1);
@@ -89,9 +88,9 @@ static void check_arp(struct vio_bus *bus, int fd)
 int main(void)
 {
 	struct vio_bus bus = { .enabled = true, .bytes = 512 };
-	struct hosted_io_header h = { HIO_VERSION, HIO_VIO_STATE,
-				       sizeof(struct hvi_state), 1, HVI_DISK };
-	struct hvi_state state = { .ring = { HVI_PAGE }, .status = HVI_READY };
+	bus.state[HVI_DISK] = (struct hvi_state){ .ring = { HVI_PAGE }, .status = HVI_READY };
+	bus.cfg[HVI_DISK].queues = 1;
+	bus.device[HVI_DISK].generation = generation;
 	struct split *ring = (void *)(ram + HVI_PAGE);
 	struct chain chain;
 	int pair[2];
@@ -108,11 +107,11 @@ int main(void)
 	ring->desc[2] = (struct vring_desc){ 13000, 1, VRING_DESC_F_WRITE, 0 };
 	ring->avail = 1;
 	ram[13000] = 255;
-	assert(!vio_service(&bus, &h, &state));
+	assert(!vio_dispatch(&bus, HVI_DISK));
 	irq(pair[1], HVI_DISK);
 	assert(!memcmp(ram + 12100, "ABC", 3) && !ram[13000]);
 	assert(ring->used == 1 && ring->done[0].len == 513);
-	assert(!vio_service(&bus, &h, &state) && ring->used == 1);
+	assert(!vio_dispatch(&bus, HVI_DISK) && ring->used == 1);
 	ring->desc[0].next = 0;
 	assert(decode(ring, 0, &chain) < 0);
 	ring->desc[0].next = HVI_SIZE;
@@ -123,25 +122,25 @@ int main(void)
 	ring->desc[1].addr = 12100;
 	ring->avail = 2;
 	ram[8192] = VIRTIO_BLK_T_OUT;
-	assert(!vio_service(&bus, &h, &state));
+	assert(!vio_dispatch(&bus, HVI_DISK));
 	irq(pair[1], HVI_DISK);
 	assert(ram[13000] == VIRTIO_BLK_S_UNSUPP);
 	ring->avail = 3;
 	ram[8192] = VIRTIO_BLK_T_IN;
 	ram[8200] = 1;
-	assert(!vio_service(&bus, &h, &state));
+	assert(!vio_dispatch(&bus, HVI_DISK));
 	irq(pair[1], HVI_DISK);
 	assert(ram[13000] == VIRTIO_BLK_S_IOERR);
 	ring->avail += HVI_SIZE + 1;
-	assert(vio_service(&bus, &h, &state) < 0 && errno == EPROTO);
+	assert(vio_dispatch(&bus, HVI_DISK) < 0 && errno == EPROTO);
 	generation++;
-	assert(vio_service(&bus, &h, &state) < 0 && errno == ESTALE);
-	h.id++;
+	assert(vio_dispatch(&bus, HVI_DISK) < 0 && errno == ESTALE);
+	bus.device[0] = (struct vio_device){ .generation = generation };
 	ring->avail = ring->used = 0;
-	assert(!vio_service(&bus, &h, &state));
+	assert(!vio_dispatch(&bus, HVI_DISK));
 	assert(bus.device[0].q[0].cursor == 0);
 	bus.device[0].q[0].cursor = UINT16_MAX;
-	assert(!vio_service(&bus, &h, &state));
+	assert(!vio_dispatch(&bus, HVI_DISK));
 	irq(pair[1], HVI_DISK);
 	assert(!ring->used && ring->done[QMASK].len == 1);
 	bus.device[1].generation = generation;

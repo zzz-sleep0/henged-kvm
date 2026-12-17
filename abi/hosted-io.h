@@ -21,8 +21,9 @@ enum hosted_io_type {
 	HIO_NET_TX = 8,     /* KO -> VMM Ethernet, id = generation */
 	HIO_NET_RX = 9,     /* VMM -> KO Ethernet, same generation */
 	HIO_NET_RESET = 10, /* KO -> VMM, discard old connections */
-	HIO_VIO_ATTACH = 11, /* before RUN, block=slot, payload hvi_device */
-	HIO_VIO_STATE = 12,  /* KO -> VMM, block=slot, id=generation, hvi_state */
+	HIO_VIO_ATTACH = 11, /* before RUN, block=slot, id=eventfd */
+	HIO_VIO_EXIT = 12,   /* KO -> VMM, hvi_exit */
+	HIO_VIO_REPLY = 14,  /* VMM -> KO, hvi_reply */
 	HIO_VIO_IRQ = 13,    /* VMM -> KO, block=slot, id=generation */
 };
 struct hosted_io_header {
