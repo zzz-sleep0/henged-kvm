@@ -48,6 +48,8 @@ the guest-side execution-trap and hardware-state layers are integrated into
 | `0033-hosted-console-rx.patch` | Console input |
 | `0034-hosted-console-wakeup.patch` | Wake the hvc console on input |
 | `0036-virtio-hosted.patch` | Shared transport for virtio-blk and virtio-net |
+| `0037-hosted-vcpu-events.patch` | Per-CPU IRQ masks, clock events and Hosted IPI delivery |
+| `0038-hosted-secondary.patch` | Eight-CPU DT, private call gates and secondary startup on the guest swapper root |
 
 Numbers 0026 and 0035 remain unused after retiring the private block and
 network drivers. Apply all remaining patches in filename order.

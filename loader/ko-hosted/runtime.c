@@ -12,6 +12,8 @@
 #include <linux/string.h>
 #include <linux/types.h>
 #include <linux/vmalloc.h>
+#include <linux/workqueue.h>
+#include <linux/cpu.h>
 #include <asm/page.h>
 #include <asm/pgtable-hwdef.h>
 #include <asm/pgtable-types.h>
@@ -182,9 +184,13 @@ extern char fwd_vec_blob_start[], fwd_vec_blob_end[];
 extern char irq_stub_blob_start[], irq_stub_blob_end[];
 extern char irq_stub_call_ptr[];
 
+#define VCPU_BYTES (PROBE_SHARED_PAGES * PROBE_PAGE_SIZE)
+#define SMP_PAGES (PROBE_SHARED_PAGES * HOSTED_MAX_VCPUS)
+
 struct probe_alloc {
+	unsigned int pages;
 	struct page *shared_block;
-	struct page *shared[PROBE_SHARED_PAGES];
+	struct page *shared[SMP_PAGES];
 	struct page *tables[PROBE_MAX_TABLES];
 	unsigned int nr_tables;
 	void *map;
@@ -192,6 +198,44 @@ struct probe_alloc {
 };
 
 #define HOSTED_IRQ_VECTOR_MAGIC 0x51a7ULL
+
+/* Owned by the primary worker until every queued secondary has retired. */
+struct hosted_secondary {
+	struct work_struct work;
+	struct hosted_vcpu *cpu;
+	struct sdata *sd;
+	bool started;
+};
+
+struct hosted_smp {
+	u64 entry;
+	struct hosted_secondary slots[HOSTED_MAX_VCPUS];
+};
+
+static long hosted_start_secondary(struct hosted_vcpu *cpu, struct sdata *sd,
+				   u64 id, u64 entry);
+
+static void hosted_sync_local(void *icache)
+{
+	/* Arrival through the host IRQ path already invalidates guest TLBs.
+	 * A worker in the host cannot re-enter without a local invalidate. */
+	if (icache)
+		asm volatile("dsb sy\n\tic iallu\n\tdsb sy\n\tisb" ::: "memory");
+}
+
+static void hosted_sync_peers(struct hosted_vcpu *cpu, bool icache)
+{
+	cpumask_t peers;
+	unsigned int i;
+
+	cpumask_clear(&peers);
+	for (i = 0; i < HOSTED_MAX_VCPUS; i++)
+		if (READ_ONCE(cpu->vm->vcpus[i].state) == HOSTED_VCPU_RUNNING)
+			cpumask_set_cpu(i, &peers);
+	preempt_disable();
+	smp_call_function_many(&peers, hosted_sync_local, icache ? cpu : NULL, true);
+	preempt_enable();
+}
 
 static void set_probe_detail(struct hosted_vcpu *vcpu, const char *detail)
 {
@@ -793,17 +837,19 @@ static void host_handler(struct sdata *sd, struct hosted_vcpu *vcpu)
 			ev->event_latch = true;
 		break;
 	case HOSTED_CALL_TLBI:
-		/* Both edges of switch.S invalidate the local EL1 TLB.
-		 * This covers the sole vCPU without an IS/OS broadcast.
-		 */
 		if (a0 || a1 || a2)
 			sd->retval = HOSTED_EINVAL;
+		else if (vcpu->vm->smp)
+			hosted_sync_peers(vcpu, false);
 		break;
 	case HOSTED_CALL_ICACHE:
 		if (a0 || a1 || a2)
 			sd->retval = HOSTED_EINVAL;
-		else
-			asm volatile("dsb sy\n\tic iallu\n\tdsb sy\n\tisb" ::: "memory");
+		else {
+			hosted_sync_local(vcpu);
+			if (vcpu->vm->smp)
+				hosted_sync_peers(vcpu, true);
+		}
 		break;
 	case HOSTED_CALL_EVENT_POLL:
 		sd->retval = a1 || a2 ? HOSTED_EINVAL : hosted_claim_events(vcpu, a0);
@@ -878,6 +924,8 @@ static void host_handler(struct sdata *sd, struct hosted_vcpu *vcpu)
 			sd->retval = HOSTED_OK;
 		break;
 	case HOSTED_CALL_SMP_CPU:
+		sd->retval = a2 ? HOSTED_EINVAL : hosted_start_secondary(vcpu, sd, a0, a1);
+		break;
 	case HOSTED_CALL_MEMORY:
 		sd->retval = HOSTED_EPERM;
 		break;
@@ -968,7 +1016,7 @@ static void probe_release(struct probe_alloc *a)
 	}
 	if (a->shared_block) {
 		__free_pages(a->shared_block,
-			     get_order(PROBE_SHARED_PAGES * PROBE_PAGE_SIZE));
+			     get_order(a->pages * PROBE_PAGE_SIZE));
 		a->shared_block = NULL;
 	}
 	memset(a->shared, 0, sizeof(a->shared));
@@ -1160,14 +1208,15 @@ static int probe_setup(struct probe_alloc *a, u64 extra_va, u64 extra_pa,
 	    irq_call_off + sizeof(u64) > irq_stub_size || (irq_call_off & 7))
 		return -EINVAL;
 
+	a->pages = fwd_stub && !extra_va ? SMP_PAGES : PROBE_SHARED_PAGES;
 	a->shared_block = alloc_pages(GFP_KERNEL | __GFP_ZERO,
-				      get_order(PROBE_SHARED_PAGES * PROBE_PAGE_SIZE));
+				      get_order(a->pages * PROBE_PAGE_SIZE));
 	if (!a->shared_block)
 		return -ENOMEM;
-	for (i = 0; i < PROBE_SHARED_PAGES; i++)
+	for (i = 0; i < a->pages; i++)
 		a->shared[i] = nth_page(a->shared_block, i);
 
-	a->map = vmap(a->shared, PROBE_SHARED_PAGES, VM_MAP | VM_ALLOC,
+	a->map = vmap(a->shared, a->pages, VM_MAP | VM_ALLOC,
 		      __pgprot(PROBE_PTE_ATTR | PTE_PXN));
 	if (!a->map)
 		return -ENOMEM;
@@ -1345,7 +1394,7 @@ static int probe_prepare(struct hosted_vcpu *vcpu)
 		set_probe_detail(vcpu, hosted_runtime_missing());
 		return -ENOENT;
 	}
-	if (smp_processor_id() != 0) {
+	if (smp_processor_id() != vcpu->id) {
 		set_probe_detail(vcpu, "not-cpu0");
 		return -EOPNOTSUPP;
 	}
@@ -1581,6 +1630,114 @@ static int probe_find_sym(const char *buf, size_t size, const char *name,
 	return -ENOENT;
 }
 
+static void hosted_secondary_worker(struct work_struct *work)
+{
+	struct hosted_secondary *slot = container_of(work, struct hosted_secondary, work);
+	struct hosted_vcpu *cpu = slot->cpu;
+	struct probe_alloc a = { .map = (void *)slot->sd->guest_arg2, .sd = slot->sd };
+	int rc;
+
+	if (smp_processor_id() != cpu->id || read_sysreg(CurrentEL) != CurrentEL_EL1 ||
+	    read_sysreg(cntfrq_el0) != cpu->arch.events.hz) {
+		hosted_abort_group(cpu);
+		return;
+	}
+	rc = probe_flush_and_enter(cpu, &a, false, true, false);
+	if (rc != -ECANCELED || !READ_ONCE(cpu->request))
+		hosted_abort_group(cpu);
+}
+
+static long hosted_start_secondary(struct hosted_vcpu *cpu, struct sdata *sd,
+				   u64 id, u64 entry)
+{
+	struct hosted_smp *group = cpu->vm->smp;
+	struct hosted_secondary *slot;
+	unsigned int i;
+	u64 leaf;
+
+	if (cpu->id || !group || !id || id >= HOSTED_MAX_VCPUS ||
+	    entry != group->entry || id >= nr_cpu_ids || !cpu_online(id))
+		return HOSTED_EINVAL;
+	slot = &group->slots[id];
+	if (slot->started)
+		return HOSTED_EBUSY;
+	for (i = 0; i < PROBE_SHARED_PAGES; i++) {
+		if (probe_walk_guest_leaf(cpu->arch.boot.ram, sd->guest_ttbr,
+			slot->sd->guest_arg2 + i * PROBE_PAGE_SIZE, &leaf) ||
+		    leaf != slot->cpu->arch.boot.shared_hpa[i])
+			return HOSTED_EPERM;
+	}
+	slot->sd->guest_ttbr = sd->guest_ttbr;
+	slot->sd->guest_entry = entry;
+	slot->cpu->arch.events.hz = cpu->arch.events.hz;
+	slot->started = hosted_queue_secondary(id, &slot->work);
+	return slot->started ? HOSTED_OK : HOSTED_EBUSY;
+}
+
+static int hosted_create_group(struct hosted_vcpu *boot, struct probe_alloc *a,
+			       u64 secondary)
+{
+	struct hosted_smp *group;
+	unsigned int i, n;
+
+	if (a->pages != SMP_PAGES)
+		return -EINVAL;
+	group = kzalloc(sizeof(*group), GFP_KERNEL);
+	if (!group)
+		return -ENOMEM;
+	boot->vm->smp = group;
+	group->entry = secondary;
+	for (i = 1; i < HOSTED_MAX_VCPUS; i++) {
+		struct hosted_secondary *slot = &group->slots[i];
+		struct hosted_vcpu *cpu = &boot->vm->vcpus[i];
+		void *base = a->map + i * VCPU_BYTES;
+		struct sdata *sd = base + PROBE_SDATA_OFF;
+		u64 va = (u64)base;
+		int rc = hosted_memory_set_x(va, 1);
+
+		if (rc)
+			return rc;
+		/* Clone only pristine code and state, before the boot switch. */
+		memcpy(base, a->map, VCPU_BYTES);
+		*(u64 *)(base + (switch_sdata_ptr - switch_blob_start)) = (u64)sd;
+		*(u64 *)(base + HOSTED_RETURN_PAGE +
+			 (irq_stub_call_ptr - irq_stub_blob_start)) = va;
+		for (n = 1; n < 16; n += 4)
+			*(u64 *)(base + 0x800 + n * 0x80 + 16) = va + HOSTED_RETURN_PAGE;
+		sd->guest_arg2 = va;
+		sd->guest_vbar = va + 0x800;
+		sd->guest_sp = va + VCPU_BYTES;
+		sd->fpsimd_save_ptr = va + PROBE_FPSIMD_OFF;
+		sd->host_fpsimd_save_ptr = va + PROBE_HOST_FPSIMD_OFF;
+		cpu->arch = (struct hosted_vcpu_arch){ .boot = boot->arch.boot };
+		cpu->arch.boot.hc_va = va;
+		for (n = 0; n < PROBE_SHARED_PAGES; n++)
+			cpu->arch.boot.shared_hpa[n] = page_to_phys(a->shared[i * PROBE_SHARED_PAGES + n]);
+		cpu->request = HOSTED_FORCE_NONE;
+		slot->cpu = cpu;
+		slot->sd = sd;
+		INIT_WORK(&slot->work, hosted_secondary_worker);
+	}
+	return 0;
+}
+
+static void hosted_drain_group(struct hosted_vm *vm)
+{
+	struct hosted_smp *group = vm->smp;
+	unsigned int i;
+
+	if (!group)
+		return;
+	hosted_stop_peers(vm);
+	for (i = 1; i < HOSTED_MAX_VCPUS; i++) {
+		if (group->slots[i].started)
+			flush_work(&group->slots[i].work);
+		memset(&vm->vcpus[i].arch.boot, 0, sizeof(vm->vcpus[i].arch.boot));
+	}
+	vm->smp = NULL;
+	kfree(group);
+}
+
 int hosted_linux_probe(struct hosted_vcpu *vcpu, bool dry, bool boot)
 {
 	const struct guest_files *files = &vcpu->vm->files;
@@ -1593,7 +1750,7 @@ int hosted_linux_probe(struct hosted_vcpu *vcpu, bool dry, bool boot)
 	u64 text, end, entry, entry_pa, gpa, image_hpa, va, vec_stub;
 	u64 image_gpa, map_va = 0, map_gpa = 0;
 	u64 fdt_gpa = 0, fdt_size = 0;
-	u64 extra_va;
+	u64 extra_va, secondary;
 	const struct page *dummy;
 	int rc;
 
@@ -1702,6 +1859,15 @@ int hosted_linux_probe(struct hosted_vcpu *vcpu, bool dry, bool boot)
 		for (i = 0; i < PROBE_SHARED_PAGES; i++)
 			ctx.shared_hpa[i] = page_to_phys(a.shared[i]);
 		vcpu->arch.boot = ctx;
+		if (probe_find_sym((const char *)symbols->data, symbols->size,
+				   "__hosted_secondary", &secondary) ||
+		    secondary < text || secondary >= end || (secondary & 3)) {
+			rc = -ENOEXEC;
+			goto out;
+		}
+		rc = hosted_create_group(vcpu, &a, secondary);
+		if (rc)
+			goto out;
 		probe_guest_cache(ram, image_gpa, end - text);
 		a.sd->guest_entry = entry;
 		a.sd->guest_arg0 = ram->base + PROBE_GUEST_DTB_OFF;
@@ -1729,6 +1895,7 @@ int hosted_linux_probe(struct hosted_vcpu *vcpu, bool dry, bool boot)
 	}
 	rc = probe_flush_and_enter(vcpu, &a, dry, boot, false);
 out:
+	hosted_drain_group(vcpu->vm);
 	memset(&vcpu->arch.boot, 0, sizeof(vcpu->arch.boot));
 	probe_release(&a);
 	if (rc) {

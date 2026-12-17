@@ -32,6 +32,9 @@ def test(template, dtb):
     check()
 
     cases = [
+        ('Missing /cpus/cpu@7', '-r', '/cpus/cpu@7'),
+        ('/cpus/cpu@7 requires reg', '-t x', '/cpus/cpu@7', 'reg', '0'),
+        ('/cpus/cpu@7 requires enable-method', '-t s', '/cpus/cpu@7', 'enable-method', 'psci'),
         ('/chosen requires rng-seed', '-d', '/chosen', 'rng-seed'),
         ('/chosen requires rng-seed', '-t x', '/chosen', 'rng-seed', '0'),
         ('/chosen requires rng-seed', '-t x', '/chosen', 'rng-seed', *(['0'] * 7), '1'),
@@ -51,7 +54,7 @@ def test(template, dtb):
         ('/cpus/cpu@0 requires reg', '-t x', '/cpus/cpu@0', 'reg', '1'),
         ('/cpus/cpu@0 requires reg', '-t bx', '/cpus/cpu@0', 'reg', '0'),
         ('/cpus/cpu@0 must be enabled', '-t s', '/cpus/cpu@0', 'status', 'disabled'),
-        ('Unexpected CPU node', '-c', '/cpus/cpu@1'),
+        ('Unexpected CPU node', '-c', '/cpus/cpu@8'),
         ('Unexpected CPU node', '-p -t s', '/bus/core', 'device_type', 'cpu'),
     ]
     for reason, options, *args in cases:

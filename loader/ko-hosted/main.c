@@ -91,6 +91,36 @@ static const char * const exit_names[] = {
 	[GUEST_EXIT_INVALID] = "invalid",
 };
 
+bool hosted_queue_secondary(unsigned int id, struct work_struct *work)
+{
+	bool queued;
+
+	cpus_read_lock();
+	queued = cpu_online(id) && queue_work_on(id, worker, work);
+	cpus_read_unlock();
+	return queued;
+}
+
+void hosted_abort_group(struct hosted_vcpu *cpu)
+{
+	struct hosted_vcpu *boot = &cpu->vm->vcpus[0];
+
+	mutex_lock(&lock);
+	if (boot->state == HOSTED_VCPU_RUNNING && !boot->request)
+		hosted_vcpu_kick(boot, HOSTED_FORCE_STOP);
+	mutex_unlock(&lock);
+}
+
+void hosted_stop_peers(struct hosted_vm *group)
+{
+	unsigned int i;
+
+	mutex_lock(&lock);
+	for (i = 1; i < HOSTED_MAX_VCPUS; i++)
+		hosted_vcpu_kick(&group->vcpus[i], HOSTED_FORCE_STOP);
+	mutex_unlock(&lock);
+}
+
 long hosted_route_ipi(struct hosted_vm *target, u64 id, u64 nr)
 {
 	long rc;
@@ -104,7 +134,7 @@ long hosted_route_ipi(struct hosted_vm *target, u64 id, u64 nr)
 int hosted_run_begin(struct hosted_vcpu *vcpu)
 {
 	mutex_lock(&lock);
-	if (cancelled(&state)) {
+	if (cancelled(&state) || vcpu->request) {
 		mutex_unlock(&lock);
 		return -ECANCELED;
 	}

@@ -32,6 +32,7 @@ struct hosted_io {
 };
 
 static struct hosted_io backend;
+static DEFINE_MUTEX(virtio_access_lock);
 static_assert(sizeof(struct hosted_io_header) == 24);
 static_assert(sizeof(struct hvi_exit) <= HIO_CONSOLE_MAX);
 static_assert(sizeof(struct hvi_reply) <= HIO_CONSOLE_MAX);
@@ -288,6 +289,8 @@ long hosted_io_virtio(struct hosted_io *io, u64 op, u64 slot, u64 arg)
 	if (!io || slot >= HVI_SLOTS || !io->bus.kick[slot])
 		return op == HOSTED_VIO_ID ? 0 : HOSTED_ENOSYS;
 	vcpu = &io->vm->vcpus[0];
+	if (op != HOSTED_VIO_KICK)
+		mutex_lock(&virtio_access_lock);
 	mutex_lock(&io->lock);
 	/* Queue doorbells are posted writes, like KVM ioeventfd. */
 	if (op == HOSTED_VIO_KICK) {
@@ -316,6 +319,8 @@ long hosted_io_virtio(struct hosted_io *io, u64 op, u64 slot, u64 arg)
 	WRITE_ONCE(io->phase, IO_IDLE);
 out:
 	mutex_unlock(&io->lock);
+	if (op != HOSTED_VIO_KICK)
+		mutex_unlock(&virtio_access_lock);
 	return rc;
 }
 

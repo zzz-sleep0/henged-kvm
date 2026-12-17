@@ -33,7 +33,7 @@ def check(dtb):
             raise SystemExit(f"{node} requires {prop} = {value!r}")
 
     memory = "/memory@0"
-    cpu = "/cpus/cpu@0"
+    cpus = [f"/cpus/cpu@{i}" for i in range(8)]
     pending = ["/"]
     seen = set()
     while pending:
@@ -44,12 +44,12 @@ def check(dtb):
         # The loader identifies potential RAM nodes by a six-byte prefix.
         if node != memory and (name.startswith("memory") or kind == b"memory"):
             raise SystemExit(f"Unexpected memory node {node}")
-        if node != cpu and (name.partition("@")[0] == "cpu" or kind == b"cpu"):
+        if node not in cpus and (name.partition("@")[0] == "cpu" or kind == b"cpu"):
             raise SystemExit(f"Unexpected CPU node {node}")
         for child in run("fdtget", "-l", "--", dtb, node).splitlines():
             pending.append(f"{node.rstrip('/')}/{child}")
 
-    for node in (memory, "/cpus", cpu):
+    for node in (memory, "/cpus", *cpus):
         if node not in seen:
             raise SystemExit(f"Missing {node}")
         if get(node, "status") not in (None, b"okay\0", b"ok\0"):
@@ -62,10 +62,12 @@ def check(dtb):
     expect(memory, "reg", [0, 0, 0, 0])
     expect("/cpus", "#address-cells", [1])
     expect("/cpus", "#size-cells", [0])
-    expect(cpu, "device_type", "cpu")
-    expect(cpu, "compatible", "arm,armv8")
-    expect(cpu, "reg", [0])
-    print(f"{dtb} has one CPU (CPU0) and a zeroed 64-bit RAM address and size")
+    for i, cpu in enumerate(cpus):
+        expect(cpu, "device_type", "cpu")
+        expect(cpu, "compatible", "arm,armv8")
+        expect(cpu, "reg", [i])
+        expect(cpu, "enable-method", "linux,hosted")
+    print(f"{dtb} has eight Hosted CPUs and a zeroed RAM range")
 
 
 if __name__ == "__main__":

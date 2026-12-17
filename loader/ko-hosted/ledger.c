@@ -2,13 +2,14 @@
 /*
  * Keep the most recent hostcalls in loader-owned .bss, accessible even
  * when the guest's memory is no longer mapped. A negative status records
- * a refusal. The guest thread is the only writer. Diagnostic readers may
+ * a refusal. Serialize concurrent vCPU writers. Diagnostic readers may
  * interrupt it and must never wait for an in-progress update.
  */
 #include <linux/compiler.h>
 #include <linux/kernel.h>
 #include <linux/printk.h>
 #include <linux/string.h>
+#include <linux/spinlock.h>
 #include <asm/barrier.h>
 
 #include "ledger.h"
@@ -18,6 +19,7 @@ struct hosted_ledger {
 	struct hosted_ledger_rec rec[HOSTED_LEDGER_MAX];
 };
 
+static DEFINE_RAW_SPINLOCK(ledger_lock);
 static struct hosted_ledger ledger;
 /* The newest started write. hdr.head is the newest completed write. */
 static hosted_u64 started;
@@ -39,8 +41,13 @@ void hosted_ledger_record(hosted_u64 call, hosted_u64 a0, hosted_u64 a1,
 			  hosted_u64 a2, hosted_s64 status)
 {
 	struct hosted_ledger_hdr *h = &ledger.hdr;
-	hosted_u64 seq = started + 1;
-	struct hosted_ledger_rec *r = ledger_slot(seq);
+	hosted_u64 seq;
+	unsigned long flags;
+	struct hosted_ledger_rec *r;
+
+	raw_spin_lock_irqsave(&ledger_lock, flags);
+	seq = started + 1;
+	r = ledger_slot(seq);
 
 	/* Invalidate both snapshots before replacing any of their fields. */
 	WRITE_ONCE(started, seq);
@@ -61,6 +68,7 @@ void hosted_ledger_record(hosted_u64 call, hosted_u64 a0, hosted_u64 a1,
 	if (status < 0)
 		WRITE_ONCE(h->refused, h->refused + 1);
 	smp_store_release(&h->head, seq);
+	raw_spin_unlock_irqrestore(&ledger_lock, flags);
 }
 
 hosted_u64 hosted_ledger_calls(void)

@@ -109,6 +109,7 @@ struct hosted_vhw {
 /* The singleton lives from module insertion until the worker has drained. */
 struct hosted_vm {
 	struct hosted_io *io;
+	struct hosted_smp *smp;
 	struct guest_files files;
 	struct hosted_vcpu vcpus[HOSTED_MAX_VCPUS];
 	struct hosted_vhw vhw;

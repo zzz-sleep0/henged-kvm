@@ -9,7 +9,7 @@
 	chosen {
 		/* Template only. The loader fills the private copy before entry. */
 		rng-seed = <0 0 0 0 0 0 0 0>;
-		bootargs = "nokaslr maxcpus=1 console=hvc0 oops=panic";
+		bootargs = "nokaslr maxcpus=8 console=hvc0 oops=panic";
 	};
 
 	/*
@@ -31,6 +31,49 @@
 			device_type = "cpu";
 			compatible = "arm,armv8";
 			reg = <0>;
+			enable-method = "linux,hosted";
+		};
+		cpu@1 {
+			device_type = "cpu";
+			compatible = "arm,armv8";
+			reg = <1>;
+			enable-method = "linux,hosted";
+		};
+		cpu@2 {
+			device_type = "cpu";
+			compatible = "arm,armv8";
+			reg = <2>;
+			enable-method = "linux,hosted";
+		};
+		cpu@3 {
+			device_type = "cpu";
+			compatible = "arm,armv8";
+			reg = <3>;
+			enable-method = "linux,hosted";
+		};
+		cpu@4 {
+			device_type = "cpu";
+			compatible = "arm,armv8";
+			reg = <4>;
+			enable-method = "linux,hosted";
+		};
+		cpu@5 {
+			device_type = "cpu";
+			compatible = "arm,armv8";
+			reg = <5>;
+			enable-method = "linux,hosted";
+		};
+		cpu@6 {
+			device_type = "cpu";
+			compatible = "arm,armv8";
+			reg = <6>;
+			enable-method = "linux,hosted";
+		};
+		cpu@7 {
+			device_type = "cpu";
+			compatible = "arm,armv8";
+			reg = <7>;
+			enable-method = "linux,hosted";
 		};
 	};
 };
