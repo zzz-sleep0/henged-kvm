@@ -87,7 +87,12 @@
 #define HOSTED_CALL_ICACHE		36	/* local instruction cache */
 #define HOSTED_CALL_SEV			37	/* set virtual event latch */
 #define HOSTED_CALL_CONSOLE_RX		38	/* no args, 0 empty or byte + 1 */
-#define HOSTED_CALL_LAST		39
+#define HOSTED_CALL_NET			39	/* op, length, page-aligned GPA */
+#define HOSTED_CALL_LAST		40
+#define HOSTED_NET_QUERY		0	/* 1 when connected */
+#define HOSTED_NET_TX			1	/* one Ethernet frame, no FCS */
+#define HOSTED_NET_RX			2	/* byte count or zero if empty */
+#define HOSTED_NET_MAX			1514
 
 /* HOSTED_CALL_EMUEL2_SMCCC frame kind and version values. */
 #define HOSTED_EMUEL2_SMCCC_HVC		0
@@ -102,7 +107,8 @@
 #define HOSTED_VHW_CONSOLE		3
 #define HOSTED_VHW_IRQ			4
 #define HOSTED_VHW_BLOCK		5
-#define HOSTED_VHW_COUNT		6
+#define HOSTED_VHW_NET			6
+#define HOSTED_VHW_COUNT		7
 
 /*
  * Hosted block device operations.  The device is a read-only view of a
@@ -138,6 +144,7 @@
 /* TIMER replaces the deadline and unclaimed event. EOI retires a claim. */
 #define HOSTED_TIMER_MAX_NS	0x7fffffffUL
 #define HOSTED_EVENT_TIMER	1
+#define HOSTED_EVENT_NET_RX	16
 #define HOSTED_EVENT_CONSOLE_RX	8	/* wake hvc, no timer EOI */
 /* TRACE may return this event bit for a loader-requested no-hostcall spin. */
 #define HOSTED_EVENT_SPIN	2

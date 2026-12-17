@@ -1,0 +1,210 @@
+--- a/arch/arm64/include/asm/hosted.h
++++ b/arch/arm64/include/asm/hosted.h
+@@ -56,6 +56,12 @@
+ long hosted_timer_set(u64 ns_from_now);
+ long hosted_console(const char *buf, unsigned int len);
+ long hosted_console_rx(void);
++long hosted_net_call(u64 op, u64 len, phys_addr_t gpa);
++#ifdef CONFIG_NETDEVICES
++void hosted_net_notify(void);
++#else
++static inline void hosted_net_notify(void) { }
++#endif
+ #ifdef CONFIG_HVC_HOSTED
+ void hosted_console_notify(void);
+ #else
+--- a/arch/arm64/kernel/hosted.c
++++ b/arch/arm64/kernel/hosted.c
+@@ -182,6 +182,8 @@
+ 		hosted_timer_interrupt(NULL);
+ 	if (events & HOSTED_EVENT_CONSOLE_RX)
+ 		hosted_console_notify();
++	if (events & HOSTED_EVENT_NET_RX)
++		hosted_net_notify();
+ #endif
+ }
+ 
+@@ -204,6 +206,8 @@
+ 		hosted_timer_interrupt(regs);
+ 	if (events & HOSTED_EVENT_CONSOLE_RX)
+ 		hosted_console_notify();
++	if (events & HOSTED_EVENT_NET_RX)
++		hosted_net_notify();
+ 	preempt_enable_no_resched();
+ }
+ 
+@@ -362,6 +366,11 @@
+ 	if (!buf || !len)
+ 		return -EINVAL;
+ 	return hosted_status(hosted_call(HOSTED_CALL_CONSOLE, (u64)buf, len, 0));
++}
++
++long hosted_net_call(u64 op, u64 len, phys_addr_t gpa)
++{
++	return (long)hosted_call(HOSTED_CALL_NET, op, len, gpa);
+ }
+ 
+ long hosted_console_rx(void)
+--- a/drivers/net/Makefile
++++ b/drivers/net/Makefile
+@@ -6,6 +6,7 @@
+ #
+ # Networking Core Drivers
+ #
++obj-$(CONFIG_HOSTED) += hosted_net.o
+ obj-$(CONFIG_BONDING) += bonding/
+ obj-$(CONFIG_IPVLAN) += ipvlan/
+ obj-$(CONFIG_IPVTAP) += ipvlan/
+--- /dev/null
++++ b/drivers/net/hosted_net.c
+@@ -0,0 +1,116 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Single queue, built-in Hosted NIC. Each transfer owns one guest page. */
++#include <linux/etherdevice.h>
++#include <linux/hosted-abi.h>
++#include <linux/mm.h>
++#include <linux/workqueue.h>
++#include <asm/hosted.h>
++
++static struct net_device *nic;
++static struct page *tx_page, *rx_page;
++
++static void hosted_receive(struct work_struct *work)
++{
++	struct net_device *dev = READ_ONCE(nic);
++	int budget = 32;
++
++	while (budget-- && netif_running(dev)) {
++		struct sk_buff *skb;
++		long n = hosted_net_call(HOSTED_NET_RX, HOSTED_NET_MAX,
++					 page_to_phys(rx_page));
++
++		if (n <= 0)
++			return;
++		if (n < ETH_HLEN || n > HOSTED_NET_MAX)
++			goto drop;
++		skb = netdev_alloc_skb_ip_align(dev, n);
++		if (!skb)
++			goto drop;
++		skb_put_data(skb, page_address(rx_page), n);
++		skb->protocol = eth_type_trans(skb, dev);
++		dev->stats.rx_packets++;
++		dev->stats.rx_bytes += n;
++		netif_rx(skb);
++		continue;
++drop:
++		dev->stats.rx_dropped++;
++	}
++	if (netif_running(dev))
++		schedule_work(work);
++}
++
++static DECLARE_WORK(rx_work, hosted_receive);
++
++void hosted_net_notify(void)
++{
++	if (READ_ONCE(nic))
++		schedule_work(&rx_work);
++}
++
++static int hosted_open(struct net_device *dev)
++{
++	netif_start_queue(dev);
++	hosted_net_notify();
++	return 0;
++}
++
++static int hosted_stop(struct net_device *dev)
++{
++	netif_stop_queue(dev);
++	cancel_work_sync(&rx_work);
++	return 0;
++}
++
++static netdev_tx_t hosted_xmit(struct sk_buff *skb, struct net_device *dev)
++{
++	if (skb->len > HOSTED_NET_MAX ||
++	    skb_copy_bits(skb, 0, page_address(tx_page), skb->len) ||
++	    hosted_net_call(HOSTED_NET_TX, skb->len, page_to_phys(tx_page))) {
++		dev->stats.tx_dropped++;
++	} else {
++		dev->stats.tx_bytes += skb->len;
++		dev->stats.tx_packets++;
++	}
++	dev_kfree_skb_any(skb);
++	return NETDEV_TX_OK;
++}
++
++static const struct net_device_ops hosted_ops = {
++	.ndo_open = hosted_open,
++	.ndo_stop = hosted_stop,
++	.ndo_start_xmit = hosted_xmit,
++	.ndo_validate_addr = eth_validate_addr,
++};
++
++static int __init hosted_net_init(void)
++{
++	static const u8 mac[ETH_ALEN] = { 0x02, 0x48, 0x4c, 0, 0, 1 };
++	struct net_device *dev;
++	int rc = -ENOMEM;
++
++	if (hosted_net_call(HOSTED_NET_QUERY, 0, 0) != 1)
++		return 0;
++	dev = alloc_etherdev(0);
++	if (!dev)
++		return -ENOMEM;
++	tx_page = alloc_page(GFP_KERNEL);
++	rx_page = alloc_page(GFP_KERNEL);
++	if (!tx_page || !rx_page)
++		goto fail;
++	dev->netdev_ops = &hosted_ops;
++	eth_hw_addr_set(dev, mac);
++	rc = register_netdev(dev);
++	if (!rc) {
++		WRITE_ONCE(nic, dev);
++		netdev_info(dev, "Hosted Ethernet %pM\n", dev->dev_addr);
++		return 0;
++	}
++fail:
++	if (rx_page)
++		__free_page(rx_page);
++	if (tx_page)
++		__free_page(tx_page);
++	free_netdev(dev);
++	return rc;
++}
++device_initcall(hosted_net_init);
+--- a/include/linux/hosted-abi.h
++++ b/include/linux/hosted-abi.h
+@@ -87,7 +87,12 @@
+ #define HOSTED_CALL_ICACHE		36	/* local instruction cache */
+ #define HOSTED_CALL_SEV			37	/* set virtual event latch */
+ #define HOSTED_CALL_CONSOLE_RX		38	/* no args, 0 empty or byte + 1 */
+-#define HOSTED_CALL_LAST		39
++#define HOSTED_CALL_NET			39	/* op, length, page-aligned GPA */
++#define HOSTED_CALL_LAST		40
++#define HOSTED_NET_QUERY		0	/* 1 when connected */
++#define HOSTED_NET_TX			1	/* one Ethernet frame, no FCS */
++#define HOSTED_NET_RX			2	/* byte count or zero if empty */
++#define HOSTED_NET_MAX			1514
+ 
+ /* HOSTED_CALL_EMUEL2_SMCCC frame kind and version values. */
+ #define HOSTED_EMUEL2_SMCCC_HVC		0
+@@ -102,7 +107,8 @@
+ #define HOSTED_VHW_CONSOLE		3
+ #define HOSTED_VHW_IRQ			4
+ #define HOSTED_VHW_BLOCK		5
+-#define HOSTED_VHW_COUNT		6
++#define HOSTED_VHW_NET			6
++#define HOSTED_VHW_COUNT		7
+ 
+ /*
+  * Hosted block device operations.  The device is a read-only view of a
+@@ -138,6 +144,7 @@
+ /* TIMER replaces the deadline and unclaimed event. EOI retires a claim. */
+ #define HOSTED_TIMER_MAX_NS	0x7fffffffUL
+ #define HOSTED_EVENT_TIMER	1
++#define HOSTED_EVENT_NET_RX	16
+ #define HOSTED_EVENT_CONSOLE_RX	8	/* wake hvc, no timer EOI */
+ /* TRACE may return this event bit for a loader-requested no-hostcall spin. */
+ #define HOSTED_EVENT_SPIN	2

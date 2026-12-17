@@ -15,6 +15,9 @@ for line in pathlib.Path(sys.argv[1]).read_text().splitlines():
 required = {
     "CONFIG_HOSTED": "y",
     "CONFIG_PRINTK": "y",
+    "CONFIG_NETDEVICES": "y",
+    "CONFIG_PACKET": "y",
+    "CONFIG_INET": "y",
     "CONFIG_SECURITY": "y",
     "CONFIG_SECURITY_LANDLOCK": "y",
     "CONFIG_SECCOMP_FILTER": "y",
