@@ -5,6 +5,7 @@
 #include "../../abi/hosted-memory.h"
 
 #define GUEST_BATCH 256U
+#define GUEST_RETRIES 64U
 
 /* Leave headroom for the host and metadata. This estimate reserves nothing. */
 static bool guest_has_room(unsigned int pages)
@@ -33,6 +34,7 @@ static void guest_ram_release(struct hosted_map *map)
 
 static int guest_ram_alloc(struct hosted_map *map, unsigned int pages)
 {
+	unsigned int retries = 0;
 	int rc;
 
 	if (!pages || pages > HOSTED_MAX_PAGES)
@@ -78,6 +80,17 @@ static int guest_ram_alloc(struct hosted_map *map, unsigned int pages)
 		 */
 		page = alloc_pages(GFP_KERNEL | __GFP_NORETRY | __GFP_ZERO |
 				   __GFP_NOWARN | __GFP_NOMEMALLOC, 0);
+		if (!page && retries < GUEST_RETRIES && guest_has_room(0)) {
+			/* Share one backoff budget across the entire VM. */
+			retries++;
+			msleep(20);
+			if (stopping()) {
+				rc = -ECANCELED;
+				goto fail;
+			}
+			if (guest_has_room(0))
+				continue;
+		}
 		if (!page) {
 			pr_warn("hkvm: page allocation failed at %u/%u, available=%ld pages\n",
 				map->count, pages, (long)si_mem_available());

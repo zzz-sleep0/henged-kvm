@@ -4,6 +4,7 @@
 #include <crypto/sha2.h>
 #include <linux/cpu.h>
 #include <linux/device.h>
+#include <linux/delay.h>
 #include <linux/file.h>
 #include <linux/uaccess.h>
 #include <linux/firmware.h>

@@ -17,7 +17,8 @@ static struct page pool[HOSTED_MAX_PAGES];
 static struct simulator {
 	unsigned int allocated, held, single, tables, live_tables;
 	unsigned int fail_single, fail_table, bad_address;
-	unsigned int stop_after, low_after;
+	unsigned int stop_after, low_after, sleeps;
+	bool persistent;
 	void *index[4];
 } sim;
 
@@ -27,7 +28,9 @@ static struct page *alloc_pages(unsigned int flags, unsigned int order)
 
 	assert(flags == (GFP_KERNEL | __GFP_NORETRY | __GFP_ZERO | __GFP_NOWARN | __GFP_NOMEMALLOC));
 	assert(sim.live_tables == 2 && order == 0);
-	if (++sim.single == sim.fail_single)
+	sim.single++;
+	if (sim.fail_single && (sim.single == sim.fail_single ||
+				(sim.persistent && sim.single > sim.fail_single)))
 		return NULL;
 	assert(sim.allocated < HOSTED_MAX_PAGES);
 	page = &pool[sim.allocated++];
@@ -101,6 +104,7 @@ static bool stopping(void)
 	return sim.allocated >= sim.stop_after;
 }
 
+static void msleep(unsigned int ms) { assert(ms == 20); sim.sleeps++; }
 static void cond_resched(void) {}
 
 #define pr_warn(...) fprintf(stderr, __VA_ARGS__)
@@ -171,8 +175,18 @@ int main(void)
 	}
 	reset();
 	sim.fail_single = 3;
+	{
+		struct hosted_map map = {};
+
+		assert(!guest_ram_alloc(&map, 32) && sim.sleeps == 1);
+		guest_ram_release(&map);
+		check_empty(&map);
+	}
+	reset();
+	sim.fail_single = 3;
+	sim.persistent = true;
 	reject(32, -ENOMEM);
-	assert(sim.allocated == 2 && sim.tables == 2);
+	assert(sim.allocated == 2 && sim.tables == 2 && sim.sleeps == GUEST_RETRIES);
 	reset();
 	sim.bad_address = 3;
 	reject(32, -ERANGE);
