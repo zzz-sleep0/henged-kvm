@@ -102,19 +102,12 @@ struct hosted_vhw {
 	hosted_u64 reset_count;
 };
 
-struct hosted_rootfs {
-	void *data;
-	hosted_u64 expected, uploaded, blocks;
-	bool ready;
-};
-
 /* The singleton lives from module insertion until the worker has drained. */
 struct hosted_vm {
 	struct hosted_io *io;
 	struct guest_files files;
 	struct hosted_vcpu vcpu;
 	struct hosted_vhw vhw;
-	struct hosted_rootfs rootfs;
 };
 
 enum hosted_vm_state {

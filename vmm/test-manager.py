@@ -68,11 +68,9 @@ print("PASS manager preparation, guarded control, failed and superseded operatio
 
 with tempfile.NamedTemporaryFile() as disk:
     fcntl.flock(disk, fcntl.LOCK_EX)
-    for rw, vio, message in (("1", "0", "requires HOSTED_VIRTIO"),
-                             ("0", "1", "Disk image is busy"),
-                             ("1", "1", "Disk image is busy")):
+    for rw in ("0", "1"):
         result = subprocess.run([sys.argv[1], "machine", disk.name],
-                                env=dict(os.environ, HOSTED_DISK_RW=rw, HOSTED_VIRTIO=vio),
+                                env=dict(os.environ, HOSTED_DISK_RW=rw),
                                 capture_output=True, text=True, timeout=3)
-        assert result.returncode and message in result.stderr, result
-print("PASS writable transport guard and image locking")
+        assert result.returncode and "Disk image is busy" in result.stderr, result
+print("PASS read-only and writable image locking")

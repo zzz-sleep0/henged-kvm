@@ -58,7 +58,7 @@ start)
         image=../rootfs.ext4
         [ -f "$image" ] && [ -s "$image" ] && [ ! -L "$image" ] ||
             fail 'Missing persistent rootfs.ext4'
-        export HOSTED_DISK_RW=1 HOSTED_VIRTIO=1
+        export HOSTED_DISK_RW=1
     fi
     sha256sum -c checksums
     [ -p keys ] || mkfifo keys
@@ -80,9 +80,6 @@ start)
     : >vmm.log
     if [ -f net.dns ]; then
         export HOSTED_DNS="${HOSTED_DNS-$(cat net.dns)}"
-    fi
-    if [ -f virtio ]; then
-        export HOSTED_VIRTIO="${HOSTED_VIRTIO-1}"
     fi
     echo "Guest disk $image"
     nohup ./hosted machine "$image" <>keys >console 2>vmm.log &

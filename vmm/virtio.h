@@ -35,7 +35,7 @@ struct vio_bus {
 	struct network *net;
 	uint64_t bytes;
 	int fd, disk;
-	bool enabled, writable;
+	bool writable;
 };
 int vio_attach(struct vio_bus *bus);
 int vio_dispatch(struct vio_bus *bus, unsigned slot);

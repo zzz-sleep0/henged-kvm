@@ -57,7 +57,7 @@ static void irq(int fd, unsigned slot)
 	struct hosted_io_header h;
 
 	assert(read(fd, &h, sizeof(h)) == sizeof(h));
-	assert(h.type == HIO_VIO_IRQ && h.block == slot && h.id == generation);
+	assert(h.type == HIO_VIO_IRQ && h.slot == slot && h.id == generation);
 }
 
 #ifdef HOSTED_SLIRP
@@ -78,7 +78,7 @@ static void check_arp(struct vio_bus *bus, int fd)
 	memset(ram, 0, sizeof(ram));
 	memset(&bus->device[HVI_NET], 0, sizeof(struct vio_device));
 	setenv("HOSTED_DNS", "1.1.1.1", 1);
-	assert(!net_create(&bus->net, bus->fd, vio_receive, bus));
+	assert(!net_create(&bus->net, vio_receive, bus));
 	rx->desc[0] = (struct vring_desc){ 12288, 1600, VRING_DESC_F_WRITE, 0 };
 	rx->avail = 1;
 	tx->desc[0] = (struct vring_desc){ 16384, 12, VRING_DESC_F_NEXT, 1 };
@@ -101,7 +101,7 @@ static void check_arp(struct vio_bus *bus, int fd)
 
 int main(void)
 {
-	struct vio_bus bus = { .enabled = true, .bytes = 512 };
+	struct vio_bus bus = { .bytes = 3 };
 	bus.state[HVI_DISK] = (struct hvi_state){ .ring = { HVI_PAGE }, .status = HVI_READY };
 	bus.cfg[HVI_DISK].queues = 1;
 	bus.device[HVI_DISK].generation = generation;
@@ -115,7 +115,7 @@ int main(void)
 	bus.fd = pair[0];
 	bus.disk = fileno(disk);
 	assert(pwrite(bus.disk, "ABC", 3, 0) == 3);
-	assert(!ftruncate(bus.disk, 512));
+	memset(ram + 12100, 0xff, 512);
 	ring->desc[0] = (struct vring_desc){ 8192, 16, VRING_DESC_F_NEXT, 1 };
 	ring->desc[1] = (struct vring_desc){ 12100, 512, VRING_DESC_F_NEXT | VRING_DESC_F_WRITE, 2 };
 	ring->desc[2] = (struct vring_desc){ 13000, 1, VRING_DESC_F_WRITE, 0 };
@@ -124,6 +124,8 @@ int main(void)
 	assert(!vio_dispatch(&bus, HVI_DISK));
 	irq(pair[1], HVI_DISK);
 	assert(!memcmp(ram + 12100, "ABC", 3) && !ram[13000]);
+	for (unsigned i = 3; i < 512; i++)
+		assert(!ram[12100 + i]);
 	assert(ring->used == 1 && ring->done[0].len == 513);
 	assert(!vio_dispatch(&bus, HVI_DISK) && ring->used == 1);
 	ring->desc[0].next = 0;
@@ -147,6 +149,8 @@ int main(void)
 	assert(ram[13000] == VIRTIO_BLK_S_IOERR);
 	ring->avail += HVI_SIZE + 1;
 	assert(vio_dispatch(&bus, HVI_DISK) < 0 && errno == EPROTO);
+	assert(!ftruncate(bus.disk, 512));
+	bus.bytes = 512;
 	bus.writable = true;
 	ram[8192] = VIRTIO_BLK_T_OUT;
 	ring->desc[1].flags = VRING_DESC_F_NEXT;
@@ -211,5 +215,5 @@ int main(void)
 #ifdef HOSTED_SLIRP
 	check_arp(&bus, pair[1]);
 #endif
-	puts("PASS split rings, bounds, cycles, reset, index wrap, RO/RW disks, write-through, FLUSH errors and network RX");
+	puts("PASS split rings, bounds, cycles, reset, index wrap, partial sector, RO/RW disks, write-through, FLUSH errors and network RX");
 }

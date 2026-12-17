@@ -21,7 +21,6 @@
 #include "vm.h"
 #include "ledger.h"
 #include "io.h"
-#include "rootfs.h"
 #include "runtime.h"
 #include "symbols.h"
 #include "vhw.h"
@@ -234,9 +233,6 @@ static bool hosted_rx_ready(struct hosted_vcpu *vcpu)
 
 	if (hosted_io_vio_pending(vm->io))
 		return true;
-	if (hosted_net_pending(vm->io) &&
-	    !hosted_vhw_is_revoked(&vm->vhw, HOSTED_VHW_NET))
-		return true;
 	return hosted_io_rx_pending(vm->io) &&
 	       !hosted_vhw_is_revoked(&vm->vhw, HOSTED_VHW_CONSOLE);
 }
@@ -250,10 +246,6 @@ static long hosted_claim_events(struct hosted_vcpu *vcpu, u64 enabled)
 
 	if (deliver && hosted_io_vio_claim(vcpu->vm->io))
 		events |= HOSTED_EVENT_VIRTIO;
-	if (deliver && hosted_net_pending(vcpu->vm->io) &&
-	    !hosted_vhw_is_revoked(&vcpu->vm->vhw, HOSTED_VHW_NET) &&
-	    hosted_net_claim(vcpu->vm->io))
-		events |= HOSTED_EVENT_NET_RX;
 	if (deliver && hosted_io_rx_pending(vcpu->vm->io) &&
 	    !hosted_vhw_is_revoked(&vcpu->vm->vhw, HOSTED_VHW_CONSOLE) &&
 	    hosted_io_claim_rx(vcpu->vm->io))
@@ -619,12 +611,6 @@ static bool hosted_vhw_call_denied(struct hosted_vcpu *vcpu, u64 call_id)
 	case HOSTED_CALL_CONSOLE:
 		dev = HOSTED_VHW_CONSOLE;
 		break;
-	case HOSTED_CALL_NET:
-		dev = HOSTED_VHW_NET;
-		break;
-	case HOSTED_CALL_BLOCK:
-		dev = HOSTED_VHW_BLOCK;
-		break;
 	case HOSTED_CALL_IRQ_SET:
 		dev = HOSTED_VHW_IRQ;
 		break;
@@ -937,74 +923,6 @@ static void host_handler(struct sdata *sd)
 		else
 			sd->retval = hosted_io_virtio(vcpu->vm->io, a0, a1, a2);
 		break;
-	case HOSTED_CALL_NET: {
-		const struct hosted_map *ram = vcpu->arch.boot.ram;
-		u64 hpa;
-
-		sd->retval = HOSTED_EINVAL;
-		if (a0 == HOSTED_NET_QUERY) {
-			if (!a1 && !a2)
-				sd->retval = hosted_net_io(vcpu->vm->io, a0, NULL, 0);
-		} else if (ram && !(a2 & (PROBE_PAGE_SIZE - 1)) &&
-			   !hosted_gpa_to_hpa(ram, a2, &hpa)) {
-			sd->retval = hosted_net_io(vcpu->vm->io, a0,
-						   page_address(phys_to_page(hpa)), a1);
-		}
-		break;
-	}
-	case HOSTED_CALL_BLOCK: {
-		struct hosted_io *io = vcpu->vm->io;
-		u64 blocks = io ? hosted_io_capacity(io) : hosted_rootfs_blocks(&vcpu->vm->rootfs);
-		const void *data;
-
-		/* The legacy driver probes even when virtio-blk owns the disk. */
-		if (hosted_io_vio_disk(io) && a0 == HOSTED_BLOCK_QUERY) {
-			sd->retval = 0;
-			break;
-		}
-		if (!blocks || hosted_io_vio_disk(io)) {
-			sd->retval = HOSTED_ENOSYS;
-			break;
-		}
-		if (a0 == HOSTED_BLOCK_QUERY) {
-			sd->retval = blocks;
-			break;
-		}
-		if (a0 == HOSTED_BLOCK_WRITE) {
-			sd->retval = HOSTED_EPERM;
-			break;
-		}
-		if (a0 != HOSTED_BLOCK_READ) {
-			sd->retval = HOSTED_EINVAL;
-			break;
-		}
-		if (a1 >= blocks) {
-			sd->retval = HOSTED_ERANGE;
-			break;
-		}
-		if (!vcpu->arch.boot.active || !vcpu->arch.boot.ram) {
-			sd->retval = HOSTED_EBUSY;
-			break;
-		}
-		if (io) {
-			data = hosted_io_read_block(vcpu, a1);
-			if (hosted_force_exit(vcpu, sd))
-				break;
-			if (!data || hosted_vhw_call_denied(vcpu, sd->call_id)) {
-				sd->retval = HOSTED_EPERM;
-				break;
-			}
-		} else {
-			data = (const char *)hosted_rootfs_data(&vcpu->vm->rootfs) +
-				a1 * HOSTED_BLOCK_SIZE;
-		}
-		if (probe_guest_write(vcpu->arch.boot.ram, a2, data, HOSTED_BLOCK_SIZE)) {
-			sd->retval = HOSTED_EINVAL;
-			break;
-		}
-		sd->retval = HOSTED_OK;
-		break;
-	}
 	default:
 		sd->retval = HOSTED_ENOSYS;
 		break;

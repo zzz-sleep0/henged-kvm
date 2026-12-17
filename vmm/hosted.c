@@ -131,11 +131,8 @@ int main(int argc, char **argv)
 	}
 	if (argc == 3 && !strcmp(argv[1], "machine")) {
 		const char *rw = getenv("HOSTED_DISK_RW");
-		const char *vio = getenv("HOSTED_VIRTIO");
 		int flags = rw && !strcmp(rw, "1") ? O_RDWR : O_RDONLY;
 
-		if (flags == O_RDWR && (!vio || strcmp(vio, "1")))
-			fail("Writable disk requires HOSTED_VIRTIO=1", NULL);
 		disk = open(argv[2], flags | O_CLOEXEC);
 		if (disk < 0) {
 			perror(argv[2]);

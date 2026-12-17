@@ -16,7 +16,7 @@ layout and Android interrupt controller stay unchanged.
 The VMM registers one eventfd for each attached endpoint before RUN. It
 owns the block device model and optional Ethernet model, including their
 feature masks, configuration bytes and queue counts. The KO keeps the fixed
-Guest ABI slot numbers for routing and for excluding the old transports.
+Guest ABI slot numbers for routing.
 
 The reference paths in Linux v7.4-rc5 are virt/kvm/kvm_main.c
 (kvm_io_bus_read and kvm_io_bus_write), arch/arm64/kvm/mmio.c
@@ -25,8 +25,9 @@ The reference paths in Linux v7.4-rc5 are virt/kvm/kvm_main.c
 directly. No physical MMIO trap is required. A configuration access publishes
 one HIO_VIO_EXIT and suspends the worker until the matching HIO_VIO_REPLY.
 The VM file checks the sequence and slot before accepting a reply once.
-The VMM must match the KO version because the old attach payload and
-state snapshot protocol have been retired.
+The VMM and KO must both use HIO_VERSION 2. The sysfs control protocol
+remains v1. HIO_RUN carries the control sequence and a zero slot. Only the
+VMM knows the image capacity. The KO exposes no root disk upload endpoint.
 
 Reset disables DMA, invalidates the generation and clears pending interrupts
 before RAM release. The next configuration access resets the VMM's device
@@ -56,7 +57,7 @@ The page copies and per-completion notifications leave room for optimization.
 The backend currently supports direct split descriptors, one block queue, one
 RX/TX pair, read-only or writable storage and IPv4 user networking. Packed rings, indirect
 descriptors, hotplug and migration remain out of scope for
-this profile. The legacy disk and network transports remain selectable at boot.
+this profile. Both read-only SquashFS and writable ext4 use virtio-blk.
 
 ## Block persistence
 
@@ -70,7 +71,7 @@ transfer or sync returns VIRTIO_BLK_S_IOERR. The KO has no image fd,
 filesystem parser or cache policy.
 
 A host stop or reset can discard dirty pages still in guest memory. Shut down
-the guest before detaching its image. The legacy transport stays read-only.
+the guest before detaching its image.
 
 ## Regression
 

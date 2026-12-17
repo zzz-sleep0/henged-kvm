@@ -29,7 +29,7 @@ static struct hvi_dma wait_ready(struct vio_bus *bus)
 	struct pollfd p[] = { {fd, POLLIN, 0}, {bus->kick[0], POLLIN, 0} };
 	struct {
 		struct hosted_io_header h;
-		unsigned char data[HIO_BLOCK_SIZE];
+		unsigned char data[HIO_CONSOLE_MAX];
 	} msg;
 	struct hvi_dma dma = { .slot = HVI_DISK, .len = 16 };
 
@@ -47,7 +47,7 @@ static struct hvi_dma wait_ready(struct vio_bus *bus)
 		assert(read(fd, &msg, sizeof(msg)) >= (ssize_t)sizeof(msg.h));
 		if (msg.h.type == HIO_TX)
 			continue;
-		assert(msg.h.type == HIO_VIO_EXIT && msg.h.block == HVI_DISK);
+		assert(msg.h.type == HIO_VIO_EXIT && msg.h.slot == HVI_DISK);
 		struct hvi_exit x;
 		struct {
 			struct hosted_io_header h;
@@ -74,10 +74,9 @@ static struct hvi_dma wait_ready(struct vio_bus *bus)
 
 int main(void)
 {
-	struct vio_bus bus = { .enabled = true, .bytes = 32768 * 512 };
+	struct vio_bus bus = { .bytes = 32768 * 512 };
 	struct hosted_io_header attach = {HIO_VERSION, HIO_VIO_ATTACH, 0, 0, HVI_DISK};
-	uint64_t sectors = 32768;
-	struct hosted_io_header h = { HIO_VERSION, HIO_RUN, 0, 0, sectors / 8 };
+	struct hosted_io_header h = { HIO_VERSION, HIO_RUN, 0, 0, 0 };
 	struct hvi_dma old, test, fresh;
 	char s[4096], desc[16];
 	int fd, control;
@@ -88,6 +87,13 @@ int main(void)
 	assert(sscanf(strstr(s, " seq="), " seq=%llu", &h.id) == 1);
 	fd = open(HIO_DEVICE, O_RDWR | O_NONBLOCK);
 	assert(fd >= 0);
+	/* A mismatched VMM or a v1-style capacity must never start the vCPU. */
+	h.version = 1;
+	assert(write(fd, &h, sizeof(h)) == -1 && errno == EINVAL);
+	h.version = HIO_VERSION;
+	h.slot = 1;
+	assert(write(fd, &h, sizeof(h)) == -1 && errno == EINVAL);
+	h.slot = 0;
 	bus.fd = fd;
 	assert(!vio_attach(&bus));
 	attach.id = bus.kick[0];

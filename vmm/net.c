@@ -7,7 +7,6 @@
 #include <time.h>
 #include <unistd.h>
 #include "net.h"
-#include "../abi/hosted-io.h"
 
 #ifdef HOSTED_SLIRP
 #include <slirp/libslirp.h>
@@ -17,7 +16,6 @@ struct network {
 	net_rx_fn rx_fn;
 	void *opaque;
 	SlirpConfig config;
-	int fd;
 	uint64_t generation;
 	unsigned long rx, tx, dropped;
 	unsigned int count;
@@ -28,30 +26,8 @@ struct network {
 static ssize_t receive(const void *pkt, size_t n, void *opaque)
 {
 	struct network *net = opaque;
-	struct {
-		struct hosted_io_header h;
-		unsigned char bytes[HIO_NET_MAX];
-	} msg = { .h = { HIO_VERSION, HIO_NET_RX, 0, net->generation, 0 } };
-	ssize_t rc;
 
-	if (n < 14 || n > sizeof(msg.bytes)) {
-		net->dropped++;
-		return 0;
-	}
-	if (net->rx_fn) {
-		if (net->rx_fn(net->opaque, pkt, n)) {
-			net->dropped++;
-			return 0;
-		}
-		net->rx++;
-		return n;
-	}
-	msg.h.len = n;
-	memcpy(msg.bytes, pkt, n);
-	do {
-		rc = write(net->fd, &msg, sizeof(msg.h) + n);
-	} while (rc < 0 && errno == EINTR);
-	if (rc != (ssize_t)(sizeof(msg.h) + n)) {
+	if (n < 14 || n > NET_FRAME_MAX || net->rx_fn(net->opaque, pkt, n)) {
 		net->dropped++;
 		return 0;
 	}
@@ -103,9 +79,8 @@ int net_reset(struct network *net, uint64_t generation)
 	return 0;
 }
 
-int net_create(struct network **out, int fd, net_rx_fn rx, void *opaque)
+int net_create(struct network **out, net_rx_fn rx, void *opaque)
 {
-	struct hosted_io_header h = { HIO_VERSION, HIO_NET_ATTACH, 0, 0, 0 };
 	const char *dns = getenv("HOSTED_DNS");
 	struct network *net;
 
@@ -115,7 +90,6 @@ int net_create(struct network **out, int fd, net_rx_fn rx, void *opaque)
 	net = calloc(1, sizeof(*net));
 	if (!net)
 		return -1;
-	net->fd = fd;
 	net->rx_fn = rx;
 	net->opaque = opaque;
 	net->config = (SlirpConfig){
@@ -128,14 +102,10 @@ int net_create(struct network **out, int fd, net_rx_fn rx, void *opaque)
 	};
 	/* Android has no /etc/resolv.conf. Advertise a routable IPv4 DNS
 	 * server outside the virtual subnet via DHCP. */
-	if (inet_pton(AF_INET, dns, &net->config.vnameserver) != 1 ||
+	if (!rx || inet_pton(AF_INET, dns, &net->config.vnameserver) != 1 ||
 	    (ntohl(net->config.vnameserver.s_addr) >> 8) == 0x0a0002) {
 		free(net);
 		errno = EINVAL;
-		return -1;
-	}
-	if (!rx && write(fd, &h, sizeof(h)) != sizeof(h)) {
-		free(net);
 		return -1;
 	}
 	*out = net;
@@ -156,7 +126,7 @@ void net_close(struct network *net)
 int net_tx(struct network *net, uint64_t generation, const void *frame, size_t len)
 {
 	if (!net || !net->stack || net->generation != generation ||
-	    len < 14 || len > HIO_NET_MAX) {
+	    len < 14 || len > NET_FRAME_MAX) {
 		errno = EPROTO;
 		return -1;
 	}
@@ -218,13 +188,11 @@ int net_poll(struct network *net, struct pollfd *fds, unsigned count, int timeou
 	return rc;
 }
 #else
-int net_create(struct network **net, int fd, net_rx_fn rx, void *opaque)
+int net_create(struct network **net, net_rx_fn rx, void *opaque)
 {
 	(void)rx;
 	(void)opaque;
 	const char *dns = getenv("HOSTED_DNS");
-
-	(void)fd;
 	*net = NULL;
 	if (!dns || !*dns)
 		return 0;

@@ -34,7 +34,6 @@ the guest-side execution-trap and hardware-state layers are integrated into
 | `0023-hosted-physical-irq-ownership.patch` | Physical IRQ ownership in exception paths |
 | `0024-hosted-instrumentation.patch` | Boot/syscall trace markers |
 | `0025-hosted-ttbr0-physical.patch` | TTBR0 physical-address handling |
-| `0026-hosted-block-rootfs.patch` | Hosted block/rootfs transport |
 | `0027-hosted-no-ipi.patch` | Single-vCPU IPI fail-closed behavior |
 | `0028-hosted-pstate-a-mask.patch` | Hide host-owned PSTATE.A/F from guest state |
 
@@ -46,6 +45,12 @@ the guest-side execution-trap and hardware-state layers are integrated into
 | `0030-hosted-emuel2-state.patch` | Wave 2: integrated hardware-state layer (hosted time/timer, IRQ state ownership, GIC CPU-interface/feature state, debug/PMU-adjacent CPU state, MPAM) |
 | `0031-hosted-state-and-local-operations.patch` | Per-vCPU events, exception return gate, timed waits and local maintenance through Hosted ABI |
 | `0032-hosted-cycle-counter.patch` | Route ARM64 get_cycles through the existing Hosted counter when the native timer driver is absent |
+| `0033-hosted-console-rx.patch` | Console input |
+| `0034-hosted-console-wakeup.patch` | Wake the hvc console on input |
+| `0036-virtio-hosted.patch` | Shared transport for virtio-blk and virtio-net |
+
+Numbers 0026 and 0035 remain unused after retiring the private block and
+network drivers. Apply all remaining patches in filename order.
 
 The old scattered patches 0006/0007/0008/0010/0011/0015/0033/0035/0040 are
 not present as separate files; their net state changes are contained in
@@ -77,7 +82,7 @@ not present as separate files; their net state changes are contained in
 | 0029 | 0023 |
 | 0030 | 0024 |
 | 0031 | 0025 |
-| 0032 | 0026 |
+| 0032 | retired |
 | 0034 | 0027 |
 | 0039 | 0028 |
 | 0041 | 0029 |

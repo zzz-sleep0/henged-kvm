@@ -21,7 +21,6 @@
 #include "hosted-abi.h"
 #include "ledger.h"
 #include "io.h"
-#include "rootfs.h"
 #include "runtime.h"
 #include "symbols.h"
 #include "vhw.h"
@@ -36,9 +35,6 @@ static void set_diagnostic(const char *stage, const char *file, const char *deta
 static unsigned int ram_mib = GUEST_MIN_MIB;
 module_param(ram_mib, uint, 0400);
 MODULE_PARM_DESC(ram_mib, "Total guest MiB for populate, including 128 MiB of bootstrap space");
-static unsigned int rootfs_bytes;
-module_param(rootfs_bytes, uint, 0400);
-MODULE_PARM_DESC(rootfs_bytes, "Optional size in bytes of a sysfs-uploaded rootfs image");
 unsigned int hosted_boot_checkpoint;
 module_param_named(checkpoint, hosted_boot_checkpoint, uint, 0644);
 MODULE_PARM_DESC(checkpoint, "Stop at this guest trace id or initcall stage (0 disables)");
@@ -504,7 +500,7 @@ static ssize_t status_show(struct device *dev, struct device_attribute *attr, ch
 			       "last_fp_saved=%u "
 			       "hosted_uapi=" HOSTED_UAPI_VERSION " seq=%llu vm=%s vcpu=%s "
 			       "runs=%llu exit_reason=%s "
-			       "rootfs_blocks=%llu io=%s\n",
+			       "io=%s\n",
 			       phases[state.phase], operations[state.op], state.rc, state.verified,
 			       !!vm.files.refs[0], ram->count * HOSTED_PAGE_SIZE >> 20,
 			       ram->count,
@@ -529,8 +525,7 @@ static ssize_t status_show(struct device *dev, struct device_attribute *attr, ch
 			       state.sequence, vm_states[hosted_vm_state(&vm)],
 			       vcpu_states[vm.vcpu.state],
 			       vm.vcpu.runs, exit_names[vm.vcpu.exit_reason],
-			       vm.io ? hosted_io_capacity(vm.io) : hosted_rootfs_blocks(&vm.rootfs),
-			       vm.io ? "vmm" : "legacy");
+			       vm.io ? "vmm" : "none");
 	}
 	mutex_unlock(&lock);
 	return n;
@@ -551,7 +546,7 @@ static int enqueue_preflight(void)
 }
 
 /* Publish transport and queue entry under the same lock as sysfs. */
-int hosted_io_start(struct hosted_io *io, u64 seq, u64 blocks)
+int hosted_io_start(struct hosted_io *io, u64 seq)
 {
 	int rc;
 
@@ -560,7 +555,7 @@ int hosted_io_start(struct hosted_io *io, u64 seq, u64 blocks)
 		rc = -ESHUTDOWN;
 	else if (state.sequence != seq)
 		rc = -ESTALE;
-	else if (vm.io || vm.rootfs.data || hosted_io_started(io))
+	else if (vm.io || hosted_io_started(io))
 		rc = -EBUSY;
 	else if (state.phase != DONE || state.op != OP_LINUX_BOOT_DRY || state.rc)
 		rc = -EINVAL;
@@ -568,7 +563,7 @@ int hosted_io_start(struct hosted_io *io, u64 seq, u64 blocks)
 		rc = submit(&state, "linux boot", enqueue_preflight);
 		if (!rc) {
 			state.sequence++;
-			hosted_io_begin(io, blocks);
+			hosted_io_begin(io);
 			vm.io = io;
 		}
 	}
@@ -641,22 +636,8 @@ static ssize_t upload_write(struct file *writer, struct kobject *kobj,
 }
 static BIN_ATTR_WO(upload, 0);
 
-static ssize_t rootfs_write(struct file *file, struct kobject *kobj,
-			    struct bin_attribute *attr, char *buf,
-			    loff_t pos, size_t count)
-{
-	int rc;
-
-	if (!count)
-		return 0;
-	rc = hosted_rootfs_upload(&vm.rootfs, pos, buf, count);
-	return rc ? rc : count;
-}
-static BIN_ATTR_WO(rootfs, 0);
-
 static struct bin_attribute *hosted_bin_attrs[] = {
 	&bin_attr_upload,
-	&bin_attr_rootfs,
 	NULL,
 };
 
@@ -696,11 +677,6 @@ static int __init hosted_init(void)
 		rc = -ENOMEM;
 		goto unregister;
 	}
-	rc = hosted_rootfs_reserve(&vm.rootfs, rootfs_bytes);
-	if (rc) {
-		destroy_workqueue(worker);
-		goto unregister;
-	}
 	rc = sysfs_create_group(&host->kobj, &hosted_group);
 	if (!rc) {
 		rc = hosted_io_register(&vm);
@@ -709,7 +685,6 @@ static int __init hosted_init(void)
 		sysfs_remove_group(&host->kobj, &hosted_group);
 	}
 	destroy_workqueue(worker);
-	hosted_rootfs_release(&vm.rootfs);
 unregister:
 	root_device_unregister(host);
 	return rc;
@@ -729,7 +704,6 @@ static void __exit hosted_exit(void)
 	destroy_workqueue(worker);
 	discard_upload(state.incoming);
 	drop_files(&vm.files);
-	hosted_rootfs_release(&vm.rootfs);
 	root_device_unregister(host);
 }
 module_init(hosted_init);

@@ -265,7 +265,7 @@ done:
 static int transmit(struct vio_bus *bus, const struct chain *c)
 {
 	const unsigned h = sizeof(struct virtio_net_hdr_v1);
-	uint8_t frame[sizeof(struct virtio_net_hdr_v1) + HIO_NET_MAX];
+	uint8_t frame[sizeof(struct virtio_net_hdr_v1) + NET_FRAME_MAX];
 	unsigned n = 0;
 
 	for (unsigned i = 0; i < c->count; i++) {
@@ -288,10 +288,10 @@ int vio_receive(void *opaque, const void *pkt, size_t n)
 {
 	struct vio_bus *bus = opaque;
 	struct chain c;
-	uint8_t frame[sizeof(struct virtio_net_hdr_v1) + HIO_NET_MAX] = { 0 };
+	uint8_t frame[sizeof(struct virtio_net_hdr_v1) + NET_FRAME_MAX] = { 0 };
 	size_t pos = 0;
 
-	if (!bus->device[HVI_NET].ready || n < 14 || n > HIO_NET_MAX ||
+	if (!bus->device[HVI_NET].ready || n < 14 || n > NET_FRAME_MAX ||
 	    next(bus, HVI_NET, 0, &c) != 1)
 		return -1;
 	memcpy(frame + sizeof(struct virtio_net_hdr_v1), pkt, n);
@@ -363,13 +363,13 @@ int vio_service(struct vio_bus *bus, const struct hosted_io_header *h, const voi
 	struct {
 		struct hosted_io_header h;
 		struct hvi_reply r;
-	} reply = { .h = { HIO_VERSION, HIO_VIO_REPLY, sizeof(reply.r), h->id, h->block } };
+	} reply = { .h = { HIO_VERSION, HIO_VIO_REPLY, sizeof(reply.r), h->id, h->slot } };
 
-	if (!bus->enabled || h->block >= HVI_SLOTS || !h->id ||
-	    h->len != sizeof(x) || !bus->cfg[h->block].id)
+	if (h->slot >= HVI_SLOTS || !h->id ||
+	    h->len != sizeof(x) || !bus->cfg[h->slot].id)
 		return invalid();
 	memcpy(&x, payload, sizeof(x));
-	unsigned slot = h->block;
+	unsigned slot = h->slot;
 	struct vio_device *d = &bus->device[slot];
 	if (d->generation != x.generation) {
 		*d = (struct vio_device){ .generation = x.generation };
@@ -418,9 +418,8 @@ int vio_dispatch(struct vio_bus *bus, unsigned slot)
 
 void vio_report(struct vio_bus *bus)
 {
-	if (bus->enabled)
-		fprintf(stderr, "VirtIO completed blk=%llu rx=%llu tx=%llu\n",
-			(unsigned long long)bus->device[0].q[0].completed,
-			(unsigned long long)bus->device[1].q[0].completed,
-			(unsigned long long)bus->device[1].q[1].completed);
+	fprintf(stderr, "VirtIO completed blk=%llu rx=%llu tx=%llu\n",
+		(unsigned long long)bus->device[0].q[0].completed,
+		(unsigned long long)bus->device[1].q[0].completed,
+		(unsigned long long)bus->device[1].q[1].completed);
 }

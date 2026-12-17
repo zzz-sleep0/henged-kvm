@@ -46,7 +46,7 @@ int main(void)
 	query[25] = ~sum;
 	alarm(8);
 	setenv("HOSTED_DNS", "223.5.5.5", 1);
-	assert(!net_create(&net, -1, response, &ok));
+	assert(!net_create(&net, response, &ok));
 	assert(!net_reset(net, 1));
 	assert(!net_tx(net, 1, arp, sizeof(arp)));
 	assert(!net_tx(net, 1, query, sizeof(query)));
