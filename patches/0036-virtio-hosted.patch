@@ -10,30 +10,30 @@
 +#else
 +static inline void hosted_virtio_notify(void) { }
 +#endif
- long hosted_net_call(u64 op, u64 len, phys_addr_t gpa);
- #ifdef CONFIG_NETDEVICES
- void hosted_net_notify(void);
+ #ifdef CONFIG_HVC_HOSTED
+ void hosted_console_notify(void);
+ #else
 --- a/arch/arm64/kernel/hosted.c
 +++ b/arch/arm64/kernel/hosted.c
-@@ -184,6 +184,8 @@
+@@ -182,6 +182,8 @@
+ 		hosted_timer_interrupt(NULL);
+ 	if (events & HOSTED_EVENT_CONSOLE_RX)
  		hosted_console_notify();
- 	if (events & HOSTED_EVENT_NET_RX)
- 		hosted_net_notify();
 +	if (events & HOSTED_EVENT_VIRTIO)
 +		hosted_virtio_notify();
  #endif
  }
  
-@@ -208,6 +210,8 @@
+@@ -204,6 +206,8 @@
+ 		hosted_timer_interrupt(regs);
+ 	if (events & HOSTED_EVENT_CONSOLE_RX)
  		hosted_console_notify();
- 	if (events & HOSTED_EVENT_NET_RX)
- 		hosted_net_notify();
 +	if (events & HOSTED_EVENT_VIRTIO)
 +		hosted_virtio_notify();
  	preempt_enable_no_resched();
  }
  
-@@ -366,6 +370,11 @@
+@@ -362,6 +366,11 @@
  	if (!buf || !len)
  		return -EINVAL;
  	return hosted_status(hosted_call(HOSTED_CALL_CONSOLE, (u64)buf, len, 0));
@@ -44,7 +44,7 @@
 +	return (long)hosted_call(HOSTED_CALL_VIRTIO, op, slot, arg);
  }
  
- long hosted_net_call(u64 op, u64 len, phys_addr_t gpa)
+ long hosted_console_rx(void)
 --- a/drivers/virtio/Kconfig
 +++ b/drivers/virtio/Kconfig
 @@ -32,6 +32,11 @@
@@ -261,11 +261,11 @@
 +device_initcall(hosted_virtio_init);
 --- a/include/linux/hosted-abi.h
 +++ b/include/linux/hosted-abi.h
-@@ -88,7 +88,21 @@
+@@ -86,7 +86,21 @@
+ #define HOSTED_CALL_ICACHE		36	/* local instruction cache */
  #define HOSTED_CALL_SEV			37	/* set virtual event latch */
  #define HOSTED_CALL_CONSOLE_RX		38	/* no args, 0 empty or byte + 1 */
- #define HOSTED_CALL_NET			39	/* op, length, page-aligned GPA */
--#define HOSTED_CALL_LAST		40
+-#define HOSTED_CALL_LAST		39
 +#define HOSTED_CALL_VIRTIO		40	/* op, slot, argument */
 +#define HOSTED_CALL_LAST		41
 +
@@ -281,14 +281,25 @@
 +#define HOSTED_VIO_SET_STATUS		5
 +#define HOSTED_VIO_BIND			6	/* page GPA | index */
 +#define HOSTED_VIO_KICK			7
- #define HOSTED_NET_QUERY		0	/* 1 when connected */
- #define HOSTED_NET_TX			1	/* one Ethernet frame, no FCS */
- #define HOSTED_NET_RX			2	/* byte count or zero if empty */
-@@ -144,6 +158,7 @@
+ 
+ /* HOSTED_CALL_EMUEL2_SMCCC frame kind and version values. */
+ #define HOSTED_EMUEL2_SMCCC_HVC		0
+@@ -100,7 +114,9 @@
+ #define HOSTED_VHW_TIMER		2
+ #define HOSTED_VHW_CONSOLE		3
+ #define HOSTED_VHW_IRQ			4
+-#define HOSTED_VHW_COUNT		5
++#define HOSTED_VHW_BLOCK		5
++#define HOSTED_VHW_NET			6
++#define HOSTED_VHW_COUNT		7
+ 
+ /* Status codes returned in x0.  Negative values mean the loader recorded the
+  * request and refused it; the guest must treat the facility as unavailable
+@@ -125,6 +141,7 @@
  /* TIMER replaces the deadline and unclaimed event. EOI retires a claim. */
  #define HOSTED_TIMER_MAX_NS	0x7fffffffUL
  #define HOSTED_EVENT_TIMER	1
 +#define HOSTED_EVENT_VIRTIO	32
- #define HOSTED_EVENT_NET_RX	16
  #define HOSTED_EVENT_CONSOLE_RX	8	/* wake hvc, no timer EOI */
  /* TRACE may return this event bit for a loader-requested no-hostcall spin. */
+ #define HOSTED_EVENT_SPIN	2

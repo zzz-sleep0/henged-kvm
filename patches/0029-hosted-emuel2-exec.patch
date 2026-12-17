@@ -89,11 +89,9 @@ index 000000000..7754686f5
 +#endif /* __ASSEMBLER__ */
 +
 +#endif /* __ASM_EMUEL2_H */
-diff --git a/arch/arm64/include/asm/hosted.h b/arch/arm64/include/asm/hosted.h
-index 0e63b1a03..676c74852 100644
 --- a/arch/arm64/include/asm/hosted.h
 +++ b/arch/arm64/include/asm/hosted.h
-@@ -21,6 +21,8 @@ void hosted_stage(u64 stage);
+@@ -21,6 +21,8 @@
  void hosted_trace(u64 id);
  void hosted_idle(u64 max_ns);
  void hosted_yield(void);
@@ -332,8 +330,6 @@ index 000000000..739c4e08b
 +	emuel2_smccc_1_2(HOSTED_EMUEL2_SMCCC_SMC, args, res);
 +}
 +EXPORT_SYMBOL(arm_smccc_1_2_smc);
-diff --git a/arch/arm64/kernel/hosted.c b/arch/arm64/kernel/hosted.c
-index 49050ce23..1d72ad0bb 100644
 --- a/arch/arm64/kernel/hosted.c
 +++ b/arch/arm64/kernel/hosted.c
 @@ -29,6 +29,7 @@
@@ -344,7 +340,7 @@ index 49050ce23..1d72ad0bb 100644
  #include <asm/hosted.h>
  #include <asm/page.h>
  #include <asm/sysreg.h>
-@@ -175,6 +176,30 @@ void hosted_yield(void)
+@@ -175,6 +176,30 @@
  	hosted_call(HOSTED_CALL_YIELD, 0, 0, 0);
  }
  
@@ -489,15 +485,13 @@ index 75f9d3f17..ccb71f1c8 100644
  
  /*
   * Like arm_smccc_1_1* but always returns SMCCC_RET_NOT_SUPPORTED.
-diff --git a/include/linux/hosted-abi.h b/include/linux/hosted-abi.h
-index 7164d9937..795de0317 100644
 --- a/include/linux/hosted-abi.h
 +++ b/include/linux/hosted-abi.h
-@@ -76,7 +76,16 @@
+@@ -75,7 +75,16 @@
+ #define HOSTED_CALL_FAIL		25	/* arg0 = reason, never returns */
  #define HOSTED_CALL_HOST_IRQ		27	/* physical IRQ service trap    */
  #define HOSTED_CALL_VHW			28	/* arg0 = virtual device id     */
- #define HOSTED_CALL_BLOCK		29	/* arg0 = op, arg1 = block, arg2 = gpa */
--#define HOSTED_CALL_LAST		30
+-#define HOSTED_CALL_LAST		29
 +#define HOSTED_CALL_EMUEL2_WFE		30	/* guest executed WFE           */
 +#define HOSTED_CALL_EMUEL2_WFI		31	/* guest executed WFI           */
 +#define HOSTED_CALL_EMUEL2_SMCCC	32	/* arg0 = guest VA of smccc frame */
@@ -511,7 +505,7 @@ index 7164d9937..795de0317 100644
  
  /* Device ids for HOSTED_CALL_VHW.  The same numbering is the vhw status bit. */
  #define HOSTED_VHW_MEMORY		0
-@@ -138,6 +147,21 @@
+@@ -125,6 +134,21 @@
  typedef unsigned long long	hosted_u64;
  typedef long long		hosted_s64;
  

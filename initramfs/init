@@ -26,10 +26,9 @@ for CONSOLE in /dev/console /dev/hvc0; do
 		break
 	fi
 done
-ROOTDEV=/dev/hostedblk0
-[ ! -b /dev/vda ] || ROOTDEV=/dev/vda
+ROOTDEV=/dev/vda
 if [ -b "$ROOTDEV" ]; then
-	if [ "$ROOTDEV" = /dev/vda ] && [ "$(cat /sys/block/vda/ro)" = 0 ]; then
+	if [ "$(cat /sys/block/vda/ro)" = 0 ]; then
 		mkdir -p /newroot
 		if /bin/busybox mount -t ext4 -o rw "$ROOTDEV" /newroot; then
 			echo "hosted persistent ext4 root ready"

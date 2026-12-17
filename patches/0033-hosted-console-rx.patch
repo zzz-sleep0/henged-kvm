@@ -1,6 +1,6 @@
 --- a/include/linux/hosted-abi.h
 +++ b/include/linux/hosted-abi.h
-@@ -86,7 +86,8 @@
+@@ -85,7 +85,8 @@
  #define HOSTED_CALL_TLBI		35	/* one vCPU, full local invalidation */
  #define HOSTED_CALL_ICACHE		36	/* local instruction cache */
  #define HOSTED_CALL_SEV			37	/* set virtual event latch */
@@ -19,7 +19,7 @@
 +long hosted_console_rx(void);
  long hosted_smp_start(u64 cpu, u64 entry);
  long hosted_memory_request(u64 bytes, phys_addr_t *out_pa);
- s64 hosted_block_query(void);
+ void hosted_reset(u64 reason) __noreturn;
 --- a/arch/arm64/kernel/hosted.c
 +++ b/arch/arm64/kernel/hosted.c
 @@ -360,6 +360,11 @@

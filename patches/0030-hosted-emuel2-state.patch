@@ -33,11 +33,9 @@ index 12a500181..131919d50 100644
  	check_override id_aa64pfr1, ID_AA64PFR1_EL1_GCS_SHIFT, .Linit_gcs_\@, .Lskip_gcs_\@, x1, x2
  
  .Linit_gcs_\@:
-diff --git a/arch/arm64/include/asm/hosted.h b/arch/arm64/include/asm/hosted.h
-index 676c74852..cbcefc10d 100644
 --- a/arch/arm64/include/asm/hosted.h
 +++ b/arch/arm64/include/asm/hosted.h
-@@ -23,7 +23,7 @@ void hosted_idle(u64 max_ns);
+@@ -23,7 +23,7 @@
  void hosted_yield(void);
  /* EL2-trap emulation SMCCC entry point: arg0 is a guest-VA frame. */
  u64 emuel2_smccc_call(u64 frame_va);
@@ -46,16 +44,16 @@ index 676c74852..cbcefc10d 100644
  
  /*
   * Hand a fatal condition to the loader and never come back.  Unlike
-@@ -59,7 +59,7 @@ long hosted_smp_start(u64 cpu, u64 entry);
+@@ -57,7 +57,7 @@
+ long hosted_console(const char *buf, unsigned int len);
+ long hosted_smp_start(u64 cpu, u64 entry);
  long hosted_memory_request(u64 bytes, phys_addr_t *out_pa);
- s64 hosted_block_query(void);
- long hosted_block_read(u64 block, phys_addr_t gpa);
 -void hosted_reset(u64 reason);
 +void hosted_reset(u64 reason) __noreturn;
  
  /*
   * Machine layer entry points (arch/arm64/machine/).  Each replaces one
-@@ -69,6 +69,8 @@ void hosted_reset(u64 reason);
+@@ -67,6 +67,8 @@
  #ifdef CONFIG_HOSTED
  void __init hosted_console_init(void);
  void __init hosted_init_IRQ(void);
@@ -551,11 +549,9 @@ index ecfa21615..d7dcfa270 100644
  
  	/*
  	 * Save SVE state if it is live.
-diff --git a/arch/arm64/kernel/hosted.c b/arch/arm64/kernel/hosted.c
-index 1d72ad0bb..cba9d9549 100644
 --- a/arch/arm64/kernel/hosted.c
 +++ b/arch/arm64/kernel/hosted.c
-@@ -102,10 +102,10 @@ noinstr void hosted_host_irq(void)
+@@ -102,10 +102,10 @@
  		fn(HOSTED_CALL_HOST_IRQ, spsr, elr, 0);
  }
  
@@ -568,7 +564,7 @@ index 1d72ad0bb..cba9d9549 100644
  }
  
  long hosted_vhw_query(unsigned int dev)
-@@ -168,7 +168,14 @@ void hosted_trace(u64 id)
+@@ -168,7 +168,14 @@
   */
  void hosted_idle(u64 max_ns)
  {
@@ -584,7 +580,7 @@ index 1d72ad0bb..cba9d9549 100644
  }
  
  void hosted_yield(void)
-@@ -203,6 +210,7 @@ u64 emuel2_smccc_call(u64 frame_va)
+@@ -203,6 +210,7 @@
  void hosted_exit(u64 reason)
  {
  	hosted_call(HOSTED_CALL_EXIT, reason, 0, 0);
@@ -592,7 +588,7 @@ index 1d72ad0bb..cba9d9549 100644
  }
  
  /*
-@@ -216,12 +224,12 @@ void hosted_exit(u64 reason)
+@@ -216,12 +224,12 @@
   *
   * If the call does somehow return (a loader that does not implement
   * HOSTED_CALL_FAIL), fall into a halted loop rather than continue with
@@ -607,7 +603,7 @@ index 1d72ad0bb..cba9d9549 100644
  
  	while (1)
  		cpu_relax();
-@@ -311,7 +319,7 @@ long hosted_memory_request(u64 bytes, phys_addr_t *out_pa)
+@@ -311,7 +319,7 @@
  
  	rc = hosted_call(HOSTED_CALL_MEMORY, bytes, 0, 0);
  	if ((s64)rc < 0)
@@ -616,7 +612,7 @@ index 1d72ad0bb..cba9d9549 100644
  	if (out_pa)
  		*out_pa = (phys_addr_t)rc;
  	return 0;
-@@ -331,6 +339,7 @@ long hosted_block_read(u64 block, phys_addr_t gpa)
+@@ -320,6 +328,7 @@
  void hosted_reset(u64 reason)
  {
  	hosted_call(HOSTED_CALL_RESET, reason, 0, 0);
@@ -953,8 +949,6 @@ index 000000000..0dd71333e
 +	clockevents_config_and_register(&hosted_event, NSEC_PER_SEC,
 +				       50000, HOSTED_TIMER_MAX_NS);
 +}
-diff --git a/include/linux/hosted-abi.h b/include/linux/hosted-abi.h
-index 795de0317..70736f82e 100644
 --- a/include/linux/hosted-abi.h
 +++ b/include/linux/hosted-abi.h
 @@ -18,8 +18,9 @@
@@ -996,7 +990,7 @@ index 795de0317..70736f82e 100644
  #define HOSTED_CALL_MEMORY		23	/* arg0 = bytes, arg1 = flags  */
  #define HOSTED_CALL_RESET		24	/* arg0 = reason               */
  #define HOSTED_CALL_FAIL		25	/* arg0 = reason, never returns */
-@@ -117,19 +118,23 @@
+@@ -104,19 +105,23 @@
  #define HOSTED_EBUSY			(-4)	/* re-entered or not ready     */
  #define HOSTED_ERANGE			(-5)	/* outside the guest block     */
  
@@ -1005,7 +999,7 @@ index 795de0317..70736f82e 100644
  #define HOSTED_TIME_COUNTER	0
  #define HOSTED_TIME_REALTIME	1
  #define HOSTED_TIME_FREQ	2
- 
++
 +/* TIMER replaces the single deadline. IDLE consumes a due event once. */
 +#define HOSTED_TIMER_MAX_NS	0x7fffffffUL
 +#define HOSTED_EVENT_TIMER	1
@@ -1013,7 +1007,7 @@ index 795de0317..70736f82e 100644
 +#define HOSTED_EVENT_SPIN	2
 +/* TRACE may return this event bit for the guest-visible vhw query test. */
 +#define HOSTED_EVENT_VHW	4
-+
+ 
  /* Reasons reported with HOSTED_CALL_RESET / HOSTED_CALL_FAIL.  They are
   * distinct from errno on purpose: the loader's ledger is the only record a
   * pre-console failure leaves behind, so the number has to say what happened. */
@@ -1025,7 +1019,7 @@ index 795de0317..70736f82e 100644
  #define HOSTED_STOP_POWEROFF	2	/* orderly poweroff                 */
  #define HOSTED_STOP_PANIC	3	/* panic() with console up          */
  #define HOSTED_STOP_FAULT	4	/* BUG/Oops unwinding               */
-@@ -175,7 +180,7 @@ struct hosted_ledger_rec {
+@@ -162,7 +167,7 @@
  	hosted_u64 arg0;
  	hosted_u64 arg1;
  	hosted_u64 arg2;
@@ -1034,7 +1028,7 @@ index 795de0317..70736f82e 100644
  	hosted_u64 stamp;		/* loader stamp at the time of the call   */
  };
  
-@@ -184,7 +189,7 @@ struct hosted_ledger_hdr {
+@@ -171,7 +176,7 @@
  	__u32 lost;		/* records dropped before seq resumed     */
  	hosted_u64 head;		/* total calls seen                       */
  	hosted_u64 count;		/* valid records currently held           */
@@ -1043,7 +1037,7 @@ index 795de0317..70736f82e 100644
  };
  
  #define HOSTED_LEDGER_MAGIC		0x48444c47U	/* "HDLG" */
-@@ -192,4 +197,4 @@ struct hosted_ledger_hdr {
+@@ -179,4 +184,4 @@
  
  #endif /* __ASSEMBLY__ */
  
