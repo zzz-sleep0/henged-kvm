@@ -567,6 +567,17 @@ switch_host_enter:
 	ldr	x10, [x9, #GUEST_CPACR_EL1]
 	msr	cpacr_el1, x10
 	isb
+	/* Guest CONFIG_ARM64_PTR_AUTH=n. A fork can return on another
+	 * vCPU with a different host task's APIA key. Do not inherit host
+	 * authentication enables. load_el1 HOST restores the saved SCTLR
+	 * before entering host C. No key registers are touched.
+	 */
+	mrs	x10, sctlr_el1
+	bic	x10, x10, #(3 << 30)	/* EnIA, EnIB */
+	bic	x10, x10, #(1 << 27)	/* EnDA */
+	bic	x10, x10, #(1 << 13)	/* EnDB */
+	msr	sctlr_el1, x10
+	isb
 	/* Initial guest PSTATE: no privileged user access override. */
 	str	xzr, [x9, #GUEST_PAN]
 	msr	S3_0_C4_C2_3, xzr

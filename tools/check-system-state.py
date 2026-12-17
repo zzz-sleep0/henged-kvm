@@ -89,6 +89,12 @@ def check_layout(runtime, switch):
 
 
 def check_switch(runtime, switch, main):
+    # Guest Linux has no pointer-authentication context switch. A new
+    # worker must not inherit the host task's authentication enables.
+    entry = switch.split("switch_host_enter:", 1)[-1].split("ldr\tx5, [x9, #GUEST_ARG5]", 1)[0]
+    for mask in ("3 << 30", "1 << 27", "1 << 13"):
+        if f"bic\tx10, x10, #({mask})" not in entry:
+            sys.exit("missing guest SCTLR pointer authentication initialization")
     reads = set(re.findall(r"^\s*mrs\s+\w+\s*,\s*(\w+)", switch.lower(), re.M))
     writes = set(re.findall(r"^\s*msr\s+(\w+)\s*,", switch.lower(), re.M))
     required = {"ttbr1_el1", "vbar_el1", "tpidr_el0", "tpidrro_el0",

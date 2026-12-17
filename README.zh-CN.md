@@ -8,7 +8,9 @@ Hosted Linux 可以在不依赖 EL2 的 Android ARM64 宿主上运行一个独�
 
 ## 当前能力
 
-目前支持单客体、单 vCPU。真机测试中，Arch Linux ARM 已在 Android ARM64 宿主上启动到 systemd 登录界面，可通过 `hvc0` 交互。已验证文件在冷启动后仍然存在，DHCP 和 DNS 可用，能用 pacman 安装 `fastfetch`。
+本实验分支运行一个八 vCPU 客体，需要宿主 CPU 0–7 在线。登录客体后执行 `cat /sys/devices/system/cpu/online`，预期输出 `0-7`。以下持久化和网络测试来自单 vCPU 版本。
+
+真机测试中，Arch Linux ARM 已在 Android ARM64 宿主上启动到 systemd 登录界面，可通过 `hvc0` 交互。已验证文件在冷启动后仍然存在，DHCP 和 DNS 可用，能用 pacman 安装 `fastfetch`。
 
 | 组件 | 职责 |
 |---|---|

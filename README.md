@@ -8,7 +8,9 @@ Hosted Linux runs a separate, patched Linux kernel on an Android ARM64 host with
 
 ## What works
 
-The current profile supports one guest and one vCPU. On an Android ARM64 test device, Arch Linux ARM booted to a systemd login on `hvc0`. Tests covered a cold boot with persistent files, DHCP, DNS and installing `fastfetch` with pacman.
+This experimental profile runs one guest with eight vCPUs. It requires host CPUs 0–7 online. Check the guest with `cat /sys/devices/system/cpu/online` and look for `0-7`. The following persistence and network tests were performed on the single-vCPU profile.
+
+On an Android ARM64 test device, Arch Linux ARM booted to a systemd login on `hvc0`. Tests covered a cold boot with persistent files, DHCP, DNS and installing `fastfetch` with pacman.
 
 | Component | Responsibility |
 |---|---|
