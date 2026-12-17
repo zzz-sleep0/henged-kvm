@@ -76,7 +76,6 @@
 #define HOSTED_CALL_FAIL		25	/* arg0 = reason, never returns */
 #define HOSTED_CALL_HOST_IRQ		27	/* physical IRQ service trap    */
 #define HOSTED_CALL_VHW			28	/* arg0 = virtual device id     */
-#define HOSTED_CALL_BLOCK		29	/* arg0 = op, arg1 = block, arg2 = gpa */
 #define HOSTED_CALL_EMUEL2_WFE		30	/* guest executed WFE           */
 #define HOSTED_CALL_EMUEL2_WFI		31	/* guest executed WFI           */
 #define HOSTED_CALL_EMUEL2_SMCCC	32	/* arg0 = guest VA of smccc frame */
@@ -87,7 +86,6 @@
 #define HOSTED_CALL_ICACHE		36	/* local instruction cache */
 #define HOSTED_CALL_SEV			37	/* set virtual event latch */
 #define HOSTED_CALL_CONSOLE_RX		38	/* no args, 0 empty or byte + 1 */
-#define HOSTED_CALL_NET			39	/* op, length, page-aligned GPA */
 #define HOSTED_CALL_VIRTIO		40	/* op, slot, argument */
 #define HOSTED_CALL_LAST		41
 
@@ -103,10 +101,6 @@
 #define HOSTED_VIO_SET_STATUS		5
 #define HOSTED_VIO_BIND			6	/* page GPA | index */
 #define HOSTED_VIO_KICK			7
-#define HOSTED_NET_QUERY		0	/* 1 when connected */
-#define HOSTED_NET_TX			1	/* one Ethernet frame, no FCS */
-#define HOSTED_NET_RX			2	/* byte count or zero if empty */
-#define HOSTED_NET_MAX			1514
 
 /* HOSTED_CALL_EMUEL2_SMCCC frame kind and version values. */
 #define HOSTED_EMUEL2_SMCCC_HVC		0
@@ -123,17 +117,6 @@
 #define HOSTED_VHW_BLOCK		5
 #define HOSTED_VHW_NET			6
 #define HOSTED_VHW_COUNT		7
-
-/*
- * Hosted block device operations.  The device is a read-only view of a
- * host-supplied image; WRITE is reserved for a future read-write transport
- * and must be refused for now.  A block is exactly HOSTED_BLOCK_SIZE bytes
- * and arg2 is a guest physical address for a 4 KiB bounce buffer.
- */
-#define HOSTED_BLOCK_QUERY		0
-#define HOSTED_BLOCK_READ		1
-#define HOSTED_BLOCK_WRITE		2
-#define HOSTED_BLOCK_SIZE		4096
 
 /* Status codes returned in x0.  Negative values mean the loader recorded the
  * request and refused it; the guest must treat the facility as unavailable
@@ -159,7 +142,6 @@
 #define HOSTED_TIMER_MAX_NS	0x7fffffffUL
 #define HOSTED_EVENT_TIMER	1
 #define HOSTED_EVENT_VIRTIO	32
-#define HOSTED_EVENT_NET_RX	16
 #define HOSTED_EVENT_CONSOLE_RX	8	/* wake hvc, no timer EOI */
 /* TRACE may return this event bit for a loader-requested no-hostcall spin. */
 #define HOSTED_EVENT_SPIN	2

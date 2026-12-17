@@ -13,7 +13,7 @@
 #define HVI_ALIGN 16
 #define HVI_PAGE 4096
 /* Hosted calls supply the register operation instead of an MMIO fault IPA.
- * The frame ID identifies one outstanding access, block identifies the slot. */
+ * The frame ID identifies one outstanding access, slot selects the device. */
 struct hvi_exit {
 	__aligned_u64 generation, op, arg;
 };

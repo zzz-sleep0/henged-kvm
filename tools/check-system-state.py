@@ -147,14 +147,12 @@ def main():
 
     abi = abi_macros(args.root / "abi/hosted-abi.h")
     for name, value in (("HOSTED_CALL_FAIL", "25"),
-                        ("HOSTED_CALL_BLOCK", "29"),
                         ("HOSTED_CALL_EVENT_POLL", "33"),
                         ("HOSTED_CALL_EVENT_EOI", "34"),
                         ("HOSTED_CALL_TLBI", "35"),
                         ("HOSTED_CALL_ICACHE", "36"),
                         ("HOSTED_CALL_SEV", "37"),
                         ("HOSTED_CALL_CONSOLE_RX", "38"),
-                        ("HOSTED_CALL_NET", "39"),
                         ("HOSTED_CALL_VIRTIO", "40"),
                         ("HOSTED_CALL_LAST", "41")):
         if abi.get(name) != value:
