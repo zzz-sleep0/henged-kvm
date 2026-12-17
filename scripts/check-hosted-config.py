@@ -15,6 +15,9 @@ for line in pathlib.Path(sys.argv[1]).read_text().splitlines():
 required = {
     "CONFIG_HOSTED": "y",
     "CONFIG_PRINTK": "y",
+    "CONFIG_SECURITY": "y",
+    "CONFIG_SECURITY_LANDLOCK": "y",
+    "CONFIG_SECCOMP_FILTER": "y",
     "CONFIG_KVM": "n",
     "CONFIG_CPU_IDLE": "n",
     "CONFIG_ARM64_CNP": "n",
@@ -50,6 +53,8 @@ required = {
     "CONFIG_LTO_NONE": "y",
 }
 errors = []
+if "landlock" not in config.get("CONFIG_LSM", "").strip('"').split(","):
+    errors.append("CONFIG_LSM must include landlock")
 for key, expected in required.items():
     # Kconfig removes invisible dependent booleans from .config altogether.
     actual = config.get(key, "n")
