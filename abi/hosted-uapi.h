@@ -19,6 +19,14 @@ struct hkvm_config {
 struct hkvm_image {
 	__aligned_u64 seq, address, size;
 };
+#define HKVM_INITRD_MAX (128U << 20)
+#define HKVM_APPEND_MAX 1024
+struct hkvm_boot {
+	struct hkvm_image image;
+	__aligned_u64 initrd, length;
+	char append[HKVM_APPEND_MAX];
+};
+#define HKVM_BOOT _IOW('H', 0x44, struct hkvm_boot)
 #define HKVM_STATUS  _IOR('H', 0x40, struct hkvm_status)
 #define HKVM_COMMAND _IOW('H', 0x41, struct hkvm_command)
 #define HKVM_CONFIG  _IOW('H', 0x42, struct hkvm_config)

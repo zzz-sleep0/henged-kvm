@@ -32,6 +32,9 @@ def test(template, dtb):
     check()
 
     cases = [
+        ("/chosen requires linux,initrd-start", "-d", "/chosen", "linux,initrd-start"),
+        ("/chosen requires linux,initrd-end", "-t x", "/chosen", "linux,initrd-end", "0", "1"),
+        ("Missing bootargs padding", "-t s", "/chosen", "bootargs", "maxcpus=8"),
         ('Missing /cpus/cpu@7', '-r', '/cpus/cpu@7'),
         ('/cpus/cpu@7 requires reg', '-t x', '/cpus/cpu@7', 'reg', '0'),
         ('/cpus/cpu@7 requires enable-method', '-t s', '/cpus/cpu@7', 'enable-method', 'psci'),

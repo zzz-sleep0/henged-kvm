@@ -1,4 +1,5 @@
-#!/bin/sh
+#!/hosted/sh
+/hosted/busybox ln -s hosted /bin || exit 1
 # Bring up a console before any mount or busybox installation so the host
 # can see exactly how far the initramfs got.
 [ -c /dev/console ] || /bin/busybox mknod -m 600 /dev/console c 5 1

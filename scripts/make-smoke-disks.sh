@@ -11,7 +11,7 @@ cd "$1"
 tree=$(mktemp -d .root.XXXXXXXX)
 trap 'rm -rf -- "$tree"' EXIT
 mkdir "$tree/bin" "$tree/sbin" "$tree/dev" "$tree/etc" "$tree/proc" "$tree/sys" "$tree/tmp"
-install -m 755 "$src/../initramfs/bin/busybox" "$tree/bin/"
+install -m 755 "$src/../initramfs/hosted/busybox" "$tree/bin/"
 ln -s busybox "$tree/bin/sh"
 install -m 755 "$src/smoke/init" "$tree/sbin/init"
 mksquashfs "$tree" rootfs.squashfs -all-root -noappend -comp gzip -no-progress

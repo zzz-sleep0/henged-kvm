@@ -58,6 +58,11 @@ def check(dtb):
     expect("/", "#address-cells", [2])
     expect("/", "#size-cells", [2])
     expect("/chosen", "rng-seed", [0] * 8)
+    for name in ("linux,initrd-start", "linux,initrd-end"):
+        expect("/chosen", name, [0, 0])
+    args = get("/chosen", "bootargs") or b""
+    if not args.endswith(bytes(1025)) or len(args) > 2048:
+        raise SystemExit("Missing bootargs padding")
     expect(memory, "device_type", "memory")
     expect(memory, "reg", [0, 0, 0, 0])
     expect("/cpus", "#address-cells", [1])

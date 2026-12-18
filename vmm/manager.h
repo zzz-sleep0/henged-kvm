@@ -10,6 +10,7 @@ struct launch {
 	struct hkvm_config cfg;
 	const char *device, *input, *disk, *dns;
 	bool writable;
+	const char *kernel, *initrd, *append;
 };
 
 struct snapshot {

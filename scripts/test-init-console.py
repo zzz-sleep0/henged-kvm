@@ -5,7 +5,7 @@ import pty
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
-BUSYBOX = ROOT / 'initramfs/bin/busybox'
+BUSYBOX = ROOT / 'initramfs/hosted/busybox'
 
 
 def simulate(script, early, late, backup):
@@ -44,6 +44,7 @@ def main():
     original = subprocess.check_output(['git', 'show', '6f545cd:initramfs/init'],
                                        cwd=ROOT, text=True)
     current = (ROOT / 'initramfs/init').read_text()
+    current = current.replace("/hosted/busybox ln -s hosted /bin || exit 1", "")
     # This test simulates the console fallback without touching real disks.
     prefix, disk = current.split("ROOTDEV=/dev/vda\n", 1)
     current = prefix + "if [ ! -t 0 ]; then" + disk.split("if [ ! -t 0 ]; then", 1)[1]

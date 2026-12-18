@@ -156,10 +156,28 @@ bool topology(struct hkvm_config *cfg, const char *pins)
 	return true;
 }
 
-static void configure(struct snapshot *s, struct hkvm_config *cfg, const char *input)
+static void *map_boot_file(const char *path, size_t limit, size_t *size)
 {
 	struct stat st;
-	struct hkvm_image image;
+	int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+	if (fd < 0 || fstat(fd, &st))
+		die(path);
+	if (!S_ISREG(st.st_mode) || st.st_size <= 0 || (uint64_t)st.st_size > limit)
+		fail("Boot file empty, too large or not a regular file", NULL);
+	*size = st.st_size;
+	void *data = mmap(NULL, *size, PROT_READ, MAP_PRIVATE, fd, 0);
+	if (data == MAP_FAILED) die(path);
+	close(fd);
+	return data;
+}
+
+static void configure(struct snapshot *s, struct hkvm_config *cfg, const char *input,
+		      const struct launch *opts)
+{
+	struct stat st;
+	struct hkvm_boot boot = {};
+	void *archive = NULL;
+	size_t length = 0;
 	int fd = open(input, O_RDONLY | O_CLOEXEC);
 
 	if (fd < 0 || fstat(fd, &st))
@@ -172,6 +190,25 @@ static void configure(struct snapshot *s, struct hkvm_config *cfg, const char *i
 	if (data == MAP_FAILED)
 		die(input);
 	close(fd);
+	if (opts->kernel) {
+		const char *field = status_value(s, "kernel_bytes");
+		size_t bytes = field ? strtoull(field, NULL, 10) : 0, n;
+		if (!bytes || bytes > (size_t)st.st_size)
+			fail("Backend does not report a valid Image size", NULL);
+		void *kernel = map_boot_file(opts->kernel, bytes, &n);
+		if (n != bytes || memcmp(kernel, data, bytes))
+			fail("Image does not match paired Hosted firmware", NULL);
+		munmap(kernel, n);
+	}
+	if (opts->initrd) {
+		archive = map_boot_file(opts->initrd, HKVM_INITRD_MAX, &length);
+		if (((uint64_t)cfg->ram_mib << 20) < (160ULL << 20) + length)
+			fail("Insufficient guest RAM for initrd", NULL);
+		boot.initrd = (uintptr_t)archive;
+		boot.length = length;
+	}
+	if (opts->append)
+		strcpy(boot.append, opts->append);
 	cfg->seq = s->seq;
 	if (ioctl(device_fd, HKVM_CONFIG, cfg))
 		die("HKVM_CONFIG");
@@ -181,12 +218,16 @@ static void configure(struct snapshot *s, struct hkvm_config *cfg, const char *i
 	prepare_step(s, "check", "check");
 	prepare_step(s, "run", "run");
 	prepare_step(s, "irq run", "irq-run");
-	image = (struct hkvm_image){ s->seq, (uintptr_t)data, st.st_size };
-	if (ioctl(device_fd, HKVM_IMAGE, &image))
+	boot.image = (struct hkvm_image){ s->seq, (uintptr_t)data, st.st_size };
+	if (archive || opts->append) {
+		if (ioctl(device_fd, HKVM_BOOT, &boot))
+			die("HKVM_BOOT");
+	} else if (ioctl(device_fd, HKVM_IMAGE, &boot.image))
 		die("HKVM_IMAGE");
+	if (archive) munmap(archive, length);
 	munmap(data, st.st_size);
 	read_status(s);
-	if (s->seq != image.seq + 1 || !status_is(s, "state", "uploading"))
+	if (s->seq != boot.image.seq + 1 || !status_is(s, "state", "uploading"))
 		fail("Upload superseded", s);
 	prepare_step(s, "stage", "stage");
 	prepare_step(s, "populate", "populate");
@@ -197,6 +238,8 @@ void hosted_usage(void)
 {
 	puts("hosted [menu]   Interactive manager / 中文菜单 (from machine/)\n"
 	     "hosted start [--cpus N] [--pin LIST] [--memory MiB] [--dns IPv4] (from machine/)\n"
+	     "Boot options: [--kernel PAIRED_IMAGE] [--initrd FILE] [--append ARGS]\n"
+	     "Managed disk override: --disk FILE [--writable]\n"
 	     "hosted start-loaded [start options]  Use an already loaded backend\n"
 	     "hosted disk list | import NAME PATH | use NAME | default | delete NAME confirm\n"
 	     "hosted disk-grow | disk-backup  Interactive disk tools\n"
@@ -227,6 +270,7 @@ int default_network(char server[HOSTED_DNS_SIZE])
 int main(int argc, char **argv)
 {
 	static const struct option opts[] = {
+		{"kernel", 1, NULL, 'K'}, {"initrd", 1, NULL, 'I'}, {"append", 1, NULL, 'A'},
 		{"device", 1, NULL, 'D'}, {"firmware", 1, NULL, 'f'},
 		{"disk", 1, NULL, 'd'}, {"writable", 0, NULL, 'w'},
 		{"cpus", 1, NULL, 'c'}, {"pin", 1, NULL, 'p'},
@@ -235,6 +279,7 @@ int main(int argc, char **argv)
 	};
 	struct hkvm_config cfg = { .ram_mib = HOSTED_DEFAULT_MIB };
 	const char *device = HIO_DEVICE, *input = NULL, *path = NULL, *dns = NULL;
+	const char *kernel = NULL, *initrd = NULL, *append = NULL;
 	char *pins = NULL;
 	bool writable = false, configured = false;
 	int c;
@@ -283,6 +328,14 @@ int main(int argc, char **argv)
 	while ((c = getopt_long(argc, argv, "D:f:d:wc:p:m:n:h", opts, NULL)) != -1) {
 		switch (c) {
 		case 'h': hosted_usage(); return 0;
+		case 'K': kernel = optarg; configured = true; break;
+		case 'I': initrd = optarg; configured = true; break;
+		case 'A':
+			append = optarg;
+			if (strlen(append) >= HKVM_APPEND_MAX || strpbrk(append, "\r\n"))
+				fail("Invalid kernel arguments (limit 1023 bytes, one line)", NULL);
+			configured = true;
+			break;
 		case 'D': device = optarg; break;
 		case 'f': input = optarg; break;
 		case 'd': path = optarg; break;
@@ -310,10 +363,10 @@ int main(int argc, char **argv)
 		return hosted_menu(device);
 	}
 	if (start) {
-		if (input || path || writable || strcmp(device, HIO_DEVICE))
-			fail("Use run for custom firmware, disk or device", NULL);
+		if (input || (!path && writable) || strcmp(device, HIO_DEVICE))
+			fail("Use run for custom firmware or device. --writable requires --disk", NULL);
 		run = true;
-		writable = !access("persistent", F_OK);
+		if (!path) writable = !access("persistent", F_OK);
 		if (!dns) {
 			int net = default_network(server);
 			if (net < 0) fail("Expected IPv4 DNS address in net.dns", NULL);
@@ -331,7 +384,7 @@ int main(int argc, char **argv)
 		fail("Unknown action. See hosted --help", NULL);
 	if (!topology(&cfg, pins))
 		fail("Expected 1-8 vCPUs and a distinct host CPU per vCPU", NULL);
-	struct launch opts_run = { cfg, device, input, path, dns, writable };
+	struct launch opts_run = { cfg, device, input, path, dns, writable, kernel, initrd, append };
 	return hosted_action(&opts_run, action, NULL);
 }
 
@@ -347,9 +400,9 @@ int hosted_action(const struct launch *options, const char *action, const struct
 	bool prepare = !strcmp(action, "prepare"), status = !strcmp(action, "status");
 	bool stop = !strcmp(action, "stop"), writable = options->writable;
 	const char *input = start ? "input" : options->input;
-	const char *path = start ? (writable ? "../rootfs.ext4" : "../rootfs.squashfs") : options->disk;
+	const char *path = start && !options->disk ? (writable ? "../rootfs.ext4" : "../rootfs.squashfs") : options->disk;
 	char selected[128];
-	if (library || (start && !preloaded)) {
+	if (!options->disk && (library || (start && !preloaded))) {
 		int which = selected_disk(selected);
 		if (which < 0 || (library && !which)) fail("Invalid selected disk", NULL);
 		if (which) { path = selected; writable = true; }
@@ -403,7 +456,7 @@ int hosted_action(const struct launch *options, const char *action, const struct
 		if (!status_is(&s, "vm", "empty") || (!status_is(&s, "state", "idle") &&
 		    !status_is(&s, "state", "done")))
 			fail("Backend busy or staged. Release before reconfiguring", &s);
-		configure(&s, &cfg, input);
+		configure(&s, &cfg, input, options);
 		prepare_step(&s, "linux boot dry", "linux-boot-dry");
 		if (prepare) {
 			fputs(s.line, stdout);

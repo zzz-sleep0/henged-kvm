@@ -58,6 +58,45 @@ static const struct guest_file files[] __used __section(".hosted_files") = {
 static_assert(ARRAY_SIZE(files) == GUEST_FILE_COUNT);
 
 static const char * const phases[] = { "idle", "queued", "running", "stopping", "done", "uploading" };
+/* Rebuild the private boot data on every entry, including guest reboot.
+ * The immutable upload outlives the VMM mapping and guest free_initrd_mem(). */
+static int guest_boot_data(const struct guest_files *set)
+{
+	const struct guest_upload *u = set->upload;
+	const struct hosted_map *ram = &set->ram;
+	u64 size = ram->count * HOSTED_PAGE_SIZE, off;
+	__be64 start, end;
+	int rc;
+
+	if (!u)
+		return 0;
+	if (u->append[0]) {
+		const unsigned char space = ' ';
+
+		rc = guest_copy(ram, GUEST_DTB_OFF + HOSTED_DTB_APPEND_OFFSET, &space, 1);
+		if (!rc)
+			rc = guest_copy(ram, GUEST_DTB_OFF + HOSTED_DTB_APPEND_OFFSET + 1,
+					(const unsigned char *)u->append, strlen(u->append) + 1);
+		if (rc)
+			return rc;
+	}
+	if (!u->initrd_size)
+		return 0;
+	if (u->initrd_size > size || size - u->initrd_size < GUEST_RAM_OFF + SZ_32M)
+		return -ENOSPC;
+	off = round_down(size - u->initrd_size, HOSTED_PAGE_SIZE);
+	start = cpu_to_be64(ram->base + off);
+	end = cpu_to_be64(ram->base + off + u->initrd_size);
+	rc = guest_copy(ram, off, u->initrd, u->initrd_size);
+	if (!rc)
+		rc = guest_copy(ram, GUEST_DTB_OFF + HOSTED_DTB_START_OFFSET,
+				(const unsigned char *)&start, sizeof(start));
+	if (!rc)
+		rc = guest_copy(ram, GUEST_DTB_OFF + HOSTED_DTB_END_OFFSET,
+				(const unsigned char *)&end, sizeof(end));
+	return rc;
+}
+
 static size_t upload_size;
 
 static struct workqueue_struct *worker;
@@ -455,6 +494,8 @@ static void preflight(struct work_struct *work)
 				if (!rc)
 					rc = guest_copy(&vm.files.ram, GUEST_DTB_OFF +
 							HOSTED_DTB_CPUS_OFFSET, &count, 1);
+				if (!rc)
+					rc = guest_boot_data(&vm.files);
 				if (rc) {
 					set_diagnostic("linux-boot", "guest.dtb", "seed-failed");
 					break;
@@ -545,7 +586,7 @@ static ssize_t format_status(char *buf)
 
 		n = scnprintf(buf, sizeof(struct hkvm_status), "mode=preflight state=%s op=%s rc=%d verified=%u staged=%u "
 			       "ram_mib=%llu pages_4k=%u index_bytes=%zu "
-			       "received=%zu expected=%zu stage=%s file=%s detail=%s "
+			       "received=%zu expected=%zu kernel_bytes=%zu stage=%s file=%s detail=%s "
 			       "sym_ready=%u sym_layout=%d sym_count=%u sym_fail=%d "
 			       "calls=%llu refused=%llu vhw_revoked=%#x vhw_resets=%llu "
 			       "progress=%#llx trace1=%u host_irqs=%llu "
@@ -559,7 +600,7 @@ static ssize_t format_status(char *buf)
 			       !!vm.files.refs[0], ram->count * HOSTED_PAGE_SIZE >> 20,
 			       ram->count,
 			       ram->capacity * sizeof(*ram->g2h) + ram->slots * sizeof(*ram->h2g),
-			       state.incoming ? state.incoming->received : 0, upload_size,
+			       state.incoming ? state.incoming->received : 0, upload_size, files[GUEST_IMAGE].size,
 			       state.stage[0] ? state.stage : "-",
 			       state.file[0] ? state.file : "-",
 			       state.detail[0] ? state.detail : "-",
@@ -691,11 +732,16 @@ out:
 
 /* Publish a complete immutable upload or nothing. No file reference may
  * remain on the upload: this misc fd itself pins the module. */
-static int manage_image(struct file *file, const struct hkvm_image *image)
+static int manage_image(struct file *file, const struct hkvm_boot *boot)
 {
-	void *data;
+	const struct hkvm_image *image = &boot->image;
+	void *data, *initrd = NULL;
 	int rc;
 
+	if (boot->length > HKVM_INITRD_MAX ||
+	    !!boot->length != !!boot->initrd ||
+	    !memchr(boot->append, 0, sizeof(boot->append)))
+		return -EINVAL;
 	if (image->size != upload_size)
 		return -EMSGSIZE;
 	data = vmalloc(upload_size);
@@ -705,16 +751,34 @@ static int manage_image(struct file *file, const struct hkvm_image *image)
 		vfree(data);
 		return -EFAULT;
 	}
+	if (boot->length) {
+		if (!guest_has_room(DIV_ROUND_UP(boot->length, HOSTED_PAGE_SIZE))) {
+			vfree(data);
+			return -ENOMEM;
+		}
+		initrd = vmalloc(boot->length);
+		if (!initrd || copy_from_user(initrd, u64_to_user_ptr(boot->initrd), boot->length)) {
+			rc = initrd ? -EFAULT : -ENOMEM;
+			vfree(initrd);
+			vfree(data);
+			return rc;
+		}
+	}
 	mutex_lock(&lock);
 	rc = image->seq != state.sequence ? -ESTALE :
 		upload_chunk(&state, file, files, upload_size, data, 0, upload_size);
 	if (!rc) {
+		state.incoming->initrd = initrd;
+		state.incoming->initrd_size = boot->length;
+		strscpy(state.incoming->append, boot->append, sizeof(state.incoming->append));
+		initrd = NULL;
 		fput(state.incoming->writer);
 		state.incoming->writer = NULL;
 		strscpy(state.stage, "upload", sizeof(state.stage));
 		strscpy(state.detail, "ready-for-verification", sizeof(state.detail));
 	}
 	mutex_unlock(&lock);
+	vfree(initrd);
 	vfree(data);
 	return rc;
 }
@@ -760,7 +824,7 @@ long hosted_manage(struct file *file, unsigned int cmd, void __user *arg)
 {
 	struct hkvm_command request;
 	struct hkvm_status *status;
-	struct hkvm_image image;
+	struct hkvm_boot *boot;
 	struct hkvm_config cfg;
 	size_t n;
 	int rc;
@@ -787,10 +851,13 @@ long hosted_manage(struct file *file, unsigned int cmd, void __user *arg)
 	}
 	if (!file->private_data)
 		return -EBADF;
-	if (cmd == HKVM_IMAGE) {
-		if (copy_from_user(&image, arg, sizeof(image)))
-			return -EFAULT;
-		return manage_image(file, &image);
+	if (cmd == HKVM_IMAGE || cmd == HKVM_BOOT) {
+		boot = kzalloc(sizeof(*boot), GFP_KERNEL);
+		if (!boot)
+			return -ENOMEM;
+		rc = copy_from_user(boot, arg, _IOC_SIZE(cmd)) ? -EFAULT : manage_image(file, boot);
+		kfree(boot);
+		return rc;
 	}
 	if (cmd == HKVM_CONFIG) {
 		if (copy_from_user(&cfg, arg, sizeof(cfg)))

@@ -15,6 +15,9 @@ struct guest_file {
 struct guest_upload {
 	struct file *writer;
 	size_t received, total;
+	void *initrd;
+	size_t initrd_size;
+	char append[HKVM_APPEND_MAX];
 	struct firmware views[GUEST_FILE_COUNT];
 	unsigned char bytes[];
 };
@@ -25,6 +28,8 @@ static inline void discard_upload(struct guest_upload *upload)
 		return;
 	if (upload->writer)
 		fput(upload->writer);
+	if (upload->initrd)
+		vfree(upload->initrd);
 	vfree(upload);
 }
 

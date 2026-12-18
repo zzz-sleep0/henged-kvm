@@ -668,7 +668,7 @@ static int invoke(struct menu *m, const struct view *v, const char *action, cons
 		} else {
 			struct launch o = m->next;
 			o.input = "input";
-			o.disk = o.writable ? "../rootfs.ext4" : "../rootfs.squashfs";
+			if (!strcmp(action, "run")) o.disk = o.writable ? "../rootfs.ext4" : "../rootfs.squashfs";
 			exit(hosted_action(&o, action, v ? &v->s : NULL));
 		}
 		exit(0);
