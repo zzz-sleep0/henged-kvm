@@ -15,6 +15,12 @@ for line in pathlib.Path(sys.argv[1]).read_text().splitlines():
 required = {
     "CONFIG_HOSTED": "y",
     "CONFIG_PRINTK": "y",
+    # Native virtual terminals for distribution gettys, with hvc0 as the console.
+    "CONFIG_VT": "y",
+    "CONFIG_DUMMY_CONSOLE": "y",
+    "CONFIG_VT_CONSOLE": "n",
+    "CONFIG_HVC_HOSTED": "y",
+    "CONFIG_DEVTMPFS": "y",
     "CONFIG_VIRTIO_HOSTED": "y",
     "CONFIG_VIRTIO_BLK": "y",
     "CONFIG_VIRTIO_NET": "y",
