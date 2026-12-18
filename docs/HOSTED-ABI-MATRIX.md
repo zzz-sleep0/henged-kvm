@@ -17,7 +17,7 @@ The control interface submits work separately under RCU.
 | 6 | TRACE | Boot checkpoint | Update progress; may return HOSTED_EVENT_SPIN for a no-hostcall spin or HOSTED_EVENT_VHW for the guest vhw query test |
 | 16 | STAGE | Boot stage | Update progress |
 | 17 | EXIT | Reason | Finish the guest |
-| 18 | TIME | 0 counter, 1 realtime, 2 frequency | Virtual counter ticks, optional Unix ns, or ticks per second |
+| 18 | TIME | 0 counter, 1 realtime, 2 frequency | Counter ticks, read-only Unix ns for boot, or ticks per second |
 | 19 | IRQ_SET | 0 or 1 | Virtual delivery gate independent of physical DAIF |
 | 20 | CONSOLE | Guest VA and length | Bounded copy of guest console bytes; invalid length or unreadable VA returns EINVAL |
 | 21 | SMP_CPU | CPU and entry | EPERM |

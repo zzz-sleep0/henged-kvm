@@ -19,19 +19,15 @@
 #include "../abi/hosted-io.h"
 #include "machine.h"
 #include "lifecycle.h"
+#include "manager.h"
 
-struct snapshot {
-	char line[4096];
-	unsigned long long seq;
-};
-
-static void fail(const char *message, const struct snapshot *s)
+static _Noreturn void fail(const char *message, const struct snapshot *s)
 {
 	fprintf(stderr, "%s\n%s", message, s ? s->line : "");
 	exit(EXIT_FAILURE);
 }
 
-static const char *value(const struct snapshot *s, const char *key)
+const char *status_value(const struct snapshot *s, const char *key)
 {
 	size_t len = strlen(key);
 	const char *p = s->line;
@@ -42,41 +38,50 @@ static const char *value(const struct snapshot *s, const char *key)
 		p += strcspn(p, " \n");
 		p += strspn(p, " \n");
 	}
-	fail("Missing Hosted status field", s);
 	return NULL;
 }
 
-static bool field(const struct snapshot *s, const char *key, const char *expected)
+bool status_is(const struct snapshot *s, const char *key, const char *expected)
 {
-	const char *p = value(s, key);
-	size_t n = strcspn(p, " \n");
-
-	return n == strlen(expected) && !memcmp(p, expected, n);
+	const char *p = status_value(s, key);
+	return p && strcspn(p, " \n") == strlen(expected) && !strncmp(p, expected, strlen(expected));
 }
 
 static int device_fd = -1;
 
-static void die(const char *what)
+static _Noreturn void die(const char *what)
 {
 	perror(what);
 	exit(EXIT_FAILURE);
 }
 
-static void read_status(struct snapshot *s)
+int read_snapshot(int fd, struct snapshot *s)
 {
 	const char *p;
 	char *end;
 
-	if (ioctl(device_fd, HKVM_STATUS, s->line))
-		die("HKVM_STATUS");
+	memset(s, 0, sizeof(*s));
+	if (ioctl(fd, HKVM_STATUS, s->line))
+		return -1;
 	s->line[sizeof(s->line) - 1] = 0;
-	if (!strchr(s->line, '\n') || !field(s, "hosted_uapi", HOSTED_UAPI_VERSION))
-		fail("Expected a complete Hosted UAPI v1 status", s);
-	p = value(s, "seq");
+	p = status_value(s, "seq");
+	if (!p || !strchr(s->line, '\n') || !status_is(s, "hosted_uapi", HOSTED_UAPI_VERSION) ||
+	    !status_value(s, "state") || !status_value(s, "vm") || !status_value(s, "vcpu"))
+		goto invalid;
 	errno = 0;
 	s->seq = strtoull(p, &end, 10);
 	if (errno || *p < '0' || *p > '9' || (*end != ' ' && *end != '\n'))
-		fail("Invalid control sequence", s);
+		goto invalid;
+	return 0;
+invalid:
+	errno = EPROTO;
+	return -1;
+}
+
+static void read_status(struct snapshot *s)
+{
+	if (read_snapshot(device_fd, s))
+		die("HKVM_STATUS");
 }
 
 static void issue(const struct snapshot *s, const char *cmd)
@@ -100,10 +105,10 @@ static void prepare_step(struct snapshot *s, const char *cmd, const char *op)
 	for (int i = 0; i < 3000; i++) {
 		usleep(20000);
 		read_status(s);
-		if (s->seq != next || !field(s, "op", op))
+		if (s->seq != next || !status_is(s, "op", op))
 			fail("Preparation superseded", s);
-		if (field(s, "state", "done")) {
-			if (!field(s, "rc", "0"))
+		if (status_is(s, "state", "done")) {
+			if (!status_is(s, "rc", "0"))
 				fail("Preparation failed", s);
 			return;
 		}
@@ -123,27 +128,31 @@ static unsigned number(const char *str)
 	return n;
 }
 
-static void topology(struct hkvm_config *cfg, char *pins)
+bool topology(struct hkvm_config *cfg, const char *pins)
 {
 	unsigned n = 0;
 
 	while (pins) {
-		unsigned cpu = number(strsep(&pins, ","));
-
-		if (n == HKVM_MAX_CPUS)
-			fail("Too many host CPUs", NULL);
+		char *end;
+		errno = 0;
+		unsigned long cpu = strtoul(pins, &end, 10);
+		if (n == HKVM_MAX_CPUS || errno || cpu > UINT32_MAX || *pins < '0' ||
+		    *pins > '9' || (*end && *end != ','))
+			return false;
 		for (unsigned j = 0; j < n; j++)
 			if (cfg->host_cpu[j] == cpu)
-				fail("Duplicate host CPU", NULL);
+				return false;
 		cfg->host_cpu[n++] = cpu;
+		pins = *end ? end + 1 : NULL;
 	}
 	if (!cfg->count)
 		cfg->count = n ? n : HKVM_MAX_CPUS;
 	if (cfg->count > HKVM_MAX_CPUS || (n && n != cfg->count))
-		fail("Expected 1-8 vCPUs and one host CPU per vCPU", NULL);
+		return false;
 	if (!n)
 		for (unsigned i = 0; i < cfg->count; i++)
 			cfg->host_cpu[i] = i;
+	return true;
 }
 
 static void configure(struct snapshot *s, struct hkvm_config *cfg, const char *input)
@@ -154,8 +163,9 @@ static void configure(struct snapshot *s, struct hkvm_config *cfg, const char *i
 
 	if (fd < 0 || fstat(fd, &st))
 		die(input);
-	if (!S_ISREG(st.st_mode) || st.st_size <= 0 ||
-	    (unsigned long long)st.st_size != strtoull(value(s, "expected"), NULL, 10))
+	const char *expected = status_value(s, "expected");
+	if (!S_ISREG(st.st_mode) || st.st_size <= 0 || !expected ||
+	    (unsigned long long)st.st_size != strtoull(expected, NULL, 10))
 		fail("Firmware size does not match module", s);
 	void *data = mmap(NULL, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
 	if (data == MAP_FAILED)
@@ -175,16 +185,17 @@ static void configure(struct snapshot *s, struct hkvm_config *cfg, const char *i
 		die("HKVM_IMAGE");
 	munmap(data, st.st_size);
 	read_status(s);
-	if (s->seq != image.seq + 1 || !field(s, "state", "uploading"))
+	if (s->seq != image.seq + 1 || !status_is(s, "state", "uploading"))
 		fail("Upload superseded", s);
 	prepare_step(s, "stage", "stage");
 	prepare_step(s, "populate", "populate");
 	prepare_step(s, "linux run", "linux-run");
 }
 
-static void usage(void)
+void hosted_usage(void)
 {
-	puts("hosted start [--cpus N] [--pin LIST] [--memory MiB] [--dns IPv4] (from machine/)\n"
+	puts("hosted [menu]   Interactive manager / 中文菜单 (from machine/)\n"
+	     "hosted start [--cpus N] [--pin LIST] [--memory MiB] [--dns IPv4] (from machine/)\n"
 	     "hosted verify | log | send [LINE]\n"
 	     "hosted run --firmware INPUT --disk IMAGE [--writable] [--dns IPv4]\n"
 	     "           [--memory MiB] [--cpus N] [--pin HOST0,HOST1,...]\n"
@@ -192,6 +203,21 @@ static void usage(void)
 	     "hosted status | stop | reset | release | console\n"
 	     "Default: /dev/hkvm, 512 MiB, 8 CPUs, read-only disk, no network.\n"
 	     "Use --device PATH to override the device. INPUT = Image + System.map + guest.dtb.");
+}
+
+/* Return 0 for an absent file, 1 for a configured NIC and -1 for bad input. */
+int default_network(char server[HOSTED_DNS_SIZE])
+{
+	struct in_addr addr;
+	FILE *f = fopen("net.dns", "r");
+	if (!f)
+		return errno == ENOENT ? 0 : -1;
+	bool ok = fgets(server, HOSTED_DNS_SIZE, f) != NULL;
+	fclose(f);
+	if (!ok)
+		return -1;
+	server[strcspn(server, "\r\n")] = 0;
+	return inet_pton(AF_INET, server, &addr) == 1 ? 1 : -1;
 }
 
 int main(int argc, char **argv)
@@ -203,13 +229,19 @@ int main(int argc, char **argv)
 		{"memory", 1, NULL, 'm'}, {"dns", 1, NULL, 'n'},
 		{"help", 0, NULL, 'h'}, {0}
 	};
-	struct hkvm_config cfg = { .ram_mib = 512 };
+	struct hkvm_config cfg = { .ram_mib = HOSTED_DEFAULT_MIB };
 	const char *device = HIO_DEVICE, *input = NULL, *path = NULL, *dns = NULL;
 	char *pins = NULL;
 	bool writable = false, configured = false;
-	struct snapshot s;
-	int disk = -1, c;
-	char server[64];
+	int c;
+	char server[HOSTED_DNS_SIZE];
+
+	if (argc == 1) {
+		if (isatty(STDIN_FILENO))
+			return hosted_menu(device);
+		hosted_usage();
+		return 0;
+	}
 
 	if (argc >= 2 && !strcmp(argv[1], "send")) {
 		if (argc > 3) fail("Expected one line", NULL);
@@ -228,7 +260,7 @@ int main(int argc, char **argv)
 
 	while ((c = getopt_long(argc, argv, "D:f:d:wc:p:m:n:h", opts, NULL)) != -1) {
 		switch (c) {
-		case 'h': usage(); return 0;
+		case 'h': hosted_usage(); return 0;
 		case 'D': device = optarg; break;
 		case 'f': input = optarg; break;
 		case 'd': path = optarg; break;
@@ -248,35 +280,58 @@ int main(int argc, char **argv)
 		fail("Expected one action. See hosted --help", NULL);
 	const char *action = argv[optind];
 	bool run = !strcmp(action, "run"), prepare = !strcmp(action, "prepare");
-	bool status = !strcmp(action, "status");
 	bool start = !strcmp(action, "start");
-	bool stop = !strcmp(action, "stop");
+	if (!strcmp(action, "menu")) {
+		if (input || path || dns || writable || configured)
+			fail("Set launch options in the menu or use start", NULL);
+		return hosted_menu(device);
+	}
 	if (start) {
 		if (input || path || writable || strcmp(device, HIO_DEVICE))
 			fail("Use run for custom firmware, disk or device", NULL);
 		run = true;
-		input = "input";
 		writable = !access("persistent", F_OK);
-		path = writable ? "../rootfs.ext4" : "../rootfs.squashfs";
-		if (!dns && !access("net.dns", F_OK)) {
-			FILE *f = fopen("net.dns", "r");
-			if (!f || !fgets(server, sizeof(server), f)) fail("Cannot read net.dns", NULL);
-			fclose(f);
-			server[strcspn(server, "\r\n")] = 0;
-			dns = server;
+		if (!dns) {
+			int net = default_network(server);
+			if (net < 0) fail("Expected IPv4 DNS address in net.dns", NULL);
+			if (net) dns = server;
 		}
 	}
-	if ((!run && (path || writable || dns)) || (!run && !prepare && (input || configured)) ||
-	    ((run || prepare) && !input) || (run && !path))
+	if ((!run && (path || writable || dns)) || (!run && !prepare && (input || configured)))
 		fail("Invalid options for action. See hosted --help", NULL);
 	if (!strcmp(action, "console")) {
 		if (console_attach()) die("console");
 		return 0;
 	}
-	if (!run && !prepare && !status && strcmp(action, "stop") &&
+	if (!run && !prepare && strcmp(action, "status") && strcmp(action, "stop") &&
 	    strcmp(action, "reset") && strcmp(action, "release"))
 		fail("Unknown action. See hosted --help", NULL);
-	topology(&cfg, pins);
+	if (!topology(&cfg, pins))
+		fail("Expected 1-8 vCPUs and a distinct host CPU per vCPU", NULL);
+	struct launch opts_run = { cfg, device, input, path, dns, writable };
+	return hosted_action(&opts_run, action, NULL);
+}
+
+/* One path for the CLI and menu. A menu operation runs in a short-lived
+ * child so a failed ioctl or a detached console never exits the menu. */
+int hosted_action(const struct launch *options, const char *action, const struct snapshot *guard)
+{
+	struct hkvm_config cfg = options->cfg;
+	const char *device = options->device, *dns = options->dns;
+	bool start = !strcmp(action, "start"), run = start || !strcmp(action, "run");
+	bool prepare = !strcmp(action, "prepare"), status = !strcmp(action, "status");
+	bool stop = !strcmp(action, "stop"), writable = options->writable;
+	const char *input = start ? "input" : options->input;
+	const char *path = start ? (writable ? "../rootfs.ext4" : "../rootfs.squashfs") : options->disk;
+	struct snapshot s;
+	int disk = -1;
+
+	if (start && strcmp(device, HIO_DEVICE))
+		fail("Managed start requires " HIO_DEVICE, NULL);
+	if ((run || prepare) && !input)
+		fail("Expected --firmware INPUT", NULL);
+	if (run && !path)
+		fail("Expected --disk IMAGE", NULL);
 	if (run) {
 		struct in_addr addr;
 
@@ -303,13 +358,15 @@ int main(int argc, char **argv)
 	}
 	if (device_fd < 0) die(device);
 	read_status(&s);
+	if (guard && s.seq != guard->seq)
+		fail("VM state changed. Refresh and retry", NULL);
 	if (status) {
 		fputs(s.line, stdout);
 		return 0;
 	}
 	if (run || prepare) {
-		if (!field(&s, "vm", "empty") || (!field(&s, "state", "idle") &&
-		    !field(&s, "state", "done")))
+		if (!status_is(&s, "vm", "empty") || (!status_is(&s, "state", "idle") &&
+		    !status_is(&s, "state", "done")))
 			fail("Backend busy or staged. Release before reconfiguring", &s);
 		configure(&s, &cfg, input);
 		prepare_step(&s, "linux boot dry", "linux-boot-dry");
@@ -321,13 +378,13 @@ int main(int argc, char **argv)
 			die("VMM device loop");
 		read_status(&s);
 		fprintf(stderr, "%s", s.line);
-		return field(&s, "exit_reason", "stopped") || field(&s, "rc", "0") ? 0 : 1;
+		return status_is(&s, "exit_reason", "stopped") || status_is(&s, "rc", "0") ? 0 : 1;
 	}
-	if (!strcmp(action, "reset") && (!field(&s, "op", "linux-boot") ||
-	    !field(&s, "state", "running") || !field(&s, "vcpu", "running")))
+	if (!strcmp(action, "reset") && (!status_is(&s, "op", "linux-boot") ||
+	    !status_is(&s, "state", "running") || !status_is(&s, "vcpu", "running")))
 		fail("No running Linux vCPU", &s);
-	if (!strcmp(action, "stop") && !field(&s, "state", "queued") &&
-	    !field(&s, "state", "running") && !field(&s, "state", "uploading"))
+	if (!strcmp(action, "stop") && !status_is(&s, "state", "queued") &&
+	    !status_is(&s, "state", "running") && !status_is(&s, "state", "uploading"))
 		fail("No active request", &s);
 	issue(&s, action);
 	close(device_fd);

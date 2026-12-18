@@ -2,6 +2,8 @@ name: build-hosted
 
 on:
   push:
+    branches: ["**"]
+    tags: ["v*"]
     paths:
       - 'patches/**'
       - 'config/**'
@@ -32,7 +34,9 @@ jobs:
       - name: Build and test the standalone ARM64 VMM
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential libssl-dev libslirp-dev libglib2.0-dev libpcre2-dev
+          sudo apt-get install -y build-essential libssl-dev libslirp-dev libglib2.0-dev libpcre2-dev \
+            e2fsprogs squashfs-tools
+          make -C vmm SLIRP=0 LDFLAGS=-static check
           make -C vmm SLIRP=1 LDFLAGS=-static check
           vmm/hosted --help
           tar -czf hosted-vmm-arm64.tar.gz -C vmm hosted
@@ -44,6 +48,17 @@ jobs:
           path: |
             hosted-vmm-arm64.tar.gz
             SHA256SUMS
+      - name: Build disposable test disks
+        run: |
+          sh scripts/make-smoke-disks.sh smoke
+          mkdir test-media
+          tar -czf test-media/hosted-smoke-arm64.tar.gz smoke
+          (cd test-media && sha256sum *.tar.gz > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hosted-smoke-arm64
+          path: test-media/
+          if-no-files-found: error
 
   guest:
     runs-on: ubuntu-24.04-arm
@@ -111,6 +126,8 @@ jobs:
           grep -q 'hosted_irq_mask' arch/arm64/include/asm/irqflags.h
           grep -q 'The loader owns the physical exception masks' arch/arm64/kernel/entry.S
           grep -q 'clockevents_config_and_register' arch/arm64/machine/time.c
+          grep -q 'read_persistent_clock64' arch/arm64/machine/time.c
+          grep -q 'hosted_time_realtime()' arch/arm64/machine/time.c
           grep -q 'hosted_timer_interrupt' arch/arm64/kernel/hosted.c
           # 0030-hosted-emuel2-state: host timer/GIC/FPMR/debug control state stays out of the guest
           grep -q 'CNTKCTL_EL1 is host timer control state' arch/arm64/kernel/process.c
@@ -216,11 +233,21 @@ jobs:
           path: diag/
 
   module:
-    needs: guest
-    runs-on: ubuntu-latest
+    needs: [guest, vmm]
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # ghcr.io/ylarod/ddk-min tags <kmi>-20260313
+          - kmi: android14-6.1
+            digest: sha256:1dd6ac340b627a90a4031d6d0df6b129d8cc949b139fb56032c898f023d3d5d3
+          - kmi: android15-6.6
+            digest: sha256:51159bc935c75a282fc65bc87e02f16bd098d1cdf55dc558c4fdd0fcf7a132e2
     env:
-      DDK_IMAGE: ghcr.io/ylarod/ddk-min:android14-6.1-20260313
+      KMI: ${{ matrix.kmi }}
+      DDK_IMAGE: ghcr.io/ylarod/ddk-min@${{ matrix.digest }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -229,30 +256,104 @@ jobs:
         with:
           name: guest-arm64-4k
           path: guest
-      - name: Prepare paired firmware
+      - uses: actions/download-artifact@v4
+        with:
+          name: hosted-vmm-arm64
+          path: userspace
+      - name: Prepare verified firmware and ARM64 VMM
         run: |
           sudo apt-get update
           sudo apt-get install -y device-tree-compiler libfdt1
           (cd guest && sha256sum -c SHA256SUMS)
+          (cd userspace && sha256sum -c SHA256SUMS && tar -xzf hosted-vmm-arm64.tar.gz hosted)
           make -C loader/ko-hosted GUEST_DIR="$PWD/guest" prepare
-      - name: Build android14-6.1 with bundled KallRecon
-        run: |
-          docker run --rm -v "$PWD:/work" -w /work --entrypoint /bin/bash "$DDK_IMAGE" -ec '
-            make -C "$KDIR" M=/work/loader/ko-hosted ARCH=arm64 LLVM=1 -j"$(nproc)" modules
-          ' 2>&1 | tee build.log
-          if grep -E 'error:|warning:' build.log; then exit 1; fi
+      - name: Build the module with checked modpost and bundled KallRecon
         shell: bash
-      - name: Verify module and publish matching firmware
         run: |
-          ko=loader/ko-hosted/hosted_guest.ko
-          readelf -S -W "$ko" | grep -E "(__versions|.BTF)"
-          python3 scripts/bundle-ko.py "$ko" guest loader/ko-hosted/guest.dtb --output bundle
-          cd bundle
-          echo android14-6.1 > kernel
-          sha256sum kernel >> SHA256SUMS
-          sha256sum -c SHA256SUMS
+          docker run --rm -v "$PWD:/work" -w /work --entrypoint /bin/bash "$DDK_IMAGE" \
+            scripts/build-ddk.sh "$KMI" verification 2>&1 | tee build.log
+          if grep -E 'error:|warning:' build.log; then exit 1; fi
+      - name: Validate KMI, exercise regressions and assemble both packages
+        shell: bash
+        run: |
+          make -C loader/ko-hosted KDIR="$PWD/verification" GUEST_DIR="$PWD/guest" \
+            KMI="$KMI" TEST_CC=gcc check-prebuilt
+          pair=(loader/ko-hosted/hosted_guest.ko guest loader/ko-hosted/guest.dtb --kmi "$KMI" --kdir verification)
+          python3 scripts/bundle-ko.py "${pair[@]}" --output bundle
+          python3 scripts/bundle-ko.py "${pair[@]}" --vmm userspace/hosted --output machine
+          (cd bundle && sha256sum -c SHA256SUMS)
+          (cd machine && sha256sum -c SHA256SUMS)
+          python3 scripts/test-machine-package.py bundle machine userspace/hosted "$KMI"
+          mkdir release
+          tar -czf "release/hosted-machine-$KMI.tar.gz" machine
+          (cd release && sha256sum *.tar.gz > SHA256SUMS)
       - uses: actions/upload-artifact@v4
         with:
-          name: hosted-android14-6.1
+          name: hosted-${{ matrix.kmi }}
           path: bundle/
           if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hosted-machine-${{ matrix.kmi }}
+          path: release/
+          if-no-files-found: error
+
+  distribution:
+    needs: module
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: hosted-machine-*
+          path: packages
+      - name: Check downloaded packages across KMIs
+        shell: bash
+        run: |
+          for kmi in android14-6.1 android15-6.6; do
+            (
+              cd "packages/hosted-machine-$kmi"
+              sha256sum -c SHA256SUMS
+              tar -xzf "hosted-machine-$kmi.tar.gz"
+              cd machine
+              sha256sum -c SHA256SUMS
+              test "$(cat kernel)" = "$kmi"
+              test "$(stat -c %a .)" = 700
+              test "$(stat -c %a hosted)" = 700
+              readelf -p .modinfo hosted_guest.ko | grep -F "vermagic=${kmi#*-}."
+            )
+          done
+          a=packages/hosted-machine-android14-6.1/machine
+          b=packages/hosted-machine-android15-6.6/machine
+          cmp "$a/input" "$b/input"
+          cmp "$a/hosted" "$b/hosted"
+
+  release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: distribution
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: hosted-machine-*
+          path: packages
+      - name: Publish both verified machine archives together
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          mkdir assets
+          for kmi in android14-6.1 android15-6.6; do
+            name="hosted-machine-$kmi"
+            dir="packages/$name"
+            (cd "$dir" && sha256sum -c SHA256SUMS)
+            cp "$dir/$name.tar.gz" assets/
+            cp "$dir/SHA256SUMS" "assets/$name.tar.gz.sha256"
+          done
+          gh release create "$TAG" --verify-tag --title "Hosted Linux $TAG" \
+            --notes "Choose android14-6.1 or android15-6.6 by host uname -r. Each archive includes the VMM, guest firmware and matching module. Supply a trusted rootfs.squashfs separately. Trusted EL1 guests only. 6.6 has offline validation only. [English](https://github.com/$GH_REPO/blob/$TAG/README.md) · [简体中文](https://github.com/$GH_REPO/blob/$TAG/README.zh-CN.md)" \
+            assets/*

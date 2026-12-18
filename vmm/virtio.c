@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Hosted little-endian split rings, no indirect, packed or event-index features. */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include <errno.h>
+#include <fcntl.h>
 #include <sys/eventfd.h>
 #include <linux/types.h>
 #include "../abi/hosted-abi.h"
@@ -18,6 +22,7 @@
 #define QMASK (HVI_SIZE - 1)
 #define SEGMENTS 32
 #define SEGMENT_BYTES 65536
+#define RANGE_SECTORS 2048 /* bound a synchronous operation to 1 MiB */
 struct split {
 	struct vring_desc desc[HVI_SIZE];
 	uint16_t flags, avail, head[HVI_SIZE], used_event;
@@ -29,6 +34,9 @@ struct split {
 _Static_assert(offsetof(struct split, used_flags) == 2320, "split queue alignment");
 _Static_assert(sizeof(struct split) <= HVI_PAGE, "split queue page");
 _Static_assert(sizeof(struct virtio_net_hdr_v1) == 12, "modern net header");
+_Static_assert(sizeof(struct virtio_blk_discard_write_zeroes) == 16, "block range");
+_Static_assert(offsetof(struct virtio_blk_config, write_zeroes_may_unmap) + 1 <=
+	       sizeof(((struct hvi_device *)0)->config), "block config fits transport");
 
 struct chain {
 	struct vring_desc d[HVI_SIZE];
@@ -54,13 +62,15 @@ static int send_msg(int fd, const void *msg, size_t n)
 	return (size_t)rc == n ? 0 : invalid();
 }
 
-int vio_attach(struct vio_bus *bus)
+static void configure_devices(struct vio_bus *bus)
 {
 	struct virtio_blk_config disk = {
 		.capacity = (bus->bytes + 511) / 512,
 		.seg_max = SEGMENTS, .size_max = SEGMENT_BYTES,
 	};
-	const uint8_t mac[] = { 2, 0x48, 0x4c, 0, 0, 1 };
+	const struct virtio_net_config net = {
+		.mac = { 2, 0x48, 0x4c, 0, 0, 1 }, .mtu = NET_MTU,
+	};
 
 	bus->cfg[HVI_DISK] = (struct hvi_device){
 		.id = 2, .queues = 1, .features = FEATURE(32) |
@@ -68,13 +78,28 @@ int vio_attach(struct vio_bus *bus)
 			FEATURE(VIRTIO_BLK_F_SEG_MAX) |
 			FEATURE(VIRTIO_BLK_F_SIZE_MAX),
 	};
-	memcpy(bus->cfg[HVI_DISK].config, &disk, 16);
+	if (bus->writable) {
+		bus->cfg[HVI_DISK].features |= FEATURE(VIRTIO_BLK_F_DISCARD) |
+					      FEATURE(VIRTIO_BLK_F_WRITE_ZEROES);
+		disk.max_discard_sectors = disk.max_write_zeroes_sectors = RANGE_SECTORS;
+		disk.max_discard_seg = disk.max_write_zeroes_seg = 1;
+		disk.discard_sector_alignment = 1;
+		disk.write_zeroes_may_unmap = 1;
+	}
+	memcpy(bus->cfg[HVI_DISK].config, &disk,
+	       offsetof(struct virtio_blk_config, write_zeroes_may_unmap) + 1);
 	if (bus->net) {
 		bus->cfg[HVI_NET] = (struct hvi_device){
-			.id = 1, .queues = 2, .features = FEATURE(32) | FEATURE(VIRTIO_NET_F_MAC),
+			.id = 1, .queues = 2, .features = FEATURE(32) |
+				FEATURE(VIRTIO_NET_F_MAC) | FEATURE(VIRTIO_NET_F_MTU),
 		};
-		memcpy(bus->cfg[HVI_NET].config, mac, sizeof(mac));
+		memcpy(bus->cfg[HVI_NET].config, &net, offsetof(struct virtio_net_config, mtu) + 2);
 	}
+}
+
+int vio_attach(struct vio_bus *bus)
+{
+	configure_devices(bus);
 	for (unsigned i = 0; i < HVI_SLOTS; i++) {
 		if (!bus->cfg[i].id)
 			continue;
@@ -172,7 +197,7 @@ static int complete(struct vio_bus *bus, unsigned slot, unsigned q,
 	    dma(bus, slot, HVI_WRITE, vq->base + offsetof(struct split, used), &idx, sizeof(idx)))
 		return -1;
 	vq->cursor = idx;
-	vq->completed++;
+	bus->completed[slot][q]++;
 	/* Always notify. A redundant interrupt is preferable to losing a callback
 	 * when the driver reenables it concurrently with used->idx publication. */
 	return send_msg(bus->fd, &irq, sizeof(irq));
@@ -192,6 +217,63 @@ static int disk_transfer(int fd, bool out, uint8_t *buf, size_t len, off_t off)
 		len -= n;
 	}
 	return 0;
+}
+
+/* A discard is advisory. WRITE_ZEROES always guarantees zero reads,
+ * including on filesystems without sparse hole punching. */
+static int disk_range(struct vio_bus *bus, const struct chain *c,
+		      const struct virtio_blk_outhdr *hdr, uint8_t *data)
+{
+	struct virtio_blk_discard_write_zeroes range;
+	bool trim = hdr->type == VIRTIO_BLK_T_DISCARD;
+	unsigned feature = trim ? VIRTIO_BLK_F_DISCARD : VIRTIO_BLK_F_WRITE_ZEROES;
+	uint64_t capacity = bus->bytes / 512;
+	size_t pos = 0;
+
+	if (!bus->writable || !(bus->state[HVI_DISK].accepted & FEATURE(feature)))
+		return VIRTIO_BLK_S_UNSUPP;
+	if (hdr->sector)
+		return VIRTIO_BLK_S_IOERR;
+	/* The single negotiated 16-byte range may span several descriptors. */
+	for (unsigned i = 1; i + 1 < c->count; i++) {
+		const struct vring_desc *d = &c->d[i];
+		if ((d->flags & VRING_DESC_F_WRITE) || d->len > sizeof(range) - pos)
+			return VIRTIO_BLK_S_IOERR;
+		if (dma(bus, HVI_DISK, HVI_READ, d->addr, (uint8_t *)&range + pos, d->len))
+			return -1;
+		pos += d->len;
+	}
+	if (pos != sizeof(range))
+		return VIRTIO_BLK_S_IOERR;
+	if (range.flags & ~(trim ? 0U : VIRTIO_BLK_WRITE_ZEROES_FLAG_UNMAP))
+		return VIRTIO_BLK_S_UNSUPP;
+	if (!range.num_sectors || range.num_sectors > RANGE_SECTORS ||
+	    range.sector >= capacity || range.num_sectors > capacity - range.sector)
+		return VIRTIO_BLK_S_IOERR;
+
+	off_t off = range.sector * 512;
+	size_t len = range.num_sectors * 512;
+	if (trim || range.flags) {
+		int rc;
+		do {
+			rc = fallocate(bus->disk, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, off, len);
+		} while (rc && errno == EINTR);
+		if (!rc)
+			return VIRTIO_BLK_S_OK;
+		if (errno != EOPNOTSUPP && errno != EINVAL && errno != ENOSYS)
+			return VIRTIO_BLK_S_IOERR;
+		if (trim)
+			return VIRTIO_BLK_S_OK;
+	}
+	memset(data, 0, SEGMENT_BYTES);
+	while (len) {
+		size_t n = len > SEGMENT_BYTES ? SEGMENT_BYTES : len;
+		if (disk_transfer(bus->disk, true, data, n, off))
+			return VIRTIO_BLK_S_IOERR;
+		off += n;
+		len -= n;
+	}
+	return VIRTIO_BLK_S_OK;
 }
 
 static int disk_request(struct vio_bus *bus, const struct chain *c)
@@ -217,7 +299,26 @@ static int disk_request(struct vio_bus *bus, const struct chain *c)
 			status = VIRTIO_BLK_S_IOERR;
 		goto done;
 	}
-	if (hdr.type != VIRTIO_BLK_T_IN && !(out && bus->writable)) {
+	if (hdr.type == VIRTIO_BLK_T_DISCARD || hdr.type == VIRTIO_BLK_T_WRITE_ZEROES) {
+		int rc = disk_range(bus, c, &hdr, data);
+		if (rc < 0)
+			return -1;
+		status = rc;
+		if (!status && !flush && fdatasync(bus->disk))
+			status = VIRTIO_BLK_S_IOERR;
+		if (!status) {
+			if (hdr.type == VIRTIO_BLK_T_DISCARD)
+				bus->discards++;
+			else
+				bus->zeroes++;
+		}
+		goto done;
+	}
+	if (out && !bus->writable) {
+		status = VIRTIO_BLK_S_IOERR;
+		goto done;
+	}
+	if (hdr.type != VIRTIO_BLK_T_IN && !out) {
 		status = VIRTIO_BLK_S_UNSUPP;
 		goto done;
 	}
@@ -418,8 +519,10 @@ int vio_dispatch(struct vio_bus *bus, unsigned slot)
 
 void vio_report(struct vio_bus *bus)
 {
+	fprintf(stderr, "VirtIO ranges discard=%llu write_zeroes=%llu\n",
+		(unsigned long long)bus->discards, (unsigned long long)bus->zeroes);
 	fprintf(stderr, "VirtIO completed blk=%llu rx=%llu tx=%llu\n",
-		(unsigned long long)bus->device[0].q[0].completed,
-		(unsigned long long)bus->device[1].q[0].completed,
-		(unsigned long long)bus->device[1].q[1].completed);
+		(unsigned long long)bus->completed[HVI_DISK][0],
+		(unsigned long long)bus->completed[HVI_NET][0],
+		(unsigned long long)bus->completed[HVI_NET][1]);
 }

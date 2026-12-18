@@ -3,8 +3,22 @@
 #include <fcntl.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/utsname.h>
 #include <unistd.h>
 #include "../abi/hosted-uapi.h"
+
+int __wrap_uname(struct utsname *u)
+{
+	const char *release = getenv("TEST_RELEASE");
+	if (!release || strlen(release) >= sizeof(u->release))
+		return -1;
+	memset(u, 0, sizeof(*u));
+	strcpy(u->release, release);
+	strcpy(u->machine, "aarch64");
+	return 0;
+}
 
 int __wrap_ioctl(int fd, unsigned long cmd, ...)
 {

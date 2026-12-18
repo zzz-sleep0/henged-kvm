@@ -1,0 +1,25 @@
+--- a/arch/arm64/machine/time.c
++++ b/arch/arm64/machine/time.c
+@@ -12,10 +12,22 @@
+ #include <linux/irqflags.h>
+ #include <linux/kernel.h>
+ #include <linux/sched_clock.h>
++#include <linux/timekeeping.h>
+ 
+ #include <asm/hosted.h>
+ #include <asm/irq_regs.h>
+ #include <asm/ptrace.h>
++
++/* Linux reads this hook from timekeeping_init(), before mounting root.
++ * Treat a negative Hosted ABI error as an absent persistent clock.
++ * Later guest wall-clock adjustments stay local to the guest.
++ */
++void read_persistent_clock64(struct timespec64 *ts)
++{
++	s64 ns = (s64)hosted_time_realtime();
++
++	*ts = ns_to_timespec64(ns > 0 ? ns : 0);
++}
+ 
+ static u64 notrace hosted_cycles(void)
+ {

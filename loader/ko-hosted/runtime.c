@@ -10,6 +10,7 @@
 #include <linux/printk.h>
 #include <linux/sched.h>
 #include <linux/string.h>
+#include <linux/timekeeping.h>
 #include <linux/types.h>
 #include <linux/vmalloc.h>
 #include <linux/workqueue.h>
@@ -235,7 +236,10 @@ static void hosted_sync_peers(struct hosted_vcpu *cpu, bool icache)
 		if (READ_ONCE(cpu->vm->vcpus[i].state) == HOSTED_VCPU_RUNNING)
 			cpumask_set_cpu(cpu->vm->vcpus[i].host_cpu, &peers);
 	preempt_disable();
-	smp_call_function_many(&peers, hosted_sync_local, icache ? cpu : NULL, true);
+	/* The GKI on_each_cpu_mask interface can also run locally. Exclude
+	 * the current worker while migration is disabled, as before. */
+	cpumask_clear_cpu(smp_processor_id(), &peers);
+	on_each_cpu_mask(&peers, hosted_sync_local, icache ? cpu : NULL, true);
 	preempt_enable();
 }
 
@@ -260,7 +264,8 @@ static u64 hosted_clock_read(struct hosted_vcpu *vcpu, u64 which)
 	case HOSTED_TIME_FREQ:
 		return vcpu->arch.events.hz;
 	case HOSTED_TIME_REALTIME:
-		return HOSTED_ENOSYS;
+		/* Read-only boot clock in Unix ns. Guest deadlines still use ticks. */
+		return ktime_get_real_ns();
 	default:
 		return HOSTED_EINVAL;
 	}

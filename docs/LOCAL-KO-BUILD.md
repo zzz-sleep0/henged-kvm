@@ -7,6 +7,30 @@ build combines kernel headers with generated configuration files, the exact
 exported-symbol CRC table, Kbuild scripts and linker tools. This GKI enables
 module BTF, which also uses the matching vmlinux and BTF resolver.
 
+## KMI release builds
+
+The workflow prepares a common guest artifact and static ARM64 VMM, then
+builds independent modules for `android14-6.1` and `android15-6.6` using
+digest-pinned DDK images. The release configuration requires 4 KiB pages
+and 39-bit virtual addresses. The backend uses the same exported
+`on_each_cpu_mask` interface with the current worker removed from the peer
+mask while preemption is disabled.
+
+`scripts/build-ddk.sh` builds a temporary modpost with upstream export
+validation and CRC generation enabled. The script copies the DDK config,
+kernel release, symbol versions and arm64 GKI snapshot for independent
+checks outside the container. `make check-prebuilt` rejects a wrong target,
+missing or incorrect CRCs (including module_layout), absent BTF, mismatched
+vermagic, and changes to the firmware paired with the module. Normal host
+module loading and signature policy still apply.
+
+For a configured local KDIR with matching `gki-abi/gki-*` inputs, set
+`KMI=android14-6.1` or `KMI=android15-6.6` on the make command below.
+Pass `VMM="$PWD/vmm/hosted"` with `KMI` and the `bundle` target to assemble
+a private machine directory. Omit `VMM` to keep Image, System.map and the
+DTB as separate files. Each output directory must be new. Do not mix
+files from different builds.
+
 ## What the DDK contributes
 
 The current local GKI source and output are ../ddk/src/android14-6.1 and
@@ -44,16 +68,15 @@ python3 scripts/stage-ko-kdir.py
 
 Supply GUEST_DIR as a patched guest build containing .config, Image,
 System.map and the byte-matched include/linux/hosted-abi.h and
-include/linux/hosted-memory.h. Current
-guest-arm64-4k artifacts contain the first three files. Place those in a
-temporary guest build directory and copy the public ABI header from
-abi/hosted-abi.h to include/linux/hosted-abi.h there. The packaging check
-compares the header bytes before it accepts the files.
+include/linux/hosted-memory.h. Extract the entire guest-arm64-4k artifact,
+including the hidden configuration and both headers. Check SHA256SUMS
+in the extracted directory. The packaging check compares the header bytes
+before accepting those files.
 
 ~~~~sh
-export PATH=/root/hosted-work/clang:$PATH
+export PATH=/path/to/clang/bin:$PATH
 GUEST_DIR=/path/to/patched-guest
-KDIR=/root/hosted-work/ddk/staged-ko-kdir-headers-6.1.166
+KDIR=/path/to/ddk/staged-ko-kdir-headers-6.1.166
 make -C loader/ko-hosted KDIR="$KDIR" GUEST_DIR="$GUEST_DIR" \
   LLVM=-18 W=1 modules
 make -C loader/ko-hosted KDIR="$KDIR" GUEST_DIR="$GUEST_DIR" \

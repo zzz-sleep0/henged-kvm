@@ -19,6 +19,20 @@ ET_REL, EM_AARCH64 = 1, 183
 SHT_PROGBITS, SHT_SYMTAB, SHT_STRTAB = 1, 2, 3
 STB_GLOBAL, STT_FUNC = 1, 2
 SHF_ALLOC, SHF_EXECINSTR = 2, 4
+SUPPORTED_KMIS = ("android14-6.1", "android15-6.6")
+
+
+def check_target(kmi, release, config):
+    """Reject a wrong target label or a build the EL1 backend cannot use."""
+    android, branch = kmi.split("-")
+    tags = [field for field in release.split("-") if field.startswith("android")]
+    if not re.match(re.escape(branch) + r"\.[0-9]+", release) or tags not in ([], [android]):
+        raise ValueError(f"KMI {kmi} does not match build release {release}")
+    required = {"CONFIG_ARM64=y", "CONFIG_ARM64_4K_PAGES=y", "CONFIG_ARM64_VA_BITS=39",
+                "CONFIG_SMP=y", "CONFIG_MODULE_UNLOAD=y", "CONFIG_MODVERSIONS=y",
+                "CONFIG_DEBUG_INFO_BTF_MODULES=y"}
+    if required - config:
+        raise ValueError("unsupported host config, need " + ", ".join(sorted(required - config)))
 
 
 def string_at(data, offset):
@@ -199,6 +213,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("module", type=Path, metavar="MODULE.ko")
     parser.add_argument("kdir", type=Path, metavar="KDIR")
+    parser.add_argument("--kmi", choices=SUPPORTED_KMIS, help="validate a GKI release target")
     parser.add_argument("--gki", type=Path, action="append", default=[], metavar="ANDROID_DIR",
                         help="compare CRCs with abi_gki_aarch64.stg in ANDROID_DIR (repeatable)")
     args = parser.parse_args()
@@ -208,6 +223,10 @@ def main():
     imports = module.check_symbols()
     config = set((args.kdir / ".config").read_text(encoding="utf-8").splitlines())
     expected = expected_vermagic(args.kdir, config)
+    if args.kmi:
+        check_target(args.kmi, expected.split()[0], config)
+        if not args.gki:
+            sys.exit("KMI release check requires a GKI ABI snapshot")
     info = module.section(".modinfo").split(b"\0")
     magic = [s.split(b"=", 1)[1].decode("ascii") for s in info if s.startswith(b"vermagic=")]
     errors = []

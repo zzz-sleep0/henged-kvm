@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Destructive to the temporary test VM only. Run after linux boot dry.
  * Hold the first virtio-blk request across a reset, never write disk data. */
+#define _GNU_SOURCE
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>

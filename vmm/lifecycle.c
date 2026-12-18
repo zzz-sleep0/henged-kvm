@@ -6,6 +6,7 @@
 #define OPENSSL_API_COMPAT 0x10100000L
 #include <openssl/sha.h>
 #include <signal.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -30,10 +31,9 @@ static void reject(const char *what)
 	exit(1);
 }
 
-static void verify(const char *name, const char *hex)
+static void file_hash(const char *name, char digest[65])
 {
 	unsigned char data[65536], hash[32];
-	char digest[65];
 	SHA256_CTX ctx;
 	FILE *f = fopen(name, "rb");
 	size_t n;
@@ -47,30 +47,100 @@ static void verify(const char *name, const char *hex)
 		reject("Cannot read bundle");
 	for (unsigned i = 0; i < sizeof(hash); i++)
 		sprintf(digest + 2*i, "%02x", hash[i]);
-	if (strncmp(hex, digest, 64)) {
-		fprintf(stderr, "Checksum mismatch: %s\n", name);
-		exit(1);
-	}
 }
 
-void check_bundle(void)
+static void check_kernel(void)
 {
-	const char *required[] = {"hosted", "input", "hosted_guest.ko", "../rootfs.squashfs"};
-	unsigned mask = 0;
-	char line[512];
-	FILE *f = fopen("checksums", "r");
+	static const struct { const char *target, *branch, *android; } supported[] = {
+		{"android14-6.1", "6.1.", "-android14"},
+		{"android15-6.6", "6.6.", "-android15"},
+	};
+	struct utsname host;
+	char target[256];
+	FILE *f = fopen("kernel", "rb");
+	if (!f || uname(&host)) error_exit("Cannot check kernel");
+	size_t n = fread(target, 1, sizeof(target), f);
+	if (ferror(f) || !n || n == sizeof(target) || memchr(target, 0, n))
+		reject("Invalid kernel marker");
+	fclose(f);
+	if (n && target[n - 1] == '\n') n--;
+	if (n && target[n - 1] == '\r') n--;
+	target[n] = 0;
+	if (strcmp(host.machine, "aarch64") || sysconf(_SC_PAGESIZE) != 4096)
+		reject("Hosted requires an ARM64 host with 4 KiB pages");
+	if (!strcmp(target, host.release))
+		return;
+	const char *tag = strstr(host.release, "-android");
+	for (unsigned i = 0; i < sizeof(supported) / sizeof(supported[0]); i++) {
+		size_t branch = strlen(supported[i].branch), len = strlen(supported[i].android);
+		if (!strcmp(target, supported[i].target) &&
+		    !strncmp(host.release, supported[i].branch, branch) &&
+		    strspn(host.release + branch, "0123456789") &&
+		    tag && !strncmp(tag, supported[i].android, len) &&
+		    (!tag[len] || tag[len] == '-') && !strstr(tag + len, "-android"))
+			return;
+	}
+	fprintf(stderr, "Host kernel mismatch: bundle=%s host=%s\n", target, host.release);
+	exit(1);
+}
 
-	if (!f) error_exit("checksums");
+static void manifest(bool initialize)
+{
+	const char *required[] = {"hosted", "input", "hosted_guest.ko", "kernel", "../rootfs.squashfs"};
+	enum { count = sizeof(required) / sizeof(required[0]) };
+	unsigned mask = 0, listed = initialize ? count - 1 : count;
+	char line[512], digest[count][65];
+	const char *source = initialize ? "SHA256SUMS" : "checksums";
+	FILE *f = fopen(source, "r");
+
+	if (!f) error_exit(source);
 	while (fgets(line, sizeof(line), f)) {
 		line[strcspn(line, "\r\n")] = 0;
 		if (strlen(line) < 67 || line[64] != ' ' || line[65] != ' ')
 			reject("Invalid checksums file");
-		verify(line + 66, line);
-		for (unsigned i = 0; i < 4; i++)
-			if (!strcmp(required[i], line + 66)) mask |= 1U << i;
+		unsigned i = 0;
+		while (i < listed && strcmp(required[i], line + 66)) i++;
+		if (i == listed || (mask & (1U << i))) reject("Unexpected or duplicate checksum");
+		mask |= 1U << i;
+		file_hash(required[i], digest[i]);
+		if (strncmp(line, digest[i], 64)) {
+			fprintf(stderr, "Checksum mismatch: %s\n", required[i]);
+			exit(1);
+		}
 	}
-	if (ferror(f) || mask != 15) reject("Incomplete checksums file");
+	if (ferror(f) || mask != (1U << listed) - 1) reject("Incomplete checksums file");
 	fclose(f);
+	check_kernel();
+	if (!initialize)
+		return;
+
+	/* Only the operator-supplied base disk is new. Never replace a manifest,
+	 * or bless changed firmware by recomputing the package digests. */
+	file_hash(required[count - 1], digest[count - 1]);
+	char temp[] = ".checksums-XXXXXX";
+	int fd = mkstemp(temp);
+	if (fd < 0) error_exit("mkstemp");
+	bool ok = true;
+	for (unsigned i = 0; i < count; i++)
+		if (dprintf(fd, "%s  %s\n", digest[i], required[i]) < 0)
+			ok = false;
+	if (close(fd) || !ok || link(temp, "checksums")) {
+		int saved = errno;
+		unlink(temp);
+		errno = saved;
+		error_exit("checksums");
+	}
+	unlink(temp);
+}
+
+void check_bundle(void)
+{
+	manifest(false);
+}
+
+void init_bundle(void)
+{
+	manifest(true);
 }
 
 static int *active_fd;
@@ -96,10 +166,7 @@ static int local_file(const char *name, int flags)
 
 void background_start(int *device)
 {
-	struct utsname host;
 	struct stat st;
-	char target[256];
-	FILE *f;
 	int lock, ko, keys, out, err;
 	pid_t child;
 
@@ -109,13 +176,6 @@ void background_start(int *device)
 	lock = local_file("pid", O_RDWR | O_CREAT);
 	if (flock(lock, LOCK_EX | LOCK_NB)) error_exit("Instance busy");
 	if (!access("/sys/module/hosted_guest", F_OK)) reject("Backend already loaded");
-	f = fopen("kernel", "r");
-	if (!f || !fgets(target, sizeof(target), f) || uname(&host)) reject("Cannot check kernel");
-	fclose(f);
-	target[strcspn(target, "\r\n")] = 0;
-	if (strcmp(target, host.release) &&
-	    (strcmp(target, "android14-6.1") || strncmp(host.release, "6.1.", 4) ||
-	     !strstr(host.release, "-android14-"))) reject("Host kernel mismatch");
 	check_bundle();
 	if (mkfifo("keys", 0600) && errno != EEXIST) error_exit("keys");
 	keys = local_file("keys", O_RDWR | O_NONBLOCK);
@@ -191,17 +251,54 @@ void console_send(const char *line)
 	close(fd);
 }
 
-void console_log(void)
+/* Avoid replaying terminal queries from an earlier guest session in the menu. */
+static void plain_log(const char *p, const char *end)
+{
+	while (p < end) {
+		unsigned char c = *p++;
+		if (c != 27) {
+			if (c == '\n' || c == '\t' || (c >= 32 && c != 127))
+				putchar(c);
+			continue;
+		}
+		if (p == end) break;
+		c = *p++;
+		if (c == '[') {
+			while (p < end) {
+				unsigned char next = *p++;
+				if (next >= 0x40 && next <= 0x7e) break;
+			}
+		} else if (c == ']' || c == 'P' || c == '_' || c == '^') {
+			while (p < end && *p != '\a' && *p != 27) p++;
+			if (p < end && *p++ == 27 && p < end && *p == '\\') p++;
+		}
+	}
+}
+
+static void tail_log(const char *name, bool plain)
 {
 	char buf[65537], *p;
-	int fd = local_file("console", O_RDONLY);
+	int fd = local_file(name, O_RDONLY | O_NONBLOCK);
 	off_t end = lseek(fd, 0, SEEK_END);
-	if (end < 0) error_exit("console");
+	if (end < 0) error_exit(name);
 	ssize_t n = pread(fd, buf, sizeof(buf)-1, end > 65536 ? end-65536 : 0);
-	if (n < 0) error_exit("console");
+	if (n < 0) error_exit(name);
 	p = buf + n;
 	for (int lines = 0; p > buf; p--)
 		if (p[-1] == '\n' && p != buf+n && ++lines == 45) break;
-	fwrite(p, 1, buf+n-p, stdout);
+	if (plain)
+		plain_log(p, buf + n);
+	else
+		fwrite(p, 1, buf+n-p, stdout);
 	close(fd);
+}
+
+void console_log(void)
+{
+	tail_log("console", false);
+}
+
+void menu_log(const char *name)
+{
+	tail_log(name, true);
 }

@@ -87,8 +87,40 @@ with tempfile.TemporaryDirectory() as tmp:
     for name in names:
         (d / name).write_bytes(name.encode())
         rows.append(hashlib.sha256(name.encode()).hexdigest() + "  " + name + "\n")
-    manifest.write_text("".join(rows))
+    def set_kernel(name):
+        marker = (name + "\n").encode()
+        (d / "kernel").write_bytes(marker)
+        manifest.write_text("".join(rows) + hashlib.sha256(marker).hexdigest() + "  kernel\n")
+
+    for release, target, other in (
+        ("6.1.157-android14-11-o-device", "android14-6.1", "android15-6.6"),
+        ("6.6.127-android15-8-vendor", "android15-6.6", "android14-6.1"),
+    ):
+        os.environ["TEST_RELEASE"] = release
+        for name in (target, release):
+            set_kernel(name)
+            call("verify")
+        for name in (other, target + "-suffix", target + "\nextra", target + "\0bad"):
+            set_kernel(name)
+            call("verify", ok=False)
+        set_kernel(target)
+        (d / "kernel").write_text(release)
+        call("verify", ok=False)
+        manifest.write_text("".join(rows))
+        call("verify", ok=False)
+    set_kernel("android15-6.6")
+    for release in ("6.6.1-android14-1", "6.1.1-android15-1", "6.60.1-android15-1",
+                    "6.6.x-android15-1", "6.6.1-android150-1", "6.6.1-android14-android15-1",
+                    "6.6.1-android15-android14-1"):
+        os.environ["TEST_RELEASE"] = release
+        call("verify", ok=False)
+    os.environ["TEST_RELEASE"] = "6.6.127-android15"
     call("verify")
+    os.environ["TEST_RELEASE"] = "6.6.127-android15-8-vendor"
+    call("verify")
+    manifest.write_text(manifest.read_text() + rows[0])
+    call("verify", ok=False)
+    set_kernel("android15-6.6")
     (d / "input").write_bytes(b"changed")
     call("verify", ok=False)
     manifest.write_text(rows[0])
@@ -103,4 +135,7 @@ with tempfile.TemporaryDirectory() as tmp:
         call("send", "x" * 513, ok=False)
     call("start", "--writable", ok=False)
     call("start", "--pin", "2,2", ok=False)
-print("PASS bundle checksums, log tail, FIFO send and start arguments")
+    call("run", "--firmware", "input", ok=False)
+    call("run", "--disk", "disk", ok=False)
+    call("prepare", ok=False)
+print("PASS 6.1/6.6 host selection, bundle checksums, log tail, FIFO send and start arguments")

@@ -62,6 +62,9 @@ def main():
               f"empty {descriptor} section")
         if "CONFIG_DEBUG_INFO_BTF_MODULES=y" in config:
             check("empty .BTF", change_section(".BTF", size=0), "missing or empty .BTF")
+        if not extended:
+            check("empty CRC table", change_section("__versions", size=0),
+                  "empty or malformed __versions")
 
         records = [name for name, _ in elf["version_records"](module, extended)]
         for symbol in ["module_layout"] + sorted(module.check_symbols())[:1]:
@@ -89,6 +92,15 @@ def main():
                    for name, crc in elf["version_records"](module, extended)]
         stg.write_text("".join(entries))
         check("valid GKI reference", original, extra=flags)
+        release = (args.kdir / "include/config/kernel.release").read_text().strip()
+        for target in elf["SUPPORTED_KMIS"]:
+            if release.startswith(target.split("-")[1] + "."):
+                check("KMI release " + target, original, extra=[*flags, "--kmi", target])
+                check("missing KMI snapshot", original, "requires a GKI ABI snapshot",
+                      ["--kmi", target])
+            else:
+                check("wrong release " + target, original, "does not match build release",
+                      [*flags, "--kmi", target])
         # Protected exports do not describe which symbols this module imports.
         (directory / "abi_gki_protected_exports_aarch64").write_text("module_layout\n")
         check("GKI import unaffected by export list", original, extra=flags)

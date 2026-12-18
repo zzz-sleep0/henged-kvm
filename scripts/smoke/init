@@ -1,0 +1,49 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# PID 1 on the disposable test media only.
+export PATH=/bin:/sbin
+/bin/busybox --install -s /bin
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+
+exercise() {
+	now=$(date +%s)
+	echo "SMOKE cpus=$(cat /sys/devices/system/cpu/online) unix=$now"
+	test "$now" -ge 1577836800 || return 1
+	if test -e /sys/class/net/eth0/mtu; then
+		mtu=$(cat /sys/class/net/eth0/mtu)
+		echo "SMOKE eth0 mtu=$mtu"
+		test "$mtu" = 1500 || return 1
+	fi
+	if test "$(cat /sys/block/vda/ro)" = 1; then
+		test ! -e /hosted-disposable-range-test || return 1
+		echo "SMOKE PASS read-only"
+		return
+	fi
+	test -f /hosted-disposable-range-test || return 1
+	for limit in discard_max_bytes write_zeroes_max_bytes; do
+		test "$(cat /sys/block/vda/queue/$limit)" = 1048576 || return 1
+	done
+	if test -f /range.txt; then
+		test "$(cat /range.txt)" = "EXT4 SURVIVED" || return 1
+		echo "SMOKE PASS cold boot"
+	else
+		range-test || return 1
+		dd if=/dev/zero of=/tmp/test-file bs=4096 count=256 || return 1
+		sync
+		rm /tmp/test-file || return 1
+		sync
+		fstrim -v / || return 1
+		echo "EXT4 SURVIVED" > /range.txt || return 1
+		echo "SMOKE PASS FITRIM"
+	fi
+	sync
+	mount -o remount,ro / || return 1
+	echo "SMOKE PASS clean remount"
+}
+
+exercise || echo "SMOKE FAIL"
+sync
+poweroff -f
+while :; do sleep 60; done

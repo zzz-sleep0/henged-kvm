@@ -6,6 +6,8 @@ Hosted Linux runs a separate, patched Linux kernel on an Android ARM64 host with
 
 > **Use only trusted guests on a test device.** There is no hardware isolation between the two kernels. A guest fault or stalled instruction stream can corrupt or hang the host. A stop request depends on a hostcall or host IRQ handoff.
 
+**[Download a machine package](https://github.com/zzz-sleep0/hosted-linux-guest/releases/latest)** · [Installation](#install-a-machine-package)
+
 ## What works
 
 One guest supports 1–8 vCPUs, defaulting to host CPUs 0–7. Use `./hosted start --cpus 3 --pin 6,2,4` to map vCPUs 0, 1 and 2 to online host CPUs 6, 2 and 4. Check for `0-2` with `cat /sys/devices/system/cpu/online` in the guest. Pinning is one-to-one and fixed at startup.
@@ -28,11 +30,28 @@ The CI artifact `hosted-vmm-arm64` includes one static executable. With the matc
 
 ## Use a provisioned Android device
 
-These commands assume a matching bundle and root filesystem are already installed. From Termux with root access, run the following. Skip `start` if the guest is already running.
+With a matching bundle and root filesystem installed, open the Chinese-language menu from Termux with root access.
 
 ```sh
 tsu
 cd /data/local/tmp/hl/machine
+./hosted
+```
+
+Enter a number followed by Enter. Choose **1 → 2** to start and attach, or **2** to attach to an existing guest. Enter `.exit` on its own line to return to the menu. Press Enter to refresh status. **0** closes the menu and leaves the guest running.
+
+| Keys | Actions |
+|---|---|
+| 3, 4 | Set vCPUs, pinning, RAM, storage and DNS for subsequent starts in this menu session |
+| 5, 6 | View status, console and device logs or send a line to hvc0 |
+| 7, 8 | Set up or verify the bundle, enter the console for a clean shutdown, or confirm a reset or forced stop |
+| 9 | View CLI help, restore defaults or operate a manually loaded backend |
+
+After shutdown, unmount the image and choose **4 → 5** to grow the sparse ext4 disk to a new total size in whole GiB. Allow space for a copy of the data and filesystem metadata. Future writes consume host space. **4 → 6** shows actual allocation and manages one backup at `../rootfs.ext4.bak`. A successful grow or manual backup replaces the previous backup. Restore discards newer changes. After verifying boot, shut down and select **4 → 6 → 3** to delete the backup.
+
+Explicit `./hosted menu` also works. The original commands remain available for scripts. Skip `start` if the guest is already running.
+
+```sh
 ./hosted status
 ./hosted start
 ./hosted console
@@ -57,11 +76,49 @@ vmm/make-ext4-root rootfs.squashfs rootfs.ext4 4096
 
 With the VM off, install the new image with mode `0600` in the Android directory above and run `touch machine/persistent` there. Keep the original SquashFS file for the VMM checksum check. The conversion excludes temporary overlay changes. Verify the mounted root with `findmnt /` inside the guest.
 
-For networking, build with `SLIRP=1` and put a reachable IPv4 DNS server address in `machine/net.dns` before starting. DHCP supplies the guest address, route and DNS. Omit the file to run without a NIC.
+The writable disk supports `fstrim` and zero writes. Discard can reclaim space when the host filesystem supports hole punching. The guest seeds its wall clock from Android before mounting the root disk. After boot, the guest controls its own clock.
+
+The packaged VMM includes libslirp. Put a reachable IPv4 DNS server address in `machine/net.dns` before starting. DHCP supplies the guest address, route and DNS. VirtIO reports an MTU of 1500. Omit the file to run without a NIC.
+
+## Install a machine package
+
+The [build workflow](.github/workflows/build.yml) builds the guest and VMM once and compiles the same backend source separately for each KMI. Select the Actions artifact by the **host kernel** (`uname -r`). These builds target ARM64, 4 KiB pages and 39-bit kernel virtual addresses.
+
+| Kernel release example | Machine artifact | Module and separate firmware |
+|---|---|---|
+| `6.1.157-android14-…` | `hosted-machine-android14-6.1` | `hosted-android14-6.1` |
+| `6.6.127-android15-…` | `hosted-machine-android15-6.6` | `hosted-android15-6.6` |
+
+Download the matching `hosted-machine-<KMI>.tar.gz` and its `.sha256` file from Releases. Device testing covers 6.1. Validation for 6.6 is offline only. For an Actions ZIP, extract it and rename its outer `SHA256SUMS` to the tarball name plus `.sha256`. Place both files alongside a trusted `rootfs.squashfs` in a new private directory on Android as root. Use the matching KMI below. For an upgrade, shut down the old VM and keep the old directory and persistent disk intact until the new installation is verified.
+
+```sh
+set -e
+umask 077
+KMI=android14-6.1
+test ! -e machine
+sha256sum -c "hosted-machine-$KMI.tar.gz.sha256"
+tar -xzf "hosted-machine-$KMI.tar.gz"
+cd machine
+chmod 700 . hosted
+sha256sum -c SHA256SUMS
+cp SHA256SUMS checksums
+sha256sum ../rootfs.squashfs >> checksums
+./hosted verify
+```
+
+The archive contains the VMM, KO, ordered firmware and KMI marker. Supply the root filesystem separately and verify its provenance before recording its hash. For interactive setup, run `./hosted` after `chmod` and choose **7**. On first use, the manager checks the four packaged files and host release before creating `checksums` with the additional disk hash. It never replaces an existing manifest. A target kernel can still reject a verified bundle.
+
+### Try a disposable disk first
+
+The optional `hosted-smoke-arm64` artifact provides a small BusyBox test environment. Verify the tarball using its own checksum file, unpack it into an empty directory, then run `cd smoke && sha256sum -c SHA256SUMS`. Keep the two artifact manifests separate. Install the machine package inside `smoke/` using the steps above, with the machine tarball and its checksum file in a different directory. Keep personal disks outside this test.
+
+1. From `smoke/machine`, run `./hosted start --cpus 1`. Wait for `./hosted status` to report `Guest off` and check `./hosted log` for `SMOKE PASS read-only`.
+2. In that same test directory, run `touch persistent` and start again. Expect `SMOKE PASS BLKZEROOUT`, `SMOKE PASS FITRIM` and `SMOKE PASS clean remount`. The write-zeroes test uses guard pages in the reserved tail beyond ext4.
+3. Once off, start a third time. Expect `SMOKE PASS cold boot` and a clean remount. Each boot powers off automatically. Save `console` and `vmm.log` before the next start. Treat any `SMOKE FAIL` as a failed test.
 
 ## Build and verify
 
-For Android 14 GKI 6.1, extract the **hosted-android14-6.1** Actions artifact into `bundle/` and verify its checksums. It contains the module, KMI marker and matching firmware. Skip the local Guest and module build steps below.
+Skip the following build steps when using a machine package.
 
 1. **Guest** — Run [build-hosted](.github/workflows/build.yml) in GitHub Actions. The workflow applies the numbered patches to pinned Linux v7.4-rc5 on ARM64 with LLVM 18. Extract `guest-arm64-4k` and keep its directory layout, including `.config` and the ABI headers.
 2. **Host module** — Prepare a [matching Android kernel build tree](docs/LOCAL-KO-BUILD.md) with generated headers, symbol CRCs and the required BTF inputs. On native ARM64 Linux, set the paths below and use a fresh bundle directory.
@@ -91,7 +148,7 @@ Run `./hosted start` inside `/data/local/tmp/hl/machine`. It checks the bundle, 
 | `machine/hosted` | Executable built from `vmm/hosted` |
 | `machine/hosted_guest.ko` | Module from the verified bundle |
 | `machine/input` | Binary concatenation of `Image`, `System.map` and `guest.dtb`, in that order, from `bundle/hosted-linux-guest/` |
-| `machine/kernel` | Copy `bundle/kernel` for android14-6.1 or use the exact host `uname -r` |
+| `machine/kernel` | Copy the package's KMI marker. For a local build against the exact host, use its full `uname -r` |
 | `machine/checksums` | From inside `machine/`, run `sha256sum hosted input hosted_guest.ko kernel ../rootfs.squashfs > checksums` after verifying the files |
 
 ## Further reading

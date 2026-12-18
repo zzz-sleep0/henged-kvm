@@ -7,10 +7,32 @@
 后台管理和串口都由 hosted 提供。执行 tsu 后运行
 
     cd /data/local/tmp/hl/machine
+    ./hosted
+
+交互终端中直接运行会打开中文菜单，也可以用 `./hosted menu`。数字加回车即可操作，不依赖方向键或组合键。直接回车刷新首页。选择 0 退出菜单，已启动的后台虚拟机继续运行。在非终端环境中无参数运行只显示帮助。
+
+| 按键 | 功能 |
+|---|---|
+| 1 | 预览配置，选 1 后台启动或 2 启动并进入串口 |
+| 2 | 连接当前目录的 hvc0，在空行输入 `.exit` 返回菜单 |
+| 3 | 修改 vCPU 数、绑核或内存。绑核可输入 `6 2 4` 或 `6,2,4`，自动设为三核。内存范围为 160–2048 MiB |
+| 4 | 下次使用临时写入层或已有的 ext4 持久盘，设置 IPv4 DNS 或关闭网卡。无网络版会标明限制 |
+| 5 | 查看 vCPU、活跃掩码、调用计数、串口日志、VMM 日志或原始 HKVM_STATUS |
+| 6 | 向当前串口发送一行。请勿在这里输入口令 |
+| 7 | 校验安装。首次使用时确认底盘来源，程序核验 SHA256SUMS 和 KMI 后为自备底盘记录哈希。已有 checksums 不会被改写 |
+| 8 | 串口内正常关机，或另行确认重置、强制停止。菜单不会自动发送关机命令 |
+| 9 | 命令用法、恢复默认设置、手动加载模块后的预演、前台运行和资源释放 |
+
+关机并确认镜像未挂载后，选 **4 → 5** 输入目标总容量（整数 GiB）。稀疏扩容需要容纳数据副本和文件系统元数据，后续写入也会消耗宿主空间。**4 → 6** 可查看实占及管理唯一备份 `../rootfs.ext4.bak`。扩容成功或手动备份成功会替换旧备份。恢复会丢弃备份后的修改。启动验证后，关机并选 **4 → 6 → 3** 可删除备份。
+
+首页的“当前”来自后端状态，“下次”只作用于本次菜单的后续启动。退出菜单后恢复默认值，`persistent` 和 `net.dns` 保持原样。切换磁盘不会创建、格式化或迁移镜像。进入持久模式后，客体对 ext4 的实际写入会保留。前台 `run` 直接连接标准输入输出，使用客体关机退出。
+
+也可沿用命令行操作。
+
     ./hosted start
     ./hosted console
 
-`./hosted verify` 可单独核对 checksums。start 收到第一段串口输出就返回，登录可能还需要几十秒。进程持有 pid 文件锁，串口使用 keys FIFO 和 console 日志。启动失败可检查 vmm.log。前台 run 由调用者自行加载和卸载 KO。
+`./hosted verify` 核对 checksums 中的 hosted、input、hosted_guest.ko、kernel 和 ../rootfs.squashfs，再检查宿主架构、页大小与内核版本。按[安装步骤](../README.zh-CN.md#安装运行包)选择 android14-6.1 或 android15-6.6 的包。start 收到第一段串口输出就返回，登录可能还需要几十秒。进程持有 pid 文件锁，串口使用 keys FIFO 和 console 日志。启动失败可检查 vmm.log。前台 run 由调用者自行加载和卸载 KO。
 
 看到 login 提示后使用 Guest 自己的账户。输入按字节转发，由 Guest 的终端驱动负责回显、退格和口令隐藏。Termux 输入法尚未提交的候选文字不会传给 Guest。方向键等转义序列原样传递。
 
@@ -27,7 +49,7 @@ reset 异步接受，在同一 VMM 内重新加载内存。stop 终止 Guest 并
 
 ## 从源代码构建
 
-在 ARM64 Linux 上执行 make -B -C vmm LDFLAGS=-static check。按 docs/LOCAL-KO-BUILD.md 为当前补丁集的 GitHub Actions Guest 生成配套 KO。验证固件摘要后，依次拼接 Image、System.map 和 guest.dtb 生成 input。后台启动使用 root 私有的 /data/local/tmp/hl/machine 目录和上级的 rootfs.squashfs。machine 下放 hosted、input、hosted_guest.ko、kernel 和 checksums。kernel 记录已验证的宿主 uname -r，checksums 覆盖前三个文件及 ../rootfs.squashfs。安装 libssl-dev 以编译内置 SHA-256 校验。确保 hosted 可执行。
+在 ARM64 Linux 上执行 make -B -C vmm LDFLAGS=-static check。按 docs/LOCAL-KO-BUILD.md 为当前补丁集的 GitHub Actions Guest 生成配套 KO。验证固件摘要后，依次拼接 Image、System.map 和 guest.dtb 生成 input。后台启动使用 root 私有的 /data/local/tmp/hl/machine 目录和上级的 rootfs.squashfs。machine 下放 hosted、input、hosted_guest.ko、kernel 和 checksums。kernel 记录配套 KMI 或宿主完整的 uname -r，checksums 覆盖前四个文件及 ../rootfs.squashfs。安装 libssl-dev 以编译内置 SHA-256 校验。确保 hosted 可执行。
 
 加载配套 KO 后可直接执行 `./hosted run --firmware input --disk ../rootfs.squashfs --cpus 3 --pin 6,2,4`。标准输入输出连接 hvc0。用 `./hosted --help` 查看命令。默认 512 MiB、8 核、只读盘、无网卡。
 
@@ -70,7 +92,9 @@ Guest 使用 virtio-net 的 RX 和 TX 队列。VMM 直接在队列和 libslirp �
 
     ./hosted run --firmware input --dns 223.5.5.5 --disk IMAGE
 
-磁盘和网卡固定使用 VirtIO。通过 machine/vmm.log 查看设备代次、协商特性和退出时完成的请求数。Guest 内可检查 /sys/bus/virtio/devices 和 /sys/class/net/eth0/device/driver。
+磁盘和网卡固定使用 VirtIO。通过 machine/vmm.log 查看设备代次、协商特性和整次运行累计完成的请求数。Guest 内可检查 /sys/bus/virtio/devices 和 /sys/class/net/eth0/device/driver。
+
+可写盘支持 DISCARD 和 WRITE_ZEROES，单次各限一个范围，最大 1 MiB。可在 Guest 内用 `lsblk -D` 检查丢弃上限，按需用 `fstrim -v /` 通知宿主回收空闲块。实际释放量取决于宿主文件系统的打洞能力。写零请求始终保证读回零值。只读底盘不通告这两个功能。网卡通过 VIRTIO_NET_F_MTU 通告 1500 字节。
 
 [设备状态、内存访问边界和测试说明](../docs/HOSTED-VIRTIO.md)
 

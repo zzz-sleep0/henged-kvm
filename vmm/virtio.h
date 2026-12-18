@@ -20,7 +20,6 @@ struct hvi_state {
 struct vio_queue {
 	uint64_t base;
 	uint16_t cursor;
-	uint64_t completed;
 };
 struct vio_device {
 	uint64_t generation;
@@ -34,6 +33,9 @@ struct vio_bus {
 	int kick[HVI_SLOTS];
 	struct network *net;
 	uint64_t bytes;
+	/* Session totals survive the driver's reset during shutdown. */
+	uint64_t completed[HVI_SLOTS][HVI_QUEUES];
+	uint64_t discards, zeroes;
 	int fd, disk;
 	bool writable;
 };

@@ -58,6 +58,9 @@ The backend currently supports direct split descriptors, one block queue, one
 RX/TX pair, read-only or writable storage and IPv4 user networking. Packed rings, indirect
 descriptors, hotplug and migration remain out of scope for
 this profile. Both read-only SquashFS and writable ext4 use virtio-blk.
+Virtio-net advertises VIRTIO_NET_F_MTU. The config and libslirp use the
+same 1500-byte MTU. Completion counts in vmm.log span all device resets
+within a VMM session. The queue cursors still reset with the generation.
 
 ## Block persistence
 
@@ -66,9 +69,24 @@ The VMM advertises VIRTIO_BLK_F_RO for read-only images. For a writable
 image it takes an exclusive advisory lock, requires sector alignment and
 offers VIRTIO_BLK_F_FLUSH. The VMM services IN and OUT synchronously in
 queue order. FLUSH calls fdatasync before publishing completion. Without
-negotiated FLUSH each OUT is synchronized before completion. A failed
-transfer or sync returns VIRTIO_BLK_S_IOERR. The KO has no image fd,
+negotiated FLUSH each successful modifying request is synchronized before
+completion. A failed transfer or sync returns VIRTIO_BLK_S_IOERR. The KO has no image fd,
 filesystem parser or cache policy.
+
+Writable images also offer VIRTIO_BLK_F_DISCARD and VIRTIO_BLK_F_WRITE_ZEROES.
+Each request carries one 16-byte range of up to 2048 sectors (1 MiB), even
+when the range is split across descriptors or pages. The VMM validates
+negotiation, direction, flags and capacity before modifying the image.
+DISCARD is a hint. It punches holes while keeping the file size fixed and
+can succeed without reclaiming space on unsupported filesystems. It provides
+no secure erase guarantee. WRITE_ZEROES guarantees zero reads. With UNMAP
+it may punch a hole, falling back to explicit zero writes when unavailable.
+See the [VirtIO block device specification, section 5.2](https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html).
+
+Patch 0044 initializes the guest wall clock before mounting ext4, using
+TIME selector 1. A guest starting at the Unix epoch can leave deletion
+timestamps close to zero that resemble orphan inode links to e2fsck.
+Guest NTP adjustments affect only the guest. Deadlines use counter ticks.
 
 A host stop or reset can discard dirty pages still in guest memory. Shut down
 the guest before detaching its image.
@@ -78,7 +96,8 @@ the guest before detaching its image.
 Build the paired image and module as in LOCAL-KO-BUILD.md. Use the matching
 artifact for the revision of patch 0036. Run make -B -C vmm check with and
 without SLIRP=1. The mock test covers split-ring wrap, invalid chains, generation
-changes, cross-page buffers, disk bounds, writes, flush failures and scattered network RX.
+changes, cross-page buffers, disk bounds, writes, flush failures, sparse
+fallback, discard and zero ranges, MTU negotiation and scattered network RX.
 
 For the dedicated reset test, prepare a disposable VM through linux boot dry
 without starting a VMM. Compile vmm/test-virtio-device.c with vmm/net.c and run it as the

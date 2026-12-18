@@ -4,7 +4,8 @@
 #include <poll.h>
 #include <stdint.h>
 
-#define NET_FRAME_MAX 1514
+#define NET_MTU 1500
+#define NET_FRAME_MAX (NET_MTU + 14)
 struct network;
 typedef int (*net_rx_fn)(void *opaque, const void *data, size_t len);
 int net_create(struct network **net, net_rx_fn rx, void *opaque);

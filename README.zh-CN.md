@@ -6,6 +6,8 @@ Hosted Linux 可以在不依赖 EL2 的 Android ARM64 宿主上运行一个独�
 
 > **请只在测试设备上运行可信客体。** 两个内核之间没有硬件隔离。客体出错或卡死可能损坏宿主状态，甚至导致宿主死机。停止请求需要等客体发起宿主调用，或把物理中断交还给宿主，才能生效。
 
+**[下载运行包](https://github.com/zzz-sleep0/hosted-linux-guest/releases/latest)** · [安装说明](#安装运行包)
+
 ## 当前能力
 
 本实验分支支持单客体、1–8 个 vCPU。默认使用宿主 CPU 0–7。用 `./hosted start --cpus 3 --pin 6,2,4` 将 vCPU 0、1、2 分别绑定到在线宿主核 6、2、4。客体内 `cat /sys/devices/system/cpu/online` 应显示 `0-2`。目前仅支持启动时一对一绑核。
@@ -28,11 +30,28 @@ CI 产物 `hosted-vmm-arm64` 包含单个静态可执行文件。加载配套 KO
 
 ## 在已部署的 Android 设备上运行
 
-以下命令假定手机上已有配套启动文件和根文件系统。在有 root 权限的 Termux 中执行。若客体已经运行，跳过 `./hosted start`。
+手机上已有配套启动文件和根文件系统后，在 Termux 中打开中文菜单。
 
 ```sh
 tsu
 cd /data/local/tmp/hl/machine
+./hosted
+```
+
+输入数字并回车。选择 **1 → 2** 启动并进入串口，已有客体运行时直接选择 **2**。在串口里单独输入 `.exit` 回到菜单。按回车刷新状态，选择 **0** 只退出菜单，后台客体继续运行。
+
+| 入口 | 操作 |
+|---|---|
+| 3、4 | 设置下次启动的 vCPU 数、绑核、内存、临时或持久盘及 DNS。设置仅在本次菜单有效 |
+| 5、6 | 查看状态、串口和设备日志，或向当前串口发送一行文本 |
+| 7、8 | 首次配置或校验运行包，进入客体正常关机，或确认重置、强制停止 |
+| 9 | 查看命令用法、恢复默认设置，操作手动加载的后端 |
+
+关机并确认镜像未挂载后，选 **4 → 5** 输入目标总容量（整数 GiB）。稀疏扩容需要容纳数据副本和文件系统元数据，后续写入也会消耗宿主空间。**4 → 6** 可查看实占及管理唯一备份 `../rootfs.ext4.bak`。扩容成功或手动备份成功会替换旧备份。恢复会丢弃备份后的修改。启动验证后，关机并选 **4 → 6 → 3** 可删除备份。
+
+也可显式执行 `./hosted menu`。保留了原命令行接口，方便脚本调用。客体已运行时跳过 `start`。
+
+```sh
 ./hosted status
 ./hosted start
 ./hosted console
@@ -57,11 +76,49 @@ vmm/make-ext4-root rootfs.squashfs rootfs.ext4 4096
 
 客体关机后，将新镜像放到手机上的上述目录，权限设为 `0600`，并在该目录执行 `touch machine/persistent`。VMM 仍会校验原始 SquashFS 文件，请保留它。转换只读取原始镜像，内存写入层里的临时改动不会迁移。启动后可在客体内执行 `findmnt /` 确认根盘挂载方式。
 
-需要网络时，使用 `SLIRP=1` 构建 VMM，启动前将一个可达的 IPv4 DNS 服务器地址写入 `machine/net.dns`。客体通过 DHCP 获取地址、路由和 DNS。若要关闭网卡，移除该文件。
+可写磁盘支持 `fstrim` 和写零。宿主文件系统支持文件打洞时，丢弃空闲块可释放实际占用的空间。客体在挂载根盘前从 Android 获取一次实时时间，后续校时由客体自行管理。
+
+运行包的 VMM 已包含 libslirp。启动前将一个可达的 IPv4 DNS 服务器地址写入 `machine/net.dns`。客体通过 DHCP 获取地址、路由和 DNS，VirtIO 网卡通告的 MTU 为 1500。若要关闭网卡，移除该文件。
+
+## 安装运行包
+
+[构建工作流](.github/workflows/build.yml) 只编译一次客体和 VMM，同一份后端源码按 KMI 分别编译。按**宿主内核**的 `uname -r` 选择 Actions 产物。当前目标为 ARM64、4 KiB 页、39 位内核虚拟地址。
+
+| 宿主内核示例 | 运行包 | 单独的模块与固件 |
+|---|---|---|
+| `6.1.157-android14-…` | `hosted-machine-android14-6.1` | `hosted-android14-6.1` |
+| `6.6.127-android15-…` | `hosted-machine-android15-6.6` | `hosted-android15-6.6` |
+
+从 Release 下载对应的 `hosted-machine-<KMI>.tar.gz` 和同名 `.sha256` 文件。6.1 已有真机测试，6.6 目前仅通过离线验证。若下载 Actions ZIP，先解压并将其中的 `SHA256SUMS` 改名为对应的 `.tar.gz.sha256` 文件名。将压缩包、校验文件和可信的 `rootfs.squashfs` 放进手机上新的私有目录。在该目录以 root 执行下列命令，按宿主修改 KMI。升级前请正常关闭旧虚拟机，在新环境验证通过前保留旧目录和原持久盘。
+
+```sh
+set -e
+umask 077
+KMI=android14-6.1
+test ! -e machine
+sha256sum -c "hosted-machine-$KMI.tar.gz.sha256"
+tar -xzf "hosted-machine-$KMI.tar.gz"
+cd machine
+chmod 700 . hosted
+sha256sum -c SHA256SUMS
+cp SHA256SUMS checksums
+sha256sum ../rootfs.squashfs >> checksums
+./hosted verify
+```
+
+包内含 VMM、KO、已拼接的固件和 KMI 标记。根文件系统需另备，记录其哈希前请先确认来源。也可在 `chmod` 后直接运行 `./hosted`，选择 **7**。首次使用会校验包内四个文件与宿主版本，确认后生成包含底盘哈希的 `checksums`。已有清单只读校验。能否加载仍由目标内核决定。
+
+### 先用临时盘试机
+
+可选的 `hosted-smoke-arm64` 产物提供一个小型 BusyBox 测试环境。用测试包自带的校验文件核对压缩包，解压到空目录，再执行 `cd smoke && sha256sum -c SHA256SUMS`。单独在另一目录校验运行包，然后把运行包中的 `machine/` 解压到 `smoke/` 内，按上面的步骤生成 `machine/checksums`。两包的同名校验文件须分开放。请勿接入个人持久盘。
+
+1. 在 `smoke/machine` 内执行 `./hosted start --cpus 1`。等 `./hosted status` 显示 `Guest off`，用 `./hosted log` 查看 `SMOKE PASS read-only`。
+2. 在同一个测试目录执行 `touch persistent` 后再次启动。日志应有 `SMOKE PASS BLKZEROOUT`、`SMOKE PASS FITRIM` 和 `SMOKE PASS clean remount`。写零测试在 ext4 末端之外的预留区执行，前后均有保护页。
+3. 关机后第三次启动，应出现 `SMOKE PASS cold boot` 并成功只读重挂载。测试会自动关机。每次启动会覆盖 `console` 和 `vmm.log`，需要时先保存。出现任何 `SMOKE FAIL` 都表示测试失败。
 
 ## 构建与验证
 
-Android 14 GKI 6.1 可直接从 Actions 下载 **hosted-android14-6.1**，解压到 `bundle/` 并校验。包内包含模块、KMI 标记和配套固件，可跳过下方客体和模块的本地构建步骤。
+使用运行包时可以跳过以下构建步骤。
 
 1. **客体内核**　通过 GitHub Actions 运行 [build-hosted](.github/workflows/build.yml)。工作流在 ARM64 环境上按编号应用补丁，使用 LLVM 18 构建固定版本的 Linux v7.4-rc5。解压 `guest-arm64-4k`，保留目录结构、隐藏文件 `.config` 和 ABI 头文件。
 2. **宿主模块**　准备[与目标 Android 内核匹配的构建目录](docs/LOCAL-KO-BUILD.md)，包括生成的头文件、符号 CRC 和所需的 BTF 文件。在原生 ARM64 Linux 环境中设置下方路径，使用新的打包目录。
@@ -91,7 +148,7 @@ make -B -C vmm SLIRP=1 LDFLAGS=-static check
 | `machine/hosted` | 构建生成的 `vmm/hosted`，需有执行权限 |
 | `machine/hosted_guest.ko` | 已校验启动包中的宿主模块 |
 | `machine/input` | 将 `bundle/hosted-linux-guest/` 中的 `Image`、`System.map` 和 `guest.dtb` 按此顺序二进制拼接 |
-| `machine/kernel` | 使用 `bundle/kernel` 中的 `android14-6.1`，也可填写宿主完整的 `uname -r` |
+| `machine/kernel` | 使用包内的 KMI 标记。针对当前宿主单独构建时可使用其完整的 `uname -r` |
 | `machine/checksums` | 确认文件正确后，在 `machine/` 内执行 `sha256sum hosted input hosted_guest.ko kernel ../rootfs.squashfs > checksums` |
 
 ## 延伸阅读

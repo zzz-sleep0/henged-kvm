@@ -12,7 +12,7 @@ BUILD := $(MAKE) -C "$(abspath $(KDIR))" M="$(CURDIR)" ARCH=arm64 LLVM="$(LLVM)"
 BUNDLE_DIR ?= $(ROOT)/bundle
 PAIR = $(PYTHON) $(ROOT)/scripts/bundle-ko.py "$(MODULE)" "$(GUEST_DIR)" guest.dtb
 
-.PHONY: all modules check clean prepare bundle test-control test-events test-memory test-ram test-populate
+.PHONY: all modules compile check check-prebuilt clean prepare bundle test-control test-events test-memory test-ram test-populate
 all: modules
 
 # The companion guest must already be built and pass the layout checks.
@@ -23,10 +23,13 @@ prepare: guest.dtb
 guest.dtb: $(ROOT)/config/guest.dts
 	dtc -I dts -O dtb -o $@ $<
 
-modules: prepare
+compile: prepare
 	@test -s "$(KDIR)/Module.symvers" || { echo 'Missing host Module.symvers in KDIR' >&2; exit 1; }
-	$(BUILD) modules
-	$(PYTHON) $(ROOT)/tools/check-ko.py "$(MODULE)" "$(KDIR)" $(addprefix --gki ,$(GKI_DIRS))
+	+$(BUILD) modules
+modules: compile
+.PHONY: verify-prebuilt
+modules verify-prebuilt:
+	$(PYTHON) $(ROOT)/tools/check-ko.py "$(MODULE)" "$(KDIR)" $(addprefix --gki ,$(GKI_DIRS)) $(if $(KMI),--kmi $(KMI))
 	$(PAIR)
 
 test-control test-events test-memory test-ram test-populate:
@@ -35,14 +38,16 @@ test-control test-events test-memory test-ram test-populate:
 			$(ROOT)/tools/$(subst -,-ko-,$@).c -o "$$tmp/test"; \
 		"$$tmp/test"
 
-check: modules test-control test-events test-memory test-ram test-populate
+check: modules
+check-prebuilt: verify-prebuilt
+check check-prebuilt: test-control test-events test-memory test-ram test-populate
 	$(PYTHON) $(ROOT)/scripts/test-hosted-dtb.py guest.dtb
 	$(PYTHON) $(ROOT)/scripts/test-prepare-ko.py "$(GUEST_DIR)" guest.dtb
 	$(PYTHON) $(ROOT)/tools/test-check-ko.py "$(MODULE)" "$(KDIR)"
 	$(PYTHON) $(ROOT)/scripts/test-bundle-ko.py "$(MODULE)" "$(GUEST_DIR)" guest.dtb
 
 bundle: check
-	$(PAIR) --output "$(BUNDLE_DIR)"
+	$(PAIR) --output "$(BUNDLE_DIR)" $(if $(KMI),--kmi $(KMI) --kdir "$(KDIR)") $(if $(VMM),--vmm "$(VMM)")
 
 clean:
 	$(BUILD) clean
