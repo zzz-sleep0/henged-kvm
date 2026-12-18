@@ -154,3 +154,54 @@ int rootfs_account(void)
 	}
 	return shadow(sp, user, hash, !exists);
 }
+
+#include <ext2fs/ext2fs.h>
+#include <sys/mman.h>
+
+/* Edit only a disposable, checked copy. No guest binaries or host mounts. */
+int change_shadow(const char *path, const char *user, const char *secret)
+{
+	struct crypt_data data = {};
+	char salt[CRYPT_GENSALT_OUTPUT_SIZE];
+	ext2_filsys fs = NULL;
+	ext2_file_t file = NULL;
+	struct ext2_inode inode;
+	ext2_ino_t ino;
+	int rc = 1;
+	unsigned n = 0;
+	char *buf = NULL;
+	int fd = memfd_create("hosted-account", MFD_CLOEXEC);
+	FILE *tmp = fd < 0 ? NULL : fdopen(fd, "w+");
+	if (!tmp || !crypt_gensalt_rn("$6$", 100000, NULL, 0, salt, sizeof(salt)) ||
+	    !crypt_r(secret, salt, &data) || strncmp(data.output, "$6$", 3) ||
+	    ext2fs_open(path, EXT2_FLAG_RW | EXT2_FLAG_64BITS, 0, 0, unix_io_manager, &fs) ||
+	    ext2fs_read_bitmaps(fs) ||
+	    ext2fs_namei(fs, EXT2_ROOT_INO, EXT2_ROOT_INO, "/etc/shadow", &ino) ||
+	    ext2fs_read_inode(fs, ino, &inode) || !LINUX_S_ISREG(inode.i_mode) ||
+	    inode.i_links_count != 1 || !inode.i_size || EXT2_I_SIZE(&inode) > 4194304 ||
+	    ext2fs_file_open(fs, ino, EXT2_FILE_WRITE, &file))
+		goto out;
+	unsigned cap = inode.i_size + CRYPT_OUTPUT_SIZE + 32;
+	buf = malloc(cap);
+	if (!buf || ext2fs_file_read(file, buf, inode.i_size, &n) || n != inode.i_size ||
+	    fwrite(buf, 1, n, tmp) != n || fseek(tmp, 0, SEEK_SET) ||
+	    shadow(tmp, user, data.output, false) || fseek(tmp, 0, SEEK_SET))
+		goto out;
+	size_t len = fread(buf, 1, cap, tmp);
+	if (!len || len == cap || ferror(tmp) || ext2fs_file_llseek(file, 0, SEEK_SET, NULL) ||
+	    ext2fs_file_write(file, buf, len, &n) || n != len || ext2fs_file_set_size(file, len))
+		goto out;
+	rc = 0;
+out:
+	if (file && ext2fs_file_close(file))
+		rc = 1;
+	if (fs && ext2fs_close(fs))
+		rc = 1;
+	if (tmp)
+		fclose(tmp);
+	else if (fd >= 0)
+		close(fd);
+	explicit_bzero(&data, sizeof(data));
+	free(buf);
+	return rc;
+}

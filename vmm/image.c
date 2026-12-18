@@ -7,6 +7,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
@@ -176,7 +177,7 @@ static int extract(int src, int dst, uint64_t length)
 	return 0;
 }
 
-static bool valid(const char *name)
+bool disk_name_valid(const char *name)
 {
 	return *name && *name!='.' && strlen(name)<=64 &&
 		!name[strspn(name,"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-")];
@@ -188,7 +189,7 @@ int selected_disk(char path[128])
 	if (fd<0) return errno==ENOENT ? 0 : -1;
 	ssize_t n=read(fd,name,65);
 	close(fd);
-	if (n<=0 || !valid(name)) return -1;
+	if (n<=0 || !disk_name_valid(name)) return -1;
 	snprintf(path,128,DIRNAME "%s",name);
 	return 1;
 }
@@ -238,7 +239,7 @@ done:
 	return rc;
 }
 
-static int command(int argc,char **argv)
+static int command(int argc,char **argv,void (*print)(const char *,...))
 {
 	char current[128]="", path[128];
 	int selected=selected_disk(current);
@@ -247,11 +248,11 @@ static int command(int argc,char **argv)
 		DIR *d=opendir(DIRNAME);
 		if (!d) return 1;
 		struct dirent *e;
-		puts("* 默认配置启动盘   容量 / 实占");
-		if (!selected) puts("* 默认盘");
+		print("* 默认配置启动盘   容量 / 实占\n");
+		if (!selected) print("* 默认盘\n");
 		while ((e=readdir(d))) {
 			struct stat st;
-			if (!valid(e->d_name) || fstatat(dirfd(d),e->d_name,&st,AT_SYMLINK_NOFOLLOW) ||
+			if (!disk_name_valid(e->d_name) || fstatat(dirfd(d),e->d_name,&st,AT_SYMLINK_NOFOLLOW) ||
 			    !S_ISREG(st.st_mode)) continue;
 			unsigned char h[32];
 			int fd=openat(dirfd(d),e->d_name,O_RDONLY|O_NOFOLLOW);
@@ -259,7 +260,7 @@ static int command(int argc,char **argv)
 			bool sq=squash_fd(fd);
 			bool qc=!io(fd,h,32,0,false) && get32(h)==MAGIC;
 			close(fd);
-			printf("%c %s  %s  %.1f / %.1f MiB\n",selected && !strcmp(current+strlen(DIRNAME),e->d_name)?'*':' ',
+			print("%c %s  %s  %.1f / %.1f MiB\n",selected && !strcmp(current+strlen(DIRNAME),e->d_name)?'*':' ',
 			       e->d_name,sq?"SquashFS":qc?"旧版线性盘":"raw", (qc?get64(h+24):(uint64_t)st.st_size)/1048576.,st.st_blocks/2048.);
 		}
 		closedir(d);
@@ -268,13 +269,13 @@ static int command(int argc,char **argv)
 	if (argc==1 && !strcmp(argv[0],"default")) return selected && unlink(SELECTED);
 	if (argc==3 && !strcmp(argv[0],"export") && argv[2][0]=='/') {
 		const char *src=argv[1];
-		if (valid(src)) {
+		if (disk_name_valid(src)) {
 			snprintf(path,sizeof(path),DIRNAME "%s",src);
 			src=path;
 		} else if (*src!='/') return 1;
 		return rootfs_export(src,argv[2]);
 	}
-	if (argc<2 || !valid(argv[1])) return 1;
+	if (argc<2 || !disk_name_valid(argv[1])) return 1;
 	snprintf(path,sizeof(path),DIRNAME "%s",argv[1]);
 	if (argc==4 && (!strcmp(argv[0],"rootfs") || !strcmp(argv[0],"rootfs-account")) && argv[2][0]=='/')
 		return rootfs_import(argv[2],path,argv[3],!strcmp(argv[0],"rootfs-account"));
@@ -312,7 +313,7 @@ static int command(int argc,char **argv)
 	return 1;
 }
 
-int disk_command(int argc,char **argv)
+int disk_command_print(int argc,char **argv,void (*print)(const char *,...))
 {
 	struct stat st;
 	if (stat("..",&st) || st.st_uid!=geteuid() || (st.st_mode&022) ||
@@ -327,7 +328,7 @@ int disk_command(int argc,char **argv)
 		puts("请先关机。");
 		return 1;
 	}
-	int rc=command(argc,argv);
+	int rc=command(argc,argv,print);
 	if (!rc) {
 		int dir=open(DIRNAME,O_DIRECTORY|O_RDONLY);
 		if (dir<0 || fsync(dir)) rc=1;
@@ -382,4 +383,16 @@ out:
 	if (file) ext2fs_file_close(file);
 	ext2fs_close(fs);
 	return result;
+}
+
+static void print_disk(const char *fmt,...)
+{
+	va_list args;
+	va_start(args,fmt);
+	vprintf(fmt,args);
+	va_end(args);
+}
+int disk_command(int argc,char **argv)
+{
+	return disk_command_print(argc,argv,print_disk);
 }

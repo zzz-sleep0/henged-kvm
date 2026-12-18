@@ -15,3 +15,6 @@ struct stat;
 int lock_import(int fd);
 int check_import(int fd, const struct stat *before);
 int rootfs_account(void);
+bool disk_name_valid(const char *name);
+int change_shadow(const char *path,const char *user,const char *secret);
+int disk_command_print(int argc,char **argv,void (*print)(const char *,...));

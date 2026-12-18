@@ -96,17 +96,13 @@ with tempfile.TemporaryDirectory() as t:
     idle = running.replace('state=running', 'state=done')
     Path('status').write_text(idle)
     assert '电源操作' not in script('0\n')
-    custom = root / 'custom disk.img'
+    custom = root / 'rootfs.squashfs'
     custom.write_bytes(bytes(4096))
-    boot = f'4\n9\n1\n{custom}\n3\n6\n2\n{custom}\n3\n6\n6\n{custom}\n3\n6\n7\nroot=/dev/vda1 rw\n'
+    boot = '3\n6\n5\n3\n6\n7\nroot=/dev/vda1 rw\n'
     preview = script(boot + '0\n').rsplit('Hosted Linux', 1)[1]
-    assert f'{custom} · 只读' in preview and f'内核  {custom}' in preview
-    assert f'启动  {custom}' in preview and '参数  root=/dev/vda1 rw' in preview
-    assert '原盘写入' not in script(f'4\n9\n2\n{custom}\n0\n0\n')
-    assert f'{custom} · 原盘写入' in script(f'4\n9\n2\n{custom}\n1\n0\n')
+    assert '启动  内置 /init' in preview and '参数  root=/dev/vda1 rw' in preview
+    assert '直连外部路径' not in script('4\n0\n0\n')
     assert '要求磁盘 initramfs' in script('3\n6\n4\n0\n')
-    assert '启动  内置 /init' in script('3\n6\n5\n0\n')
-    assert '普通文件绝对路径' in script('3\n6\n6\nrelative\n0\n')
     create = '5\nalpha\n1\n'
     select_vm = '7\n1\n2\nalpha\n'
     assert '已选择虚拟机' in script(boot + create + '0\n')
@@ -118,7 +114,7 @@ with tempfile.TemporaryDirectory() as t:
     folder.rmdir()
     folder.write_bytes(legacy)
     restored = script(select_vm + '0\n').rsplit('Hosted Linux', 1)[1]
-    assert f'内核  {custom}' in restored and f'启动  {custom}' in restored
+    assert '启动  内置 /init' in restored
     assert '参数  root=/dev/vda1 rw' in restored
     script(select_vm + '3\n3\n768\n5\n1\n0\n')
     assert cfg.is_file()
@@ -132,13 +128,22 @@ with tempfile.TemporaryDirectory() as t:
     script('3\nbeta\n1\n4\n7\n1\nother\n5\n1\n0\n', picker=True)
     assert (lib / '.selected').read_text() == 'primary'
     assert '../disks/other' in script('2\nbeta\n0\n', picker=True)
+    assert '启动盘不能删除' in script('4\n10\nprimary\n0\n')
+    assert '被虚拟机 beta 引用' in script('4\n10\nother\n0\n')
+    (lib / 'scratch').write_bytes(data)
+    assert '启动盘不能删除' in script('2\nbeta\n4\n7\n1\nscratch\n4\n10\nscratch\n0\n', picker=True)
+    script('4\n10\nscratch\n0\n0\n')
+    assert (lib / 'scratch').exists()
+    assert '已删除磁盘' in script('4\n10\nscratch\n1\n0\n')
+    assert not (lib / 'scratch').exists()
     (lib / '.selected').unlink()
     script('7\n1\n4\nalpha\n1\n0\n')
     assert custom.exists() and '无法读取虚拟机' in script(select_vm + '0\n')
     print('PASS create/select/update/delete VM profiles across sessions')
     reset = script(boot + '7\n1\n1\n0\n').rsplit('Hosted Linux', 1)[1]
     assert str(custom) not in reset and 'root=/dev/vda1' not in reset
-    print('PASS Linux boot menu, custom paths, write confirmation and reset')
+    custom.unlink()
+    print('PASS managed boot options and reset')
     Path('status').write_text(running)
     for name in ('control', 'keys'):
         os.mkfifo(name)

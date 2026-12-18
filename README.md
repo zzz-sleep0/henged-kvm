@@ -31,7 +31,7 @@ On an Android ARM64 test device, Arch Linux ARM booted to a systemd login on `hv
 
 A single device `/dev/hkvm` provides [management ioctls](abi/hosted-uapi.h) and [device frames](abi/hosted-io.h). Update the KO, guest and VMM together.
 
-After selecting a VM, use **4 → 3** to copy an ext4 or SquashFS image from an absolute path, **4 → 4** to populate sparse ext4 from a rootfs tarball, or **4 → 8** to export an offline disk as tar. Use **3 → 6** for a matching external Hosted kernel, initramfs and boot arguments, and **4 → 9** for direct disk paths. Use **5** to save settings in `vms/<name>/config`, then **1** to start one. Only one VM runs at a time. New QCOW2 imports are disabled. Existing linear Hosted copies can still be exported.
+In the numeric fallback menu, select a VM and use **4 → 3** to copy an ext4 or SquashFS image from an absolute path, **4 → 4** to populate sparse ext4 from a rootfs tarball, or **4 → 8** to export an offline disk as tar. Use **3 → 6** for per-VM boot settings with the packaged Hosted kernel. Use **5** to save settings in `vms/<name>/config`, then **1** to start one. Only one VM runs at a time. New QCOW2 imports are disabled. Existing linear Hosted copies can still be exported.
 
 See [Booting with an external Ubuntu initramfs](docs/EXTERNAL-INITRD.md) for the CLI, tested image and limitations (Chinese).
 
@@ -51,7 +51,11 @@ cd /data/local/tmp/hl/machine
 ./hosted
 ```
 
-When stopped, choose **1 Default VM**, **2 Open VM**, **3 New VM** or **4 Delete configuration**. A running guest opens directly in the control menu. Enter a number followed by Enter. Choose **1 → 2** to start and attach, or **2** to attach to an existing guest. Enter `.exit` on its own line to return to the menu. Press Enter to refresh status. **0** closes the menu and leaves the guest running.
+The fullscreen VM list is ordered by last successful start. Create a VM or disk from LXC Images (ARM64, HTTPS and SHA-256, requires curl) or import a rootfs tarball or whole-disk ext4 file by absolute path. The menu boots the private copy. Source removal requires a separate confirmation. Use ↑ ↓ to move, Enter to open, Esc to go back and Ctrl+C to return home. Exit from the home page. In the guest console, enter `.exit` on its own line to detach.
+
+Leaving a modified settings page prompts you to save, discard or cancel with ← → and Enter. Disk operations and password changes take effect separately. To reset an existing password, shut down and unmount the private writable whole-disk ext4 image. The reset unlocks the password and needs space for a sparse copy. All VMs sharing this disk see the change.
+
+The numeric paths below apply to `TERM=dumb ./hosted menu` compatibility mode.
 
 | Keys | Actions |
 |---|---|

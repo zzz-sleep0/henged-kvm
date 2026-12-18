@@ -161,10 +161,12 @@ static int update(const char *name, const struct profile *p, bool replace)
 			goto done;
 	}
 	if (!p) {
+		/* The last-start marker is independent of configuration edits. */
 		if (legacy)
 			rc = unlinkat(dir, name, 0);
 		else if (sub >= 0 && !unlinkat(sub, "config", 0))
 			rc = unlinkat(dir, name, AT_REMOVEDIR);
+		if (!rc) { char marker[128]; snprintf(marker,sizeof(marker),".boot-%s",name); unlinkat(dir,marker,0); }
 	} else if (exists == replace) {
 		char tmp[] = VMS ".save-XXXXXX";
 		if (lstat(p->disk, &st) || !S_ISREG(st.st_mode) || !st.st_size || !mkdtemp(tmp))

@@ -10,7 +10,7 @@ endif
 all: hosted
 
 MANAGER = image.c profile.c account.c rootfs.c hosted.c menu.c lifecycle.c console.c machine.c net.c virtio.c
-hosted: $(MANAGER) profile.h image.h manager.h lifecycle.h machine.h net.h virtio.h ../abi/hosted-virtio.h ../abi/hosted-io.h ../abi/hosted-uapi.h
+hosted: $(MANAGER) import.h navigation.h terminal.h profile.h image.h manager.h lifecycle.h machine.h net.h virtio.h ../abi/hosted-virtio.h ../abi/hosted-io.h ../abi/hosted-uapi.h
 	$(CC) $(CFLAGS) -std=gnu11 -Wall -Wextra -Werror $(MANAGER) $(LDFLAGS) $(LDLIBS) -o $@ -lcrypto
 
 check: hosted
@@ -23,6 +23,7 @@ check: hosted
 		python3 test-menu.py "$$t" "$(SLIRP)"
 	python3 test-console.py ./hosted
 	python3 test-account.py
+	python3 test-navigation.py
 	@set -e; t=$$(mktemp); trap 'rm -f "$$t"' EXIT; \
 		$(CC) $(CFLAGS) -std=gnu11 -Wall -Wextra -Werror test-machine.c image.c profile.c account.c rootfs.c machine.c net.c virtio.c $(LDFLAGS) $(LDLIBS) -o "$$t"; \
 		python3 test-image.py "$$t"; \
