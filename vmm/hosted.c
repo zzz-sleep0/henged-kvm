@@ -449,7 +449,7 @@ int hosted_action(const struct launch *options, const char *action, const struct
 		uint64_t size = info.st_size, base;
 		if (S_ISREG(info.st_mode) && image_offset(disk, &size, &base)) die(path);
 	}
-	if (start) background_start(&device_fd, preloaded, writable);
+	if (start) background_start(&device_fd, preloaded, writable || options->disk);
 	device_fd = open(device, ((run || prepare) ? O_RDWR : status ? O_RDONLY : O_WRONLY)
 			 | O_CLOEXEC | O_NONBLOCK);
 	if (device_fd < 0 && errno == ENOENT && (status || stop) && !strcmp(device, HIO_DEVICE)) {

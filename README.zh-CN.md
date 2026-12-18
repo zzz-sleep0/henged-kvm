@@ -31,6 +31,8 @@ Hosted Linux 可以在不依赖 EL2 的 Android ARM64 宿主上运行一个独�
 
 通过单一设备 `/dev/hkvm` 提供[管理 ioctl](abi/hosted-uapi.h) 和[设备帧](abi/hosted-io.h)。请配套更新 KO、Guest 和 VMM。
 
+运行 `hosted`，按 **4 → 7** 导入 raw 或 QCOW2 磁盘，**4 → 8** 配置 Linux 直接启动（配套内核、initramfs 和内核参数），**4 → 9** 直连磁盘路径。
+
 参见[使用 Ubuntu 原版 initramfs 启动](docs/EXTERNAL-INITRD.md)，了解命令行、验证镜像和已知限制。
 
 CI 产物 `hosted-vmm-arm64` 包含单个静态可执行文件。加载配套 KO 后可从 machine 目录直接运行

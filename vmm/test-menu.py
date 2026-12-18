@@ -89,6 +89,20 @@ with tempfile.TemporaryDirectory() as t:
     os.chdir(machine)
     Path('device').touch()
     Path('status').write_text(running)
+    custom = root / 'custom disk.img'
+    custom.write_bytes(bytes(4096))
+    boot = f'4\n9\n1\n{custom}\n4\n8\n2\n{custom}\n4\n8\n6\n{custom}\n4\n8\n7\nroot=/dev/vda1 rw\n'
+    preview = script(boot + '0\n').rsplit('Hosted Linux', 1)[1]
+    assert f'{custom} · 只读' in preview and f'内核  {custom}' in preview
+    assert f'启动  {custom}' in preview and '参数  root=/dev/vda1 rw' in preview
+    assert '原盘写入' not in script(f'4\n9\n2\n{custom}\n0\n0\n')
+    assert f'{custom} · 原盘写入' in script(f'4\n9\n2\n{custom}\n1\n0\n')
+    assert '要求磁盘 initramfs' in script('4\n8\n4\n0\n')
+    assert '启动  内置 /init' in script('4\n8\n5\n0\n')
+    assert '普通文件绝对路径' in script('4\n8\n6\nrelative\n0\n')
+    reset = script(boot + '9\n2\n0\n').rsplit('Hosted Linux', 1)[1]
+    assert str(custom) not in reset and 'root=/dev/vda1' not in reset
+    print('PASS Linux boot menu, custom paths, write confirmation and reset')
     for name in ('control', 'keys'):
         os.mkfifo(name)
     with open('control', 'r+b', buffering=0) as control, open('keys', 'r+b', buffering=0) as keys:

@@ -24,7 +24,8 @@
 struct menu {
 	struct launch next;
 	char server[HOSTED_DNS_SIZE];
-	bool bad_dns;
+	bool bad_dns, direct_rw;
+	char disk[4096], kernel[4096], initrd[4096], append[HKVM_APPEND_MAX];
 };
 
 struct view {
@@ -190,8 +191,14 @@ static void show_config(const struct menu *m)
 	printf("绑核  ");
 	pins(&o->cfg);
 	char selected[128];
-	if (selected_disk(selected) == 1) printf("\n磁盘  %s · 持久写入\n", selected);
+	if (o->disk) printf("\n磁盘  %s · %s\n", o->disk, m->direct_rw ? "原盘写入" : "只读");
+	else if (selected_disk(selected) == 1) printf("\n磁盘  %s · 持久写入\n", selected);
 	else printf("\n磁盘  %s\n", o->writable ? "ext4 持久写入" : "SquashFS 临时写入");
+	printf("内核  %s\n", o->kernel ? o->kernel : "配套 Hosted Image");
+	printf("启动  %s\n", !o->initrd ? "自动检测，缺省使用内置 /init" :
+		!strcmp(o->initrd, "auto") ? "要求磁盘 initramfs" :
+		!strcmp(o->initrd, "none") ? "内置 /init" : o->initrd);
+	if (o->append) printf("参数  %s\n", o->append);
 #ifdef HOSTED_SLIRP
 	if (m->bad_dns) puts("网络  net.dns 无效，请先设置");
 	else if (o->dns) printf("网络  DHCP  ·  DNS %s\n", o->dns);
@@ -204,6 +211,7 @@ static void show_config(const struct menu *m)
 static void defaults(struct menu *m)
 {
 	struct launch *o = &m->next;
+	o->disk = o->kernel = o->initrd = o->append = NULL;
 	o->cfg = (struct hkvm_config){ .ram_mib = HOSTED_DEFAULT_MIB };
 	topology(&o->cfg, NULL);
 	o->writable = access("persistent", F_OK) == 0;
@@ -556,12 +564,12 @@ out:
 	return result;
 }
 
-static void library_menu(void)
+static void library_menu(struct menu *m)
 {
 	char name[66], path[4096];
 	char *args[] = {"list", name, path};
 	if (disk_command(1,args)) return;
-	puts("1  导入副本    2  选为终端启动盘    3  回到默认盘    4  删除副本    0  返回");
+	puts("1  导入 raw / QCOW2 副本    2  选为终端启动盘    3  回到默认盘    4  删除副本    0  返回");
 	int n = choice("选择 › ");
 	if (n < 1 || n > 4) return;
 	if (n != 3 && !line("磁盘名称（英文、数字、点、横线或下划线）› ", name, sizeof(name))) return;
@@ -578,7 +586,88 @@ static void library_menu(void)
 		args[2] = "confirm";
 		break;
 	}
-	if (!disk_command(n==3 ? 1 : n==2 ? 2 : 3,args)) feedback("磁盘操作完成。");
+	if (disk_command(n==3 ? 1 : n==2 ? 2 : 3,args)) return;
+	if (n == 1 && confirm("将新副本设为终端启动盘？")) {
+		args[0] = "use";
+		if (disk_command(2,args)) return;
+		n = 2;
+	}
+	if (n == 2 || n == 3) m->next.disk = NULL;
+	feedback("磁盘操作完成。");
+}
+
+static bool boot_path(char path[4096])
+{
+	struct stat st;
+	if (!line("文件绝对路径（回车取消）› ", path, 4096) || !*path) return false;
+	if (*path != '/' || stat(path, &st) || !S_ISREG(st.st_mode) ||
+	    !st.st_size || access(path, R_OK)) {
+		puts("请输入可读、非空的普通文件绝对路径。");
+		return false;
+	}
+	return true;
+}
+
+static void linux_boot(struct menu *m)
+{
+	struct launch *o = &m->next;
+	char buf[4096];
+	title("Linux 直接启动");
+	show_config(m);
+	puts("\n1  配套内核      2  指定匹配的 Image\n"
+	     "3  自动检测      4  强制从磁盘读取 initramfs\n"
+	     "5  内置 /init    6  指定外部 initramfs\n"
+	     "7  追加内核参数  8  清空追加参数\n0  返回");
+	switch (choice("选择 › ")) {
+	case 1: o->kernel = NULL; break;
+	case 2:
+		puts("仅接受与当前运行包一致的 Hosted Image，启动时核对。");
+		if (!boot_path(buf)) return;
+		o->kernel = strcpy(m->kernel, buf);
+		break;
+	case 3: o->initrd = NULL; break;
+	case 4: o->initrd = "auto"; break;
+	case 5: o->initrd = "none"; break;
+	case 6:
+		puts("外部文件上限 128 MiB。请用 7 指定根设备。");
+		if (!boot_path(buf)) return;
+		o->initrd = strcpy(m->initrd, buf);
+		break;
+	case 7:
+		puts("例如 root=/dev/vda1 rw。自定义时需包含根设备，勿填写密码。");
+		if (!line("追加参数 › ", buf, sizeof(m->append)) || !*buf) return;
+		o->append = strcpy(m->append, buf);
+		break;
+	case 8: o->append = NULL; break;
+	default: return;
+	}
+	feedback("已更新本次菜单的 Linux 启动配置。");
+}
+
+static void disk_path(struct menu *m)
+{
+	char path[4096];
+	puts("1  直接使用只读文件\n2  直接读写原盘\n3  恢复磁盘库或默认盘\n0  返回");
+	int n = choice("选择 › ");
+	if (n == 3) { m->next.disk = NULL; return; }
+	if (n != 1 && n != 2) return;
+	puts("普通 QCOW2 请在 4 → 7 导入。直连支持 raw 和 Hosted 线性 QCOW2。");
+	if (!boot_path(path)) return;
+	int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW);
+	struct stat st;
+	uint64_t bytes, base;
+	if (fd < 0) { perror(path); return; }
+	if (fstat(fd, &st) || !S_ISREG(st.st_mode) ||
+	    (bytes = st.st_size, image_offset(fd, &bytes, &base))) {
+		close(fd);
+		puts("无法直接读取磁盘，请先导入副本。");
+		return;
+	}
+	close(fd);
+	if (n == 2 && !confirm("将直接修改原盘，请确认磁盘已卸载且没有其他使用者。")) return;
+	m->direct_rw = n == 2;
+	m->next.disk = strcpy(m->disk, path);
+	feedback("本次菜单将优先使用指定磁盘。");
 }
 
 static void devices(struct menu *m)
@@ -590,7 +679,7 @@ static void devices(struct menu *m)
 #ifdef HOSTED_SLIRP
 	puts("3  开启网络或修改 DNS\n4  关闭网卡");
 #endif
-	puts("5  扩容默认 ext4 盘\n6  默认盘备份管理\n7  磁盘库 · 导入、选择、删除\n0  返回");
+	puts("5  扩容默认 ext4 盘\n6  默认盘备份管理\n7  磁盘库 · raw / QCOW2 导入、选择、删除\n8  Linux 启动 · 内核、initramfs、参数\n9  指定磁盘路径 · 直连\n0  返回");
 	int choice_id = choice("选择 › ");
 	char selected[128];
 	if ((choice_id == 1 || choice_id == 2 || choice_id == 5 || choice_id == 6) &&
@@ -600,15 +689,18 @@ static void devices(struct menu *m)
 	}
 	switch (choice_id) {
 	case 0: case 10: return;
-	case 7: library_menu(); return;
+	case 7: library_menu(m); return;
+	case 8: linux_boot(m); return;
+	case 9: disk_path(m); return;
 	case 5: manage_disk(m->next.device, true); return;
 	case 6: manage_disk(m->next.device, false); return;
-	case 1: m->next.writable = false; break;
+	case 1: m->next.disk = NULL; m->next.writable = false; break;
 	case 2:
 		if (!ext4_available()) {
 			puts("需要已有的 ../rootfs.ext4 普通镜像。");
 			return;
 		}
+		m->next.disk = NULL;
 		m->next.writable = true;
 		break;
 #ifdef HOSTED_SLIRP
@@ -668,7 +760,14 @@ static int invoke(struct menu *m, const struct view *v, const char *action, cons
 		} else {
 			struct launch o = m->next;
 			o.input = "input";
-			if (!strcmp(action, "run")) o.disk = o.writable ? "../rootfs.ext4" : "../rootfs.squashfs";
+			char selected[128];
+			if (o.disk) o.writable = m->direct_rw;
+			else if (!strcmp(action, "run")) {
+				int which = selected_disk(selected);
+				if (which < 0) exit(1);
+				if (which) { o.disk = selected; o.writable = true; }
+				else o.disk = o.writable ? "../rootfs.ext4" : "../rootfs.squashfs";
+			}
 			exit(hosted_action(&o, action, v ? &v->s : NULL));
 		}
 		exit(0);
@@ -743,8 +842,8 @@ static void start(struct menu *m, const struct view *v)
 		return;
 	}
 	char selected[128];
-	int library = selected_disk(selected);
-	if (library < 0 || m->bad_dns || (!library && m->next.writable && !ext4_available())) {
+	int library = m->next.disk ? 0 : selected_disk(selected);
+	if (library < 0 || m->bad_dns || (!m->next.disk && !library && m->next.writable && !ext4_available())) {
 		puts("请在 4 中检查磁盘和网络。");
 		return;
 	}
@@ -760,7 +859,7 @@ static void start(struct menu *m, const struct view *v)
 		if (!v->loaded && (!confirm("手动加载 Hosted 内核模块？") ||
 		    invoke(m, NULL, "load", NULL))) return;
 		if (invoke(m, NULL, "owned", NULL)) return;
-	} else if (!library && access("checksums", F_OK) && !check_files(m)) return;
+	} else if (!library && !m->next.disk && access("checksums", F_OK) && !check_files(m)) return;
 	puts("正在校验并启动…");
 	if (invoke(m, NULL, module_install ? (library ? "start-library" : "start-loaded") : "start", NULL)) return;
 	if (n == 2) {
@@ -848,8 +947,10 @@ static void advanced(struct menu *m, const struct view *v)
 		puts("后端已准备，重新配置前请先释放。");
 		return;
 	}
+	char selected[128];
 	if (!online(&m->next.cfg, false) ||
-	    (n == 4 && (m->bad_dns || (m->next.writable && !ext4_available())))) {
+	    (n == 4 && (m->bad_dns || (!m->next.disk && !selected_disk(selected) &&
+	     m->next.writable && !ext4_available())))) {
 		puts("请检查 CPU、磁盘和网络配置。");
 		return;
 	}
@@ -878,7 +979,7 @@ int hosted_menu(const char *device)
 		show_state(&v);
 		putchar('\n');
 		show_config(&m);
-		puts("\n1  启动          2  进入串口\n3  CPU 与内存    4  磁盘与网络\n5  状态与日志    6  发送一行\n7  校验运行包    8  电源操作\n9  高级与帮助    0  退出菜单");
+		puts("\n1  启动          2  进入串口\n3  CPU 与内存    4  磁盘与网络 · Linux 启动\n5  状态与日志    6  发送一行\n7  校验运行包    8  电源操作\n9  高级与帮助    0  退出菜单");
 		putchar('\n');
 		if (notice) {
 			puts(notice);

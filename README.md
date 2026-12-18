@@ -31,6 +31,8 @@ On an Android ARM64 test device, Arch Linux ARM booted to a systemd login on `hv
 
 A single device `/dev/hkvm` provides [management ioctls](abi/hosted-uapi.h) and [device frames](abi/hosted-io.h). Update the KO, guest and VMM together.
 
+In the `hosted` terminal menu, use **4 → 7** to import raw or QCOW2 disks, **4 → 8** for Linux direct boot (paired Image, initramfs and kernel arguments), and **4 → 9** for a direct disk path.
+
 See [Booting with an external Ubuntu initramfs](docs/EXTERNAL-INITRD.md) for the CLI, tested image and limitations (Chinese).
 
 The CI artifact `hosted-vmm-arm64` includes one static executable. With the matching module loaded, run this from the machine directory.
