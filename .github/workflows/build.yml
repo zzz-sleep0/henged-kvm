@@ -348,6 +348,9 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           pattern: hosted-machine-*
@@ -372,5 +375,5 @@ jobs:
             cp "$dir/SHA256SUMS" "assets/$name.tar.gz.sha256"
           done
           gh release create "$TAG" --verify-tag --title "Hosted Linux $TAG" \
-            --notes "Install Hosted-Linux.zip with KernelSU and load the backend manually in WebUI. For CLI archives choose android14-6.1 or android15-6.6 by host uname -r. Each archive includes the VMM, guest firmware and matching module. Supply a trusted rootfs.squashfs separately. Trusted EL1 guests only. 6.6 has offline validation only. [English](https://github.com/$GH_REPO/blob/$TAG/README.md) · [简体中文](https://github.com/$GH_REPO/blob/$TAG/README.zh-CN.md)" \
+            --notes-file "docs/releases/$TAG.md" \
             assets/*
