@@ -8,11 +8,12 @@ endif
 .PHONY: all check hosted
 all: hosted
 
-MANAGER = hosted.c menu.c lifecycle.c console.c machine.c net.c virtio.c
-hosted: $(MANAGER) manager.h lifecycle.h machine.h net.h virtio.h ../abi/hosted-virtio.h ../abi/hosted-io.h ../abi/hosted-uapi.h
+MANAGER = image.c hosted.c menu.c lifecycle.c console.c machine.c net.c virtio.c
+hosted: $(MANAGER) image.h manager.h lifecycle.h machine.h net.h virtio.h ../abi/hosted-virtio.h ../abi/hosted-io.h ../abi/hosted-uapi.h
 	$(CC) $(CFLAGS) -std=gnu11 -Wall -Wextra -Werror $(MANAGER) $(LDFLAGS) $(LDLIBS) -o $@ -lcrypto
 
 check: hosted
+	python3 test-image.py
 	@set -e; t=$$(mktemp); trap 'rm -f "$$t"' EXIT; \
 		$(CC) $(CFLAGS) -std=gnu11 -Wall -Wextra -Werror test-virtio.c net.c -Wl,--wrap=ioctl,--wrap=fdatasync,--wrap=fallocate $(LDFLAGS) $(LDLIBS) -o "$$t"; \
 		"$$t"
@@ -22,7 +23,7 @@ check: hosted
 		python3 test-menu.py "$$t" "$(SLIRP)"
 	python3 test-console.py ./hosted
 	@set -e; t=$$(mktemp); trap 'rm -f "$$t"' EXIT; \
-		$(CC) $(CFLAGS) -std=gnu11 -Wall -Wextra -Werror test-machine.c machine.c net.c virtio.c $(LDFLAGS) $(LDLIBS) -o "$$t"; \
+		$(CC) $(CFLAGS) -std=gnu11 -Wall -Wextra -Werror test-machine.c image.c machine.c net.c virtio.c $(LDFLAGS) $(LDLIBS) -o "$$t"; \
 		"$$t"
 ifeq ($(SLIRP),1)
 	@set -e; t=$$(mktemp); trap 'rm -f "$$t"' EXIT; \

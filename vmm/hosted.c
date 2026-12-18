@@ -18,6 +18,7 @@
 #include "../abi/hosted-uapi.h"
 #include "../abi/hosted-io.h"
 #include "machine.h"
+#include "image.h"
 #include "lifecycle.h"
 #include "manager.h"
 
@@ -197,6 +198,7 @@ void hosted_usage(void)
 	puts("hosted [menu]   Interactive manager / 中文菜单 (from machine/)\n"
 	     "hosted start [--cpus N] [--pin LIST] [--memory MiB] [--dns IPv4] (from machine/)\n"
 	     "hosted start-loaded [start options]  Use an already loaded backend\n"
+	     "hosted disk list | import NAME PATH | use NAME | default | delete NAME confirm\n"
 	     "hosted disk-grow | disk-backup  Interactive disk tools\n"
 	     "hosted verify | log | send [LINE]\n"
 	     "hosted run --firmware INPUT --disk IMAGE [--writable] [--dns IPv4]\n"
@@ -248,6 +250,12 @@ int main(int argc, char **argv)
 			die("Open Hosted Linux WebUI once to initialize the data directory");
 	}
 
+	if (argc >= 2 && !strcmp(argv[1], "disk")) {
+		if (argc == 2) { hosted_usage(); return 0; }
+		if (argc == 5 && !strcmp(argv[2], "import") && argv[4][0] != '/')
+			fail("Use an absolute source path", NULL);
+		return disk_command(argc-2, argv+2);
+	}
 	if (argc == 1) {
 		if (isatty(STDIN_FILENO))
 			return hosted_menu(device);
@@ -333,12 +341,19 @@ int hosted_action(const struct launch *options, const char *action, const struct
 {
 	struct hkvm_config cfg = options->cfg;
 	const char *device = options->device, *dns = options->dns;
-	bool preloaded = !strcmp(action, "start-loaded");
+	bool library = !strcmp(action, "start-library");
+	bool preloaded = library || !strcmp(action, "start-loaded");
 	bool start = preloaded || !strcmp(action, "start"), run = start || !strcmp(action, "run");
 	bool prepare = !strcmp(action, "prepare"), status = !strcmp(action, "status");
 	bool stop = !strcmp(action, "stop"), writable = options->writable;
 	const char *input = start ? "input" : options->input;
 	const char *path = start ? (writable ? "../rootfs.ext4" : "../rootfs.squashfs") : options->disk;
+	char selected[128];
+	if (library || (start && !preloaded)) {
+		int which = selected_disk(selected);
+		if (which < 0 || (library && !which)) fail("Invalid selected disk", NULL);
+		if (which) { path = selected; writable = true; }
+	}
 	struct snapshot s;
 	int disk = -1;
 
@@ -364,6 +379,10 @@ int hosted_action(const struct launch *options, const char *action, const struct
 		}
 		if (flock(disk, (writable ? LOCK_EX : LOCK_SH) | LOCK_NB))
 			die("Disk image is busy");
+		struct stat info;
+		if (fstat(disk, &info)) die(path);
+		uint64_t size = info.st_size, base;
+		if (S_ISREG(info.st_mode) && image_offset(disk, &size, &base)) die(path);
 	}
 	if (start) background_start(&device_fd, preloaded, writable);
 	device_fd = open(device, ((run || prepare) ? O_RDWR : status ? O_RDONLY : O_WRONLY)

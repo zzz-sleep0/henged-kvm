@@ -109,3 +109,18 @@ Guest 使用 virtio-net 的 RX 和 TX 队列。VMM 直接在队列和 libslirp �
 关机后将镜像放到 Android 的 `/data/local/tmp/hl/rootfs.ext4`，权限设为 0600。在 hl 目录执行 `touch machine/persistent` 启用，然后在 machine 目录运行 `./hosted start`。启动后用 `findmnt /` 确认根盘是可写的 ext4。可写镜像不加入静态 checksums。保留原有 rootfs.squashfs，关机后移除 persistent 标记即可切回只读盘，ext4 文件仍保留。仅在 Guest 关机且 VMM 退出后复制或检查可写镜像。
 
 直接启动 VMM 时执行 `./hosted run --firmware input --writable --disk /path/to/rootfs.ext4`。
+
+### 终端磁盘库
+
+在模块的 `/data/adb/hosted/machine` 目录运行。进入菜单 **4 → 7**，按提示输入副本名称和源文件的绝对路径。也可使用以下命令。
+
+```sh
+./hosted disk import arch /sdcard/Download/arch.qcow2
+./hosted disk list
+./hosted disk use arch
+./hosted
+```
+
+使用主菜单 1 启动。磁盘库选择跨终端会话保存，WebUI 继续使用原配置。关机后运行 `./hosted disk default` 恢复默认盘，`./hosted disk delete arch confirm` 永久删除未选中的私有副本。默认盘的扩容和备份不作用于磁盘库。
+
+源文件须为可信、离线的 ARM64 Linux 整盘 ext4，支持 raw 和独立、未压缩、无加密、无内部快照的普通 QCOW2 v2/v3，虚拟容量上限 128 GiB。不支持分区表、后备链或扩展 L2。导入至 `../disks/`，同名拒绝覆盖。QCOW2 副本重排为 64 KiB 簇的 v3 镜像，映射固定，宿主稀疏文件按写入分配空间。外部工具重排过的副本需重新导入。原始镜像和默认盘保持独立。

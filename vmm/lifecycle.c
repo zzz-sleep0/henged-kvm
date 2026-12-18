@@ -176,7 +176,7 @@ void background_start(int *device, int preloaded, int writable)
 	lock = local_file("pid", O_RDWR | O_CREAT);
 	if (flock(lock, LOCK_EX | LOCK_NB)) error_exit("Instance busy");
 	if (!preloaded && !access("/sys/module/hosted_guest", F_OK)) reject("Backend already loaded");
-	manifest(false, preloaded && writable);
+	manifest(false, writable && !access("SHA256SUMS", R_OK));
 	if (mkfifo("keys", 0600) && errno != EEXIST) error_exit("keys");
 	keys = local_file("keys", O_RDWR | O_NONBLOCK);
 	if (fstat(keys, &st) || !S_ISFIFO(st.st_mode) || st.st_uid || fchmod(keys, 0600))

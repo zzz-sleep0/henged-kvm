@@ -14,6 +14,7 @@
 #include "../abi/hosted-memory.h"
 #include "manager.h"
 #include "machine.h"
+#include "image.h"
 #include "lifecycle.h"
 #include "net.h"
 
@@ -188,7 +189,9 @@ static void show_config(const struct menu *m)
 	printf("下次  %u vCPU  ·  %u MiB\n", o->cfg.count, o->cfg.ram_mib);
 	printf("绑核  ");
 	pins(&o->cfg);
-	printf("\n磁盘  %s\n", o->writable ? "ext4 持久写入" : "SquashFS 临时写入");
+	char selected[128];
+	if (selected_disk(selected) == 1) printf("\n磁盘  %s · 持久写入\n", selected);
+	else printf("\n磁盘  %s\n", o->writable ? "ext4 持久写入" : "SquashFS 临时写入");
 #ifdef HOSTED_SLIRP
 	if (m->bad_dns) puts("网络  net.dns 无效，请先设置");
 	else if (o->dns) printf("网络  DHCP  ·  DNS %s\n", o->dns);
@@ -553,6 +556,31 @@ out:
 	return result;
 }
 
+static void library_menu(void)
+{
+	char name[66], path[4096];
+	char *args[] = {"list", name, path};
+	if (disk_command(1,args)) return;
+	puts("1  导入副本    2  选为终端启动盘    3  回到默认盘    4  删除副本    0  返回");
+	int n = choice("选择 › ");
+	if (n < 1 || n > 4) return;
+	if (n != 3 && !line("磁盘名称（英文、数字、点、横线或下划线）› ", name, sizeof(name))) return;
+	switch (n) {
+	case 1:
+		if (!line("源镜像绝对路径 › ", path, sizeof(path)) || path[0] != '/') return;
+		args[0] = "import";
+		break;
+	case 2: args[0] = "use"; break;
+	case 3: args[0] = "default"; break;
+	case 4:
+		if (!confirm("永久删除此副本？已选中的启动盘不能删除。")) return;
+		args[0] = "delete";
+		args[2] = "confirm";
+		break;
+	}
+	if (!disk_command(n==3 ? 1 : n==2 ? 2 : 3,args)) feedback("磁盘操作完成。");
+}
+
 static void devices(struct menu *m)
 {
 	title("磁盘与网络");
@@ -562,9 +590,17 @@ static void devices(struct menu *m)
 #ifdef HOSTED_SLIRP
 	puts("3  开启网络或修改 DNS\n4  关闭网卡");
 #endif
-	puts("5  离线扩容持久盘\n6  磁盘备份管理\n0  返回");
-	switch (choice("选择 › ")) {
+	puts("5  扩容默认 ext4 盘\n6  默认盘备份管理\n7  磁盘库 · 导入、选择、删除\n0  返回");
+	int choice_id = choice("选择 › ");
+	char selected[128];
+	if ((choice_id == 1 || choice_id == 2 || choice_id == 5 || choice_id == 6) &&
+	    selected_disk(selected)) {
+		puts("请先在磁盘库中选 3 返回默认盘，再操作默认镜像。");
+		return;
+	}
+	switch (choice_id) {
 	case 0: case 10: return;
+	case 7: library_menu(); return;
 	case 5: manage_disk(m->next.device, true); return;
 	case 6: manage_disk(m->next.device, false); return;
 	case 1: m->next.writable = false; break;
@@ -706,7 +742,9 @@ static void start(struct menu *m, const struct view *v)
 		puts("有 CPU 未在线，请在 3 中重新选择。");
 		return;
 	}
-	if (m->bad_dns || (m->next.writable && !ext4_available())) {
+	char selected[128];
+	int library = selected_disk(selected);
+	if (library < 0 || m->bad_dns || (!library && m->next.writable && !ext4_available())) {
 		puts("请在 4 中检查磁盘和网络。");
 		return;
 	}
@@ -722,9 +760,9 @@ static void start(struct menu *m, const struct view *v)
 		if (!v->loaded && (!confirm("手动加载 Hosted 内核模块？") ||
 		    invoke(m, NULL, "load", NULL))) return;
 		if (invoke(m, NULL, "owned", NULL)) return;
-	} else if (access("checksums", F_OK) && !check_files(m)) return;
+	} else if (!library && access("checksums", F_OK) && !check_files(m)) return;
 	puts("正在校验并启动…");
-	if (invoke(m, NULL, module_install ? "start-loaded" : "start", NULL)) return;
+	if (invoke(m, NULL, module_install ? (library ? "start-library" : "start-loaded") : "start", NULL)) return;
 	if (n == 2) {
 		struct view live = inspect(m->next.device);
 		serial(m, &live, false);

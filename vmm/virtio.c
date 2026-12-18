@@ -256,7 +256,7 @@ static int disk_range(struct vio_bus *bus, const struct chain *c,
 	if (trim || range.flags) {
 		int rc;
 		do {
-			rc = fallocate(bus->disk, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, off, len);
+			rc = fallocate(bus->disk, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, bus->data_offset + off, len);
 		} while (rc && errno == EINTR);
 		if (!rc)
 			return VIRTIO_BLK_S_OK;
@@ -268,7 +268,7 @@ static int disk_range(struct vio_bus *bus, const struct chain *c,
 	memset(data, 0, SEGMENT_BYTES);
 	while (len) {
 		size_t n = len > SEGMENT_BYTES ? SEGMENT_BYTES : len;
-		if (disk_transfer(bus->disk, true, data, n, off))
+		if (disk_transfer(bus->disk, true, data, n, bus->data_offset + off))
 			return VIRTIO_BLK_S_IOERR;
 		off += n;
 		len -= n;
@@ -342,7 +342,7 @@ static int disk_request(struct vio_bus *bus, const struct chain *c)
 			return -1;
 		if (n > bus->bytes - off)
 			n = bus->bytes - off;
-		if (disk_transfer(bus->disk, out, data, n, off)) {
+		if (disk_transfer(bus->disk, out, data, n, bus->data_offset + off)) {
 			status = VIRTIO_BLK_S_IOERR;
 			break;
 		}

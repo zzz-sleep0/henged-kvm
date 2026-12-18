@@ -32,7 +32,7 @@ struct vio_bus {
 	struct hvi_state state[HVI_SLOTS];
 	int kick[HVI_SLOTS];
 	struct network *net;
-	uint64_t bytes;
+	uint64_t bytes, data_offset;
 	/* Session totals survive the driver's reset during shutdown. */
 	uint64_t completed[HVI_SLOTS][HVI_QUEUES];
 	uint64_t discards, zeroes;

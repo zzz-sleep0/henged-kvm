@@ -10,6 +10,7 @@
 
 #include "../abi/hosted-io.h"
 #include "machine.h"
+#include "image.h"
 #include "net.h"
 #include "virtio.h"
 
@@ -75,6 +76,7 @@ static int run(struct vio_bus *bus, int fd, int disk, unsigned long long sequenc
 		return -1;
 	}
 	bus->bytes = st.st_size;
+	if (image_offset(disk, &bus->bytes, &bus->data_offset)) return -1;
 	if (vio_attach(bus))
 		return -1;
 	for (unsigned i = 0; i < HVI_SLOTS; i++)
