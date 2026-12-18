@@ -9,7 +9,7 @@
     cd /data/local/tmp/hl/machine
     ./hosted
 
-交互终端中直接运行会打开中文菜单，也可以用 `./hosted menu`。数字加回车即可操作，不依赖方向键或组合键。直接回车刷新首页。选择 0 退出菜单，已启动的后台虚拟机继续运行。在非终端环境中无参数运行只显示帮助。
+交互终端中直接运行会打开中文菜单，也可以用 `./hosted menu`。数字加回车即可操作，不依赖方向键或组合键。关机时先选 **1 默认虚拟机**、**2 打开虚拟机**、**3 新建虚拟机** 或 **4 删除配置**。已有客体运行时直接进入控制菜单。直接回车刷新首页。选择 0 退出菜单，已启动的后台虚拟机继续运行。在非终端环境中无参数运行只显示帮助。
 
 | 按键 | 功能 |
 |---|---|
@@ -17,7 +17,8 @@
 | 2 | 连接 hvc0，单独输入 `.exit` 返回菜单 |
 | 3 | 核数、绑核、内存、网络和 Linux 直接启动设置 |
 | 4 | 切换临时或持久盘，导入、创建、管理和导出磁盘 |
-| 5 | 创建、选择、保存、删除虚拟机配置或恢复默认设置 |
+| 5 | 保存当前配置，默认配置可另存为命名虚拟机 |
+| 7 | 返回虚拟机列表 |
 | 6 | 查看状态与日志，校验运行包，进入高级操作和帮助 |
 
 ### Linux 直接启动
@@ -32,6 +33,8 @@
 | 4 → 9 → 1 / 2 / 3 | 只读直连、确认后直接写原盘、取消直连。支持 raw 和 Hosted 导入后的线性 QCOW2。 |
 
 直连路径在本次菜单内优先于磁盘库。选择库中的启动盘会取消直连。退出后保留磁盘库的选择，未保存的启动参数随本次菜单结束而清除。通过 1 查看启动预览。详见[原版 initramfs 与磁盘布局](../docs/EXTERNAL-INITRD.md)。
+
+**4 → 4** 建盘时选 **1** 可重设已有用户密码（包括解除 root 密码锁定）或创建普通用户，选 **2** 保持原账户。只在本机隐藏提示下输入密码，仅修改新盘，发行版登录策略仍然有效。
 
 关机并确认镜像未挂载后，选 **4 → 5** 输入目标总容量（整数 GiB）。稀疏扩容需要容纳数据副本和文件系统元数据，后续写入也会消耗宿主空间。**4 → 6** 可查看实占及管理唯一备份 `../rootfs.ext4.bak`。扩容成功或手动备份成功会替换旧备份。恢复会丢弃备份后的修改。启动验证后，关机并选 **4 → 6 → 3** 可删除备份。
 
@@ -59,7 +62,7 @@ reset 异步接受，在同一 VMM 内重新加载内存。stop 终止 Guest 并
 
 ## 从源代码构建
 
-在 ARM64 Linux 上执行 make -B -C vmm LDFLAGS=-static check。按 docs/LOCAL-KO-BUILD.md 为当前补丁集的 GitHub Actions Guest 生成配套 KO。验证固件摘要后，依次拼接 Image、System.map 和 guest.dtb 生成 input。后台启动使用 root 私有的 /data/local/tmp/hl/machine 目录和上级的 rootfs.squashfs。machine 下放 hosted、input、hosted_guest.ko、kernel 和 checksums。kernel 记录配套 KMI 或宿主完整的 uname -r，checksums 覆盖前四个文件及 ../rootfs.squashfs。安装 libssl-dev、libext2fs-dev 和 comerr-dev 以编译 SHA-256 校验和磁盘启动支持。确保 hosted 可执行。
+在 ARM64 Linux 上执行 make -B -C vmm LDFLAGS=-static check。按 docs/LOCAL-KO-BUILD.md 为当前补丁集的 GitHub Actions Guest 生成配套 KO。验证固件摘要后，依次拼接 Image、System.map 和 guest.dtb 生成 input。后台启动使用 root 私有的 /data/local/tmp/hl/machine 目录和上级的 rootfs.squashfs。machine 下放 hosted、input、hosted_guest.ko、kernel 和 checksums。kernel 记录配套 KMI 或宿主完整的 uname -r，checksums 覆盖前四个文件及 ../rootfs.squashfs。安装 libcrypt-dev、libssl-dev、libext2fs-dev 和 comerr-dev 以编译 SHA-256 校验和磁盘启动支持。确保 hosted 可执行。
 
 加载配套 KO 后可直接执行 `./hosted run --firmware input --disk ../rootfs.squashfs --cpus 3 --pin 6,2,4`。标准输入输出连接 hvc0。用 `./hosted --help` 查看命令。默认 512 MiB、8 核、只读盘、无网卡。
 
@@ -131,10 +134,10 @@ Guest 使用 virtio-net 的 RX 和 TX 队列。VMM 直接在队列和 libslirp �
 ```
 
 - **4 → 3** 从任意可读的绝对路径复制普通文件到 `../disks/`。整盘 raw ext4 使用持久写入，SquashFS 使用只读底盘和临时写入层。拒绝新导入 QCOW2。旧版 Hosted 线性副本仍可使用和导出。
-- **4 → 4** 把 tar、tar.gz、tar.xz、tar.zst 或 tar.bz2 解包到私有临时目录，用宿主的 `mke2fs -d` 创建稀疏 ext4。容量为 64–131072 MiB。需要同时容纳解包文件和镜像实占空间。压缩包顶层应直接包含 etc、usr 等目录。不会替你设置登录账户、修改 fstab 或安装 init。
+- **4 → 4** 把 tar、tar.gz、tar.xz、tar.zst 或 tar.bz2 解包到私有临时目录，用宿主的 `mke2fs -d` 创建稀疏 ext4。容量为 64–131072 MiB。需要同时容纳解包文件和镜像实占空间。压缩包顶层应直接包含 etc、usr 等目录。账户设置要求标准 passwd 和 shadow 文件。新用户拥有独立主目录，使用 /bin/sh。不会修改 fstab 或安装 init。
 - **4 → 8** 从磁盘名、绝对路径或当前盘导出未压缩的 tar。只导出根文件系统，不含独立分区、RAM 写入层、虚拟机配置及磁盘布局。支持 ext4、SquashFS 和旧版线性盘中的单一 Linux 根分区。请先正常关机，需要回放日志的 ext4 会被拒绝。保留常规权限、数字属主、软硬链接，暂不迁移扩展属性（含文件 capabilities）、ACL 和套接字。请保留原盘备份。
-- **5 → 1** 将当前磁盘路径、读写模式、CPU、绑核、内存、DNS、外置内核和 initramfs 路径及启动参数保存到 `../vms/`。先用 **4 → 7** 选盘，再用 **3** 和 **4** 配置。外置内核仍须和配套 Hosted Image 逐字节一致，普通发行版内核无法使用。
-- **5 → 2** 选择已保存的虚拟机，再用 **1** 启动。修改后用 **5 → 3** 显式保存，下次进入菜单重新选择。**5 → 4** 仅删除配置。**5 → 5** 返回默认设置。一次只能运行一台，串口与电源操作作用于实际运行中的实例。多份配置若引用同一磁盘会共享写入，独立系统请分别导入。
+- **5** 将当前磁盘路径、读写模式、CPU、绑核、内存、DNS、外置内核和 initramfs 路径及启动参数保存到 `../vms/<名称>/config`。先用 **4 → 7** 选盘，再用 **3** 和 **4** 配置。外置内核仍须和配套 Hosted Image 逐字节一致，普通发行版内核无法使用。
+- 首页 **2** 打开已保存的虚拟机。旧版平铺配置在首次保存时迁入同名目录。命名虚拟机选盘不改变默认配置的 `../disks/.selected`。按 **7** 返回列表，未保存修改会丢失。列表 **4** 仅删除配置。一次只能运行一台，串口与电源操作作用于实际运行中的实例。多份配置若引用同一磁盘会共享写入，独立系统请分别导入。
 
 ```sh
 ./hosted disk list

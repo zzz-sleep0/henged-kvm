@@ -21,7 +21,9 @@ running = ('state=running op=linux-boot rc=-115 hosted_uapi=1 seq=17 vm=ready '
            'vcpu=running cpus=2 pin=1,0 ram_mib=640 calls=135 running_mask=0x3\n')
 
 
-def script(keys):
+def script(keys, picker=False):
+    if not picker and 'state=running' not in Path('status').read_text():
+        keys = '1\n' + keys
     r = subprocess.run(command, input=keys, capture_output=True, text=True, timeout=5)
     assert r.returncode == 0 and '已退出菜单' in r.stdout, r
     return r.stdout + r.stderr
@@ -105,19 +107,36 @@ with tempfile.TemporaryDirectory() as t:
     assert '要求磁盘 initramfs' in script('3\n6\n4\n0\n')
     assert '启动  内置 /init' in script('3\n6\n5\n0\n')
     assert '普通文件绝对路径' in script('3\n6\n6\nrelative\n0\n')
-    create = '5\n1\nalpha\n1\n'
-    select_vm = '5\n2\nalpha\n'
+    create = '5\nalpha\n1\n'
+    select_vm = '7\n1\n2\nalpha\n'
     assert '已选择虚拟机' in script(boot + create + '0\n')
     assert '保存失败' in script(boot + create + '0\n')
+    folder = root / 'vms' / 'alpha'
+    cfg = folder / 'config'
+    legacy = cfg.read_bytes()
+    cfg.unlink()
+    folder.rmdir()
+    folder.write_bytes(legacy)
     restored = script(select_vm + '0\n').rsplit('Hosted Linux', 1)[1]
     assert f'内核  {custom}' in restored and f'启动  {custom}' in restored
     assert '参数  root=/dev/vda1 rw' in restored
-    script(select_vm + '3\n3\n768\n5\n3\n1\n0\n')
+    script(select_vm + '3\n3\n768\n5\n1\n0\n')
+    assert cfg.is_file()
     assert '768 MiB' in script(select_vm + '0\n')
-    script('5\n4\nalpha\n1\n0\n')
+    lib = root / 'disks'
+    data = bytearray(65536)
+    data[1080:1082] = b'\x53\xef'
+    (lib / 'other').write_bytes(data)
+    (lib / 'primary').write_bytes(data)
+    (lib / '.selected').write_text('primary')
+    script('3\nbeta\n1\n4\n7\n1\nother\n5\n1\n0\n', picker=True)
+    assert (lib / '.selected').read_text() == 'primary'
+    assert '../disks/other' in script('2\nbeta\n0\n', picker=True)
+    (lib / '.selected').unlink()
+    script('7\n1\n4\nalpha\n1\n0\n')
     assert custom.exists() and '无法读取虚拟机' in script(select_vm + '0\n')
     print('PASS create/select/update/delete VM profiles across sessions')
-    reset = script(boot + '5\n5\n0\n').rsplit('Hosted Linux', 1)[1]
+    reset = script(boot + '7\n1\n1\n0\n').rsplit('Hosted Linux', 1)[1]
     assert str(custom) not in reset and 'root=/dev/vda1' not in reset
     print('PASS Linux boot menu, custom paths, write confirmation and reset')
     Path('status').write_text(running)
@@ -195,7 +214,7 @@ with tempfile.TemporaryDirectory() as t:
     assert not Path('persistent').exists()
     Path('persistent').touch()
     Path('net.dns').write_text('1.1.1.1\n')
-    output = script('4\n1\n3\n4\n8.8.8.8\n3\n4\nbad\n3\n5\n5\n5\n0\n') if network else script('4\n1\n5\n5\n0\n')
+    output = script('4\n1\n3\n4\n8.8.8.8\n3\n4\nbad\n3\n5\n7\n1\n1\n0\n') if network else script('4\n1\n7\n1\n1\n0\n')
     assert 'SquashFS 临时写入' in output and 'ext4 持久写入' in output.rsplit('Hosted Linux', 1)[1]
     assert ext4.read_bytes() == b'Z'*512 and Path('persistent').exists()
     assert Path('net.dns').read_text() == '1.1.1.1\n'

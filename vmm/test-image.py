@@ -106,6 +106,10 @@ with tempfile.TemporaryDirectory() as root:
                 member.mode = 0o555
             return member
         f.add(tree, arcname='.', filter=root_mode)
+    with archive.open('rb') as locked:
+        fcntl.flock(locked, fcntl.LOCK_EX)
+        disk('rootfs', 'busy', archive, '64', ok=False)
+        assert not (root / 'disks/busy').exists()
     disk('rootfs', 'os', archive, '63', ok=False)
     disk('rootfs', 'os', archive, '64')
     disk('rootfs', 'os', archive, '64', ok=False)

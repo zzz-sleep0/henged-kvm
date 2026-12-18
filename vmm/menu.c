@@ -189,7 +189,8 @@ static void pins(const struct hkvm_config *cfg)
 static void config_summary(const struct menu *m, bool details)
 {
 	const struct launch *o = &m->next;
-	if (*m->vm) printf("虚拟机  %s（下次启动）\n",m->vm);
+	if (!*m->vm) puts("虚拟机  默认配置");
+	else printf("虚拟机  %s（下次启动）\n",m->vm);
 	printf("下次  %u vCPU  ·  %u MiB\n", o->cfg.count, o->cfg.ram_mib);
 	printf("绑核  ");
 	pins(&o->cfg);
@@ -604,6 +605,21 @@ out:
 	return result;
 }
 
+static void vm_disk(struct menu *m, const char *name)
+{
+	if (name) {
+		char *args[] = { "validate", (char *)name };
+		if (disk_command(2, args)) return;
+		snprintf(m->disk, sizeof(m->disk), "../disks/%s", name);
+		m->direct_rw = !squash_disk(m->disk);
+	} else {
+		strcpy(m->disk, m->next.writable ? "../rootfs.ext4" : "../rootfs.squashfs");
+		m->direct_rw = m->next.writable;
+	}
+	m->next.disk = m->disk;
+	feedback("仅更改当前虚拟机的启动盘，按 5 保存。");
+}
+
 static void library_action(struct menu *m, int n)
 {
 	char name[66], path[4096];
@@ -636,13 +652,18 @@ static void library_action(struct menu *m, int n)
 	}
 	if (n != 3 && !line("磁盘名称（英文、数字、点、横线或下划线）› ", name, sizeof(name)))
 		return;
+	if (*m->vm && (n == 2 || n == 3)) { vm_disk(m, n == 2 ? name : NULL); return; }
 	switch (n) {
 	case 5:
 		puts("仅使用可信 ARM64 rootfs，需预留解包及磁盘空间。");
 		if (!line("rootfs tar 压缩包绝对路径 › ", path, sizeof(path)) || path[0] != '/' ||
 		    !line("稀疏 ext4 容量 MiB（64–131072）› ", size, sizeof(size)))
 			return;
-		args[0] = "rootfs";
+		puts("解包后输入账户。已有用户将解除密码锁定。");
+		puts("1  添加用户或重设密码    2  保持原账户    0  取消");
+		int account = choice("选择 › ");
+		if (account != 1 && account != 2) return;
+		args[0] = account == 1 ? "rootfs-account" : "rootfs";
 		break;
 	case 1:
 		if (!line("源镜像绝对路径 › ", path, sizeof(path)) || path[0] != '/')
@@ -664,7 +685,8 @@ static void library_action(struct menu *m, int n)
 	}
 	if (disk_command(n == 5 ? 4 : n == 3 ? 1 : n == 2 ? 2 : 3, args))
 		return;
-	if ((n == 1 || n == 5) && confirm("将新副本设为终端启动盘？")) {
+	if ((n == 1 || n == 5) && confirm("将新副本设为当前启动盘？")) {
+		if (*m->vm) { vm_disk(m, name); return; }
 		args[0] = "use";
 		if (disk_command(2, args))
 			return;
@@ -728,7 +750,11 @@ static void disk_path(struct menu *m)
 	char path[4096];
 	puts("1  直接使用只读文件\n2  直接读写原盘\n3  恢复磁盘库或默认盘\n0  返回");
 	int n = choice("选择 › ");
-	if (n == 3) { m->next.disk = NULL; return; }
+	if (n == 3) {
+		if (*m->vm) vm_disk(m, NULL);
+		else m->next.disk = NULL;
+		return;
+	}
 	if (n != 1 && n != 2) return;
 	puts("直连支持 raw、SquashFS 和旧版 Hosted 线性盘。");
 	if (!boot_path(path)) return;
@@ -768,7 +794,7 @@ static void disks(struct menu *m)
 	case 4: library_action(m, 5); return;
 	case 5: case 6: {
 		char selected[128];
-		if (selected_disk(selected) || (m->next.disk && strcmp(m->next.disk,"../rootfs.ext4"))) {
+		if (m->next.disk ? strcmp(m->next.disk, ROOT_DISK) : selected_disk(selected)) {
 			puts("扩容和备份仅适用于默认持久盘，请先切回默认盘。");
 			return;
 		}
@@ -788,6 +814,7 @@ static void disks(struct menu *m)
 			return;
 		}
 		char selected[128];
+		if (*m->vm) { m->next.writable = n == 2; vm_disk(m, NULL); return; }
 		if (selected_disk(selected)) {
 			if (!confirm("取消磁盘库选盘并切换到默认盘？副本将保留。")) return;
 			char *args[] = { "default" };
@@ -995,7 +1022,7 @@ static void advanced(struct menu *m, const struct view *v)
 	int n = choice("选择 › ");
 	if (n == 1) {
 		hosted_usage();
-		puts("\n串口中单独输入 .exit 返回菜单。\n用 5 → 3 保存已选虚拟机的设置。\n修改设备不会热插拔，需关机后再启动。");
+		puts("\n串口中单独输入 .exit 返回菜单。\n用 5 保存已选虚拟机的设置。\n修改设备不会热插拔，需关机后再启动。");
 		return;
 	}
 	if (n < 2 || n > 4) return;
@@ -1080,65 +1107,48 @@ static int load_vm(struct menu *m, const char *name)
 	return 0;
 }
 
-static void vm_menu(struct menu *m)
+static bool vm_menu(struct menu *m, bool picker)
 {
-	title("虚拟机管理");
-	if (profile_list()) {
-		puts("请检查机器数据目录权限。");
-		return;
-	}
-	puts("1  用当前设置创建虚拟机    2  选择虚拟机\n"
-	     "3  保存当前虚拟机的修改    4  删除配置（保留磁盘）\n"
-	     "5  返回默认配置            0  返回\n"
-	     "在 4 中导入或选择磁盘。创建配置不会复制磁盘，同盘共享写入。");
-	int n = choice("选择 › ");
-	if (n < 1 || n > 5)
-		return;
-	if (n == 5) {
-		defaults(m);
-		if (module_install)
-			module_defaults(m);
-		feedback("已返回默认配置。");
-		return;
-	}
 	char name[66];
-	if (n == 3) {
-		if (!*m->vm) {
-			puts("请先创建或选择虚拟机。");
-			return;
-		}
-		strcpy(name, m->vm);
-	} else if (!line("虚拟机名称（英文、数字、点、横线或下划线）› ", name, sizeof(name)))
-		return;
-	if (n == 4) {
-		if (!confirm("仅删除该虚拟机配置，保留所有磁盘？"))
-			return;
-		if (profile_remove(name)) {
-			puts("删除失败，请先关机并检查名称。");
-			return;
-		}
-		if (!strcmp(name, m->vm)) {
-			defaults(m);
-			if (module_install)
-				module_defaults(m);
-		}
-		feedback("已删除虚拟机配置。");
-		return;
+	bool update = !picker && *m->vm;
+	int n = 3;
+	if (picker) {
+		title("Hosted Linux · 选择虚拟机");
+		if (profile_list())
+			puts("请检查虚拟机目录权限。");
+		puts("1  默认虚拟机    2  打开虚拟机\n"
+		     "3  新建虚拟机    4  删除配置（保留磁盘）\n"
+		     "0  退出菜单\n"
+		     "新建沿用默认设置，同盘共享写入。进入后按 4 更换磁盘。");
+		n = choice("选择 › ");
+		if (!n) done = true;
+		if (n < 1 || n > 4) return false;
+		if (n == 1) return true;
 	}
-	if (n == 1 || n == 3) {
+	if (update)
+		strcpy(name, m->vm);
+	else if (!line("虚拟机名称（英文、数字、点、横线或下划线）› ", name, sizeof(name)))
+		return false;
+	if (n == 4) {
+		if (confirm("仅删除该虚拟机配置，保留所有磁盘？"))
+			puts(profile_remove(name) ? "删除失败，请先关机并检查名称。" : "已删除虚拟机配置。");
+		return false;
+	}
+	if (n == 3) {
 		show_config(m);
-		if (!confirm(n == 1 ? "确认按以上设置创建？" : "确认更新当前虚拟机配置？"))
-			return;
-		if (save_vm(m, name, n == 3)) {
+		if (!confirm(update ? "确认更新当前虚拟机配置？" : "确认按以上设置创建？"))
+			return false;
+		if (save_vm(m, name, update)) {
 			puts("保存失败，请检查名称、磁盘、重名及关机状态。");
-			return;
+			return false;
 		}
 	}
 	if (load_vm(m, name)) {
 		puts("无法读取虚拟机配置。");
-		return;
+		return false;
 	}
-	feedback("已选择虚拟机。用 1 启动，修改后用 5 → 3 保存。");
+	feedback("已选择虚拟机。用 1 启动，修改后用 5 保存。");
+	return true;
 }
 
 static void initial_settings(struct menu *m)
@@ -1184,8 +1194,16 @@ int hosted_menu(const char *device)
 	color = tty && isatty(STDOUT_FILENO) && term && strcmp(term, "dumb") && !getenv("NO_COLOR");
 	setvbuf(stdin, NULL, _IONBF, 0);
 	initial_settings(&m);
+	bool picker = !inspect(device).busy;
 	while (!done) {
 		struct view v = inspect(device);
+		if (picker && !v.busy) {
+			hold = true;
+			picker = !vm_menu(&m, true);
+			if (picker && !done) pause_menu();
+			continue;
+		}
+		picker = false;
 		title("Hosted Linux");
 		show_state(&v);
 		bool running = v.busy;
@@ -1194,7 +1212,7 @@ int hosted_menu(const char *device)
 			config_summary(&m, false);
 		}
 		puts(running ? "\n1  电源操作    2  进入串口" : "\n1  启动        2  进入串口");
-		puts("3  启动配置    4  磁盘\n5  虚拟机      6  状态与维护\n0  退出菜单\n");
+		puts("3  启动配置    4  磁盘\n5  保存配置    6  状态与维护\n7  切换虚拟机\n0  退出菜单\n");
 		if (notice) {
 			puts(notice);
 			notice = NULL;
@@ -1214,7 +1232,15 @@ int hosted_menu(const char *device)
 		case 2: serial(&m, &v); break;
 		case 3: settings(&m); break;
 		case 4: disks(&m); break;
-		case 5: vm_menu(&m); break;
+		case 5: vm_menu(&m, false); break;
+		case 7:
+			if (v.busy) puts("请先关闭运行中的虚拟机。");
+			else if (confirm("返回虚拟机列表？未保存的设置将丢失。")) {
+				initial_settings(&m);
+				picker = true;
+				hold = false;
+			}
+			break;
 		case 6: monitor(&m, &v); break;
 		default: puts("请输入菜单中的数字。"); break;
 		}

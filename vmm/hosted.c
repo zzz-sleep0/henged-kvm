@@ -255,7 +255,7 @@ void hosted_usage(void)
 	     "Managed disk override: --disk FILE [--writable]\n"
 	     "hosted start-loaded [start options]  Use an already loaded backend\n"
 	     "hosted disk list | import NAME PATH | use NAME | default | delete NAME confirm\n"
-	     "hosted disk rootfs NAME /rootfs.tar[.gz|.xz|.zst|.bz2] MiB\n"
+	     "hosted disk rootfs|rootfs-account NAME /rootfs.tar[.gz|.xz|.zst|.bz2] MiB\n"
 	     "hosted disk export NAME_OR_ABSOLUTE_PATH /new.tar\n"
 	     "hosted vm list | create NAME | show NAME | start NAME | delete NAME confirm\n"
 	     "hosted disk-grow | disk-backup  Interactive disk tools\n"

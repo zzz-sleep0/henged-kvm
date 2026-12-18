@@ -49,14 +49,19 @@ static int unpack(int fd)
 	return !count || rc != ARCHIVE_EOF || archive_read_free(a) != ARCHIVE_OK;
 }
 
-static int populate(int disk, int archive, const char *dir)
+static int populate(int disk, int archive, const char *dir, bool account)
 {
 	pid_t child = fork();
 	if (!child) {
 		if (chmod(dir, 0755))
 			_exit(1);
 		umask(0);
-		_exit(chdir(dir) || unpack(archive));
+		if (chdir(dir) || unpack(archive)) _exit(1);
+		if (account && rootfs_account()) {
+			fprintf(stderr, "账户设置失败，检查用户名、两次密码及 passwd/shadow 文件。未生成磁盘。\n");
+			_exit(1);
+		}
+		_exit(0);
 	}
 	if (finish(child))
 		return 1;
@@ -311,14 +316,14 @@ static int discard(const char *path, const struct stat *st, int type, struct FTW
 	return remove(path);
 }
 
-static int convert(const char *src, const char *out, off_t capacity)
+static int convert(const char *src, const char *out, off_t capacity, bool account)
 {
 	char dir[] = "../disks/.unpack-XXXXXX", tmp[] = "../disks/.root-XXXXXX";
 	bool exporting = !capacity;
 	int rc = 1, dst = -1, in = open(src, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
 	struct stat st;
 	if (in < 0 || fstat(in, &st) || !S_ISREG(st.st_mode) || !st.st_size ||
-	    flock(in, LOCK_SH | LOCK_NB) || (!exporting && !mkdtemp(dir))) {
+	    (exporting ? flock(in, LOCK_SH | LOCK_NB) : lock_import(in)) || (!exporting && !mkdtemp(dir))) {
 		perror(src);
 		goto done;
 	}
@@ -329,14 +334,14 @@ static int convert(const char *src, const char *out, off_t capacity)
 	}
 	pid_t pid = fork();
 	if (!pid) {
-		int err = exporting ? pack(in, dst) : populate(dst, in, dir);
+		int err = exporting ? pack(in, dst) : populate(dst, in, dir, account);
 		if (err)
 			fprintf(stderr, "rootfs 转换失败，请检查权限、工具和空间。\n");
 		_exit(err);
 	}
 	if (finish(pid) || fsync(dst))
 		goto cleanup;
-	if (!exporting && link(tmp, out)) {
+	if (!exporting && (check_import(in, &st) || link(tmp, out))) {
 		perror(out);
 		goto cleanup;
 	}
@@ -357,16 +362,16 @@ done:
 	return rc;
 }
 
-int rootfs_import(const char *src, const char *out, const char *size)
+int rootfs_import(const char *src, const char *out, const char *size, bool account)
 {
 	char *end;
 	long mib = strtol(size, &end, 10);
 	if (*end || mib < 64 || mib > 131072 || !access(out, F_OK))
 		return 1;
-	return convert(src, out, (off_t)mib << 20);
+	return convert(src, out, (off_t)mib << 20, account);
 }
 
 int rootfs_export(const char *src, const char *out)
 {
-	return convert(src, out, 0);
+	return convert(src, out, 0, false);
 }

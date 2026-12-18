@@ -36,7 +36,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential libssl-dev libext2fs-dev comerr-dev zlib1g-dev libslirp-dev libglib2.0-dev libpcre2-dev \
-            e2fsprogs squashfs-tools libarchive-dev libsquashfs-dev libacl1-dev libattr1-dev libbz2-dev liblzma-dev liblz4-dev libzstd-dev
+            e2fsprogs squashfs-tools libcrypt-dev libarchive-dev libsquashfs-dev libacl1-dev libattr1-dev libbz2-dev liblzma-dev liblz4-dev libzstd-dev
           make -C vmm SLIRP=0 LDFLAGS=-static check
           make -C vmm SLIRP=1 LDFLAGS=-static check
           vmm/hosted --help

@@ -31,7 +31,7 @@ On an Android ARM64 test device, Arch Linux ARM booted to a systemd login on `hv
 
 A single device `/dev/hkvm` provides [management ioctls](abi/hosted-uapi.h) and [device frames](abi/hosted-io.h). Update the KO, guest and VMM together.
 
-In the terminal VMM, use **4 → 3** to copy an ext4 or SquashFS image from an absolute path, **4 → 4** to populate sparse ext4 from a rootfs tarball, or **4 → 8** to export an offline disk as tar. Use **3 → 6** for a matching external Hosted kernel, initramfs and boot arguments, and **4 → 9** for direct disk paths. Use **5** to create, select and save named VMs, then **1** to start one. Only one VM runs at a time. New QCOW2 imports are disabled. Existing linear Hosted copies can still be exported.
+After selecting a VM, use **4 → 3** to copy an ext4 or SquashFS image from an absolute path, **4 → 4** to populate sparse ext4 from a rootfs tarball, or **4 → 8** to export an offline disk as tar. Use **3 → 6** for a matching external Hosted kernel, initramfs and boot arguments, and **4 → 9** for direct disk paths. Use **5** to save settings in `vms/<name>/config`, then **1** to start one. Only one VM runs at a time. New QCOW2 imports are disabled. Existing linear Hosted copies can still be exported.
 
 See [Booting with an external Ubuntu initramfs](docs/EXTERNAL-INITRD.md) for the CLI, tested image and limitations (Chinese).
 
@@ -51,15 +51,18 @@ cd /data/local/tmp/hl/machine
 ./hosted
 ```
 
-Enter a number followed by Enter. Choose **1 → 2** to start and attach, or **2** to attach to an existing guest. Enter `.exit` on its own line to return to the menu. Press Enter to refresh status. **0** closes the menu and leaves the guest running.
+When stopped, choose **1 Default VM**, **2 Open VM**, **3 New VM** or **4 Delete configuration**. A running guest opens directly in the control menu. Enter a number followed by Enter. Choose **1 → 2** to start and attach, or **2** to attach to an existing guest. Enter `.exit` on its own line to return to the menu. Press Enter to refresh status. **0** closes the menu and leaves the guest running.
 
 | Keys | Actions |
 |---|---|
 | 1 | While running, open power controls for shutdown via console, reset or forced stop |
 | 3 | Set vCPUs, pinning, RAM, networking and Linux boot options |
 | 4 | Manage disks and import or export a rootfs |
-| 5 | Create, select, save or delete VM profiles |
+| 5 | Save settings for this VM or name a copy of the default configuration |
+| 7 | Return to the VM list |
 | 6 | Inspect status and logs, verify the bundle or open advanced controls |
+
+During **4 → 4**, choose **1** to reset a local password (including a locked root password) or create an unprivileged user, or **2** to preserve accounts. Enter passwords at the hidden terminal prompt only. This changes the new disk only. Login policies still apply.
 
 After shutdown, unmount the image and choose **4 → 5** to grow the sparse ext4 disk to a new total size in whole GiB. Allow space for a copy of the data and filesystem metadata. Future writes consume host space. **4 → 6** shows actual allocation and manages one backup at `../rootfs.ext4.bak`. A successful grow or manual backup replaces the previous backup. Restore discards newer changes. After verifying boot, shut down and select **4 → 6 → 3** to delete the backup.
 

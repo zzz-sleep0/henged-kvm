@@ -193,16 +193,38 @@ int selected_disk(char path[128])
 	return 1;
 }
 
+/* Android shared storage can reject flock even on ordinary downloads.
+ * Only imported copies may fall back to checking the source after reading. */
+int lock_import(int fd)
+{
+	if (!flock(fd, LOCK_SH | LOCK_NB)) return 0;
+	if (errno != ENOSYS && errno != EOPNOTSUPP) return -1;
+	fprintf(stderr, "源存储不支持文件锁，导入期间请勿修改源文件。\n");
+	errno = 0;
+	return 0;
+}
+
+int check_import(int fd, const struct stat *before)
+{
+	struct stat after;
+	if (fstat(fd, &after)) return -1;
+	if (after.st_size == before->st_size &&
+	    after.st_mtim.tv_sec == before->st_mtim.tv_sec &&
+	    after.st_mtim.tv_nsec == before->st_mtim.tv_nsec &&
+	    after.st_ctim.tv_sec == before->st_ctim.tv_sec &&
+	    after.st_ctim.tv_nsec == before->st_ctim.tv_nsec) return 0;
+	errno = ESTALE;
+	return -1;
+}
+
 static int import_disk(const char *src,const char *path)
 {
-	struct stat st, after;
+	struct stat st;
 	char temp[]=DIRNAME ".import-XXXXXX";
 	int in=open(src,O_RDONLY|O_NONBLOCK|O_NOFOLLOW), out=-1, rc=1;
-	if (in<0 || fstat(in,&st) || !S_ISREG(st.st_mode) || flock(in,LOCK_SH|LOCK_NB)) goto done;
+	if (in<0 || fstat(in,&st) || !S_ISREG(st.st_mode) || lock_import(in)) goto done;
 	if ((out=mkstemp(temp))<0) goto done;
-	if (extract(in,out,st.st_size) || fsync(out) || fstat(in,&after) ||
-	    after.st_size!=st.st_size || after.st_mtim.tv_sec!=st.st_mtim.tv_sec ||
-	    after.st_mtim.tv_nsec!=st.st_mtim.tv_nsec) {
+	if (extract(in,out,st.st_size) || fsync(out) || check_import(in,&st)) {
 		fprintf(stderr,"导入失败，请检查空间及源盘。仅支持整盘 raw ext4 或 SquashFS。\n");
 		goto done;
 	}
@@ -225,7 +247,7 @@ static int command(int argc,char **argv)
 		DIR *d=opendir(DIRNAME);
 		if (!d) return 1;
 		struct dirent *e;
-		puts("* 当前终端启动盘   容量 / 实占");
+		puts("* 默认配置启动盘   容量 / 实占");
 		if (!selected) puts("* 默认盘");
 		while ((e=readdir(d))) {
 			struct stat st;
@@ -254,15 +276,15 @@ static int command(int argc,char **argv)
 	}
 	if (argc<2 || !valid(argv[1])) return 1;
 	snprintf(path,sizeof(path),DIRNAME "%s",argv[1]);
-	if (argc==4 && !strcmp(argv[0],"rootfs") && argv[2][0]=='/')
-		return rootfs_import(argv[2],path,argv[3]);
+	if (argc==4 && (!strcmp(argv[0],"rootfs") || !strcmp(argv[0],"rootfs-account")) && argv[2][0]=='/')
+		return rootfs_import(argv[2],path,argv[3],!strcmp(argv[0],"rootfs-account"));
 	if (argc==3 && !strcmp(argv[0],"import") && argv[2][0]=='/') {
 		if (!access(path,F_OK)) { puts("同名磁盘已存在"); return 1; }
 		return import_disk(argv[2],path);
 	}
 	struct stat st;
 	if (lstat(path,&st) || !S_ISREG(st.st_mode)) return 1;
-	if (argc==2 && !strcmp(argv[0],"use")) {
+	if (argc==2 && (!strcmp(argv[0],"use") || !strcmp(argv[0],"validate"))) {
 		uint64_t bytes=st.st_size, base;
 		int image=open(path,O_RDONLY|O_NOFOLLOW);
 		if (image<0) return 1;
@@ -271,6 +293,7 @@ static int command(int argc,char **argv)
 			io(image,magic,2,base+1080,false) || magic[0]!=0x53 || magic[1]!=0xef);
 		close(image);
 		if (invalid) return 1;
+		if (!strcmp(argv[0],"validate")) return 0;
 		char temp[]=DIRNAME ".select-XXXXXX";
 		int fd=mkstemp(temp);
 		if (fd<0) return 1;

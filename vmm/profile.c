@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
+#define _GNU_SOURCE
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -34,6 +35,22 @@ static int read_spec(int dir, const char *name, struct profile *p)
 	int fd = openat(dir, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
 	if (fd < 0)
 		return 1;
+	struct stat st;
+	if (fstat(fd, &st)) {
+		close(fd);
+		return 1;
+	}
+	if (S_ISDIR(st.st_mode)) {
+		int cfg = openat(fd, "config", O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+		close(fd);
+		if (cfg < 0)
+			return 1;
+		fd = cfg;
+	}
+	if (fstat(fd, &st) || !S_ISREG(st.st_mode)) {
+		close(fd);
+		return 1;
+	}
 	FILE *f = fdopen(fd, "r");
 	if (!f) {
 		close(fd);
@@ -134,24 +151,52 @@ static int update(const char *name, const struct profile *p, bool replace)
 	int rc = 1;
 	if (dir < 0 || lock < 0 || flock(lock, LOCK_EX | LOCK_NB))
 		goto done;
-	if (!p) {
-		rc = unlinkat(dir, name, 0);
-	} else {
-		struct stat st;
-		if (lstat(p->disk, &st) || !S_ISREG(st.st_mode) || !st.st_size)
+	struct stat st;
+	bool exists = !fstatat(dir, name, &st, AT_SYMLINK_NOFOLLOW);
+	bool legacy = exists && S_ISREG(st.st_mode);
+	int sub = -1;
+	if (exists && !legacy) {
+		sub = openat(dir, name, O_DIRECTORY | O_RDONLY | O_NOFOLLOW);
+		if (sub < 0)
 			goto done;
-		char tmp[] = VMS ".save-XXXXXX";
-		int fd = mkstemp(tmp);
-		if (fd < 0)
-			goto done;
-		if (dprintf(fd, "hosted-v1 %u %u\n%s\n%s\n%s\n%s\n%s\n%s\n", p->ram, p->rw, p->disk,
-			    p->pins, p->dns, p->kernel, p->initrd, p->append) > 0 &&
-		    !fsync(fd))
-			rc = replace ? renameat(AT_FDCWD, tmp, dir, name)
-				     : linkat(AT_FDCWD, tmp, dir, name, 0);
-		close(fd);
-		unlink(tmp);
 	}
+	if (!p) {
+		if (legacy)
+			rc = unlinkat(dir, name, 0);
+		else if (sub >= 0 && !unlinkat(sub, "config", 0))
+			rc = unlinkat(dir, name, AT_REMOVEDIR);
+	} else if (exists == replace) {
+		char tmp[] = VMS ".save-XXXXXX";
+		if (lstat(p->disk, &st) || !S_ISREG(st.st_mode) || !st.st_size || !mkdtemp(tmp))
+			goto cleanup;
+		int stage = open(tmp, O_DIRECTORY | O_RDONLY | O_NOFOLLOW);
+		int fd = openat(stage, "config", O_WRONLY | O_CREAT | O_EXCL, 0600);
+		if (fd >= 0 &&
+		    dprintf(fd, "hosted-v1 %u %u\n%s\n%s\n%s\n%s\n%s\n%s\n", p->ram, p->rw, p->disk,
+			    p->pins, p->dns, p->kernel, p->initrd, p->append) > 0 &&
+		    !fsync(fd) && !fsync(stage)) {
+			/* Exchange a legacy flat file atomically on first save. */
+			if (sub >= 0)
+				rc = renameat(stage, "config", sub, "config") || fsync(sub);
+			else
+				rc = renameat2(AT_FDCWD, tmp, dir, name,
+					       legacy ? RENAME_EXCHANGE : RENAME_NOREPLACE);
+		}
+		if (fd >= 0)
+			close(fd);
+		if (stage >= 0) {
+			if (rc)
+				unlinkat(stage, "config", 0);
+			close(stage);
+		}
+		if (!rc && legacy)
+			unlink(tmp);
+		else
+			rmdir(tmp);
+	}
+cleanup:
+	if (sub >= 0)
+		close(sub);
 	if (!rc)
 		rc = fsync(dir);
 done:

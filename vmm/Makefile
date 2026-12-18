@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-only
 CFLAGS ?= -O2
-LDLIBS += -lext2fs -lcom_err -Wl,--gc-sections -larchive -lsquashfs -lacl -lattr -llzma -llz4 -lzstd -lbz2 -lz -pthread
+LDLIBS += -lcrypt -lext2fs -lcom_err -Wl,--gc-sections -larchive -lsquashfs -lacl -lattr -llzma -llz4 -lzstd -lbz2 -lz -pthread
 ifeq ($(SLIRP),1)
 CFLAGS += -DHOSTED_SLIRP
 LDLIBS += -lslirp -lglib-2.0 -lpcre2-8 -pthread -lm
@@ -9,7 +9,7 @@ endif
 .PHONY: all check hosted
 all: hosted
 
-MANAGER = image.c profile.c rootfs.c hosted.c menu.c lifecycle.c console.c machine.c net.c virtio.c
+MANAGER = image.c profile.c account.c rootfs.c hosted.c menu.c lifecycle.c console.c machine.c net.c virtio.c
 hosted: $(MANAGER) profile.h image.h manager.h lifecycle.h machine.h net.h virtio.h ../abi/hosted-virtio.h ../abi/hosted-io.h ../abi/hosted-uapi.h
 	$(CC) $(CFLAGS) -std=gnu11 -Wall -Wextra -Werror $(MANAGER) $(LDFLAGS) $(LDLIBS) -o $@ -lcrypto
 
@@ -22,8 +22,9 @@ check: hosted
 		python3 test-manager.py "$$t"; \
 		python3 test-menu.py "$$t" "$(SLIRP)"
 	python3 test-console.py ./hosted
+	python3 test-account.py
 	@set -e; t=$$(mktemp); trap 'rm -f "$$t"' EXIT; \
-		$(CC) $(CFLAGS) -std=gnu11 -Wall -Wextra -Werror test-machine.c image.c profile.c rootfs.c machine.c net.c virtio.c $(LDFLAGS) $(LDLIBS) -o "$$t"; \
+		$(CC) $(CFLAGS) -std=gnu11 -Wall -Wextra -Werror test-machine.c image.c profile.c account.c rootfs.c machine.c net.c virtio.c $(LDFLAGS) $(LDLIBS) -o "$$t"; \
 		python3 test-image.py "$$t"; \
 		"$$t"
 ifeq ($(SLIRP),1)
