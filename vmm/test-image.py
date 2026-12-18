@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 import fcntl
+import tarfile
+import os
 import pathlib
 import struct
 import sys
@@ -28,20 +30,28 @@ with tempfile.TemporaryDirectory() as root:
     disk('delete', 'raw', 'confirm')
     src = root / 'source.qcow2'
     c = 65536
-    img = bytearray(4*c)
-    struct.pack_into('>IIQIIQIIQ', img, 0, 0x514649fb, 3, 0, 0, 16, 2*c, 0, 1, c)
-    struct.pack_into('>II', img, 96, 4, 104)
-    struct.pack_into('>Q', img, c, 2*c)
-    struct.pack_into('>Q', img, 2*c, 3*c)
-    img[3*c:] = data
+    def legacy(payload):
+        n = len(payload)//c
+        img = bytearray(5*c)
+        struct.pack_into('>IIQIIQIIQQI', img, 0, 0x514649fb, 3, 0, 0, 16,
+                         len(payload), 0, 1, c, 2*c, 1)
+        struct.pack_into('>II', img, 96, 4, 104)
+        struct.pack_into('>Q', img, c, (1<<63) | (4*c))
+        struct.pack_into('>Q', img, 2*c, 3*c)
+        for i in range(n+5):
+            img[3*c+2*i+1] = 1
+        for i in range(n):
+            struct.pack_into('>Q', img, 4*c+i*8, (1<<63) | ((5+i)*c))
+        return img + payload
+
+    img = legacy(data + bytes(c))
     src.write_bytes(img)
-    disk('import', 'arch', src)
+    disk('import', 'arch', src, ok=False)
+    copy = root / 'disks/arch'
+    assert not copy.exists()
+    copy.write_bytes(img)
     disk('use', 'arch')
     disk('list')
-    copy = root / 'disks/arch'
-    assert copy.read_bytes()[-2*c:] == data + bytes(c)
-    assert src.read_bytes() == img
-    # Single Linux filesystem in a GPT disk with a compressed first cluster.
     import zlib
     payload = bytearray(c)
     payload[1024:1040] = bytes.fromhex('af3dc60f838472478e793d69d8477de4')
@@ -51,17 +61,7 @@ with tempfile.TemporaryDirectory() as root:
                      zlib.crc32(payload[1024:17408]))
     struct.pack_into('<I', payload, 528, zlib.crc32(payload[512:604]))
     payload[40*512+1080:40*512+1082] = b'\x53\xef'
-    for valid in (True, False):
-        if not valid:
-            payload[528] ^= 1
-        encoder = zlib.compressobj(wbits=-12)
-        stream = encoder.compress(payload) + encoder.flush()
-        assert len(stream) < 512
-        fixture = img.copy()
-        struct.pack_into('>Q', fixture, 2*c, (1 << 62) | (3*c+7))
-        fixture[3*c+7:3*c+7+len(stream)] = stream
-        src.write_bytes(fixture)
-        disk('import', 'ubuntu' if valid else 'invalid', src, ok=valid)
+    (root / 'disks/ubuntu').write_bytes(legacy(payload + bytes(c)))
     disk('use', 'ubuntu')
     if len(sys.argv) == 2:
         subprocess.run([sys.argv[1], root / 'disks/ubuntu'], check=True)
@@ -82,12 +82,7 @@ with tempfile.TemporaryDirectory() as root:
         struct.pack_into('<I', full, 528, 0)
         struct.pack_into('<I', full, 528, zlib.crc32(full[512:604]))
         full[16*c:144*c] = part.read_bytes()
-        fixture = img[:3*c] + full
-        struct.pack_into('>Q', fixture, 24, len(full))
-        for i in range(len(full)//c):
-            struct.pack_into('>Q', fixture, 2*c+i*8, (i+3)*c)
-        src.write_bytes(fixture)
-        disk('import', 'cloud', src)
+        (root / 'disks/cloud').write_bytes(legacy(full))
         subprocess.run([sys.argv[1], root / 'disks/cloud', 'original-initrd'], check=True)
     with (machine / 'pid').open('r') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -97,10 +92,60 @@ with tempfile.TemporaryDirectory() as root:
         f.seek(c)
         f.write(bytes(8))
     disk('use', 'arch', ok=False)
-    for off in (8, 32, 60, 72, 2*c):
-        bad = img.copy()
-        bad[off] = 0x40
-        src.write_bytes(bad)
-        disk('import', 'bad', src, ok=False)
-        assert not (root / 'disks/bad').exists()
-print('PASS raw/QCOW2 import, selection, lock, metadata rejection and deletion')
+    archive = root / 'root fs.tar.xz'
+    tree = root / 'tree'
+    tree.mkdir()
+    (tree / 'item').write_bytes(b'hello')
+    (tree / 'item').chmod(0o751)
+    os.link(tree / 'item', tree / 'other')
+    (tree / 'soft').symlink_to('item')
+    tree.chmod(0o755)
+    with tarfile.open(archive, 'w:xz') as f:
+        def root_mode(member):
+            if member.name == '.':
+                member.mode = 0o555
+            return member
+        f.add(tree, arcname='.', filter=root_mode)
+    disk('rootfs', 'os', archive, '63', ok=False)
+    disk('rootfs', 'os', archive, '64')
+    disk('rootfs', 'os', archive, '64', ok=False)
+    ext = root / 'disks/os'
+    assert ext.stat().st_size == 64 << 20 and ext.stat().st_blocks * 512 < 64 << 20
+    squash = root / 'base.squashfs'
+    subprocess.run(['mksquashfs', tree, squash, '-quiet', '-no-progress', '-comp', 'xz'], check=True)
+    disk('import', 'squash', squash)
+    disk('use', 'squash')
+    def vm(*args, ok=True):
+        r = subprocess.run([exe, 'vm', *args], cwd=machine, capture_output=True, text=True)
+        assert (r.returncode == 0) == ok, (args, r)
+        return r.stdout
+    vm('create', 'readonly')
+    vm('create', '../oops', ok=False)
+    disk('use', 'os')
+    vm('create', 'writable')
+    assert '只读' in vm('show', 'readonly') and '原盘写入' in vm('show', 'writable')
+    assert 'writable' in vm('list')
+    disk('default')
+    disk('delete', 'os', 'confirm', ok=False)
+    vm('delete', 'writable', 'confirm')
+    assert ext.exists()
+    (root / 'disks/old').write_bytes(legacy(ext.read_bytes()))
+    for i, source in enumerate(['os', ext, squash, 'old']):
+        target = root / f'export{i}.tar'
+        disk('export', source, target)
+        disk('export', source, target, ok=False)
+        with tarfile.open(target) as f:
+            assert f.getmember('.').mode == (0o755 if source == squash else 0o555)
+            assert f.extractfile('./item').read() == b'hello'
+            assert f.getmember('./item').mode == 0o751
+            assert f.getmember('./soft').linkname == 'item'
+            assert any(m.islnk() for m in f)
+    # mke2fs creates a root-owned lost+found even for unprivileged callers.
+    disk('rootfs', 'again', root / 'export0.tar', '64', ok=os.geteuid() == 0)
+    disk('rootfs', 'from-squash', root / 'export2.tar', '64')
+    bad = root / 'unsafe.tar'
+    with tarfile.open(bad,'w') as f:
+        f.addfile(tarfile.TarInfo('../escape'))
+    disk('rootfs', 'unsafe', bad, '64', ok=False)
+    assert not (root / 'disks/escape').exists() and not (root / 'disks/unsafe').exists()
+print('PASS raw import, legacy reads, ext4/SquashFS rootfs round trips, locks and rejection')

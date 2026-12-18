@@ -15,6 +15,7 @@
 #include "manager.h"
 #include "machine.h"
 #include "image.h"
+#include "profile.h"
 #include "lifecycle.h"
 #include "net.h"
 
@@ -25,6 +26,7 @@ struct menu {
 	struct launch next;
 	char server[HOSTED_DNS_SIZE];
 	bool bad_dns, direct_rw;
+	char vm[66];
 	char disk[4096], kernel[4096], initrd[4096], append[HKVM_APPEND_MAX];
 };
 
@@ -86,7 +88,7 @@ static int choice(const char *prompt)
 {
 	char buf[16];
 	if (!line(prompt, buf, sizeof(buf))) return done ? 0 : -1;
-	if (!*buf) return 10;
+	if (!*buf) return -2;
 	if (!strcmp(buf, "0")) hold = false;
 	if (!buf[1] && buf[0] >= '0' && buf[0] <= '9')
 		return buf[0] - '0';
@@ -184,20 +186,23 @@ static void pins(const struct hkvm_config *cfg)
 		printf("%s%u", i ? "," : "", cfg->host_cpu[i]);
 }
 
-static void show_config(const struct menu *m)
+static void config_summary(const struct menu *m, bool details)
 {
 	const struct launch *o = &m->next;
+	if (*m->vm) printf("虚拟机  %s（下次启动）\n",m->vm);
 	printf("下次  %u vCPU  ·  %u MiB\n", o->cfg.count, o->cfg.ram_mib);
 	printf("绑核  ");
 	pins(&o->cfg);
 	char selected[128];
 	if (o->disk) printf("\n磁盘  %s · %s\n", o->disk, m->direct_rw ? "原盘写入" : "只读");
-	else if (selected_disk(selected) == 1) printf("\n磁盘  %s · 持久写入\n", selected);
+	else if (selected_disk(selected) == 1) printf("\n磁盘  %s · %s\n", selected, squash_disk(selected)?"只读":"持久写入");
 	else printf("\n磁盘  %s\n", o->writable ? "ext4 持久写入" : "SquashFS 临时写入");
-	printf("内核  %s\n", o->kernel ? o->kernel : "配套 Hosted Image");
-	printf("启动  %s\n", !o->initrd ? "自动检测，缺省使用内置 /init" :
-		!strcmp(o->initrd, "auto") ? "要求磁盘 initramfs" :
-		!strcmp(o->initrd, "none") ? "内置 /init" : o->initrd);
+	if (details || o->kernel)
+		printf("内核  %s\n", o->kernel ? o->kernel : "配套 Hosted Image");
+	if (details || o->initrd)
+		printf("启动  %s\n", !o->initrd ? "自动检测，缺省使用内置 /init" :
+			!strcmp(o->initrd, "auto") ? "要求磁盘 initramfs" :
+			!strcmp(o->initrd, "none") ? "内置 /init" : o->initrd);
 	if (o->append) printf("参数  %s\n", o->append);
 #ifdef HOSTED_SLIRP
 	if (m->bad_dns) puts("网络  net.dns 无效，请先设置");
@@ -208,9 +213,15 @@ static void show_config(const struct menu *m)
 #endif
 }
 
+static void show_config(const struct menu *m)
+{
+	config_summary(m, true);
+}
+
 static void defaults(struct menu *m)
 {
 	struct launch *o = &m->next;
+	m->vm[0] = 0;
 	o->disk = o->kernel = o->initrd = o->append = NULL;
 	o->cfg = (struct hkvm_config){ .ram_mib = HOSTED_DEFAULT_MIB };
 	topology(&o->cfg, NULL);
@@ -266,18 +277,47 @@ static bool online(const struct hkvm_config *cfg, bool print)
 	return true;
 }
 
-static void compute(struct menu *m)
+static void linux_boot(struct menu *m);
+
+static void settings(struct menu *m)
 {
 	struct hkvm_config cfg = m->next.cfg;
 	char buf[128] = {0};
-	title("CPU 与内存");
-	printf("下次启动生效，退出菜单恢复默认\n%u vCPU  ·  %u MiB  ·  ", cfg.count, cfg.ram_mib);
-	pins(&cfg);
-	putchar('\n');
+	title("启动配置");
+	show_config(m);
 	online(&cfg, true);
-	puts("\n1  核数，默认从 CPU 0 依次分配\n2  自定义绑核，按顺序分配\n3  内存大小\n0  返回");
+	puts("\n1  核数        2  绑核        3  内存");
+#ifdef HOSTED_SLIRP
+	puts("4  联网与 DNS  5  关闭网络");
+#endif
+	puts("6  内核、initramfs 与启动参数\n0  返回");
 	int n = choice("选择 › ");
-	if (n == 0 || n == 10) return;
+	switch (n) {
+	case 0: case -2: return;
+	case 6: linux_boot(m); return;
+#ifdef HOSTED_SLIRP
+	case 4: {
+		struct in_addr addr;
+		char dns[HOSTED_DNS_SIZE];
+		puts("VirtIO 网卡  ·  DHCP  ·  MTU 1500");
+		if (!line("DNS 服务器 IPv4 › ", dns, sizeof(dns)) || !*dns) return;
+		if (inet_pton(AF_INET, dns, &addr) != 1) {
+			puts("IPv4 地址无效，已保留原设置。");
+			return;
+		}
+		strcpy(m->server, dns);
+		m->next.dns = m->server;
+		m->bad_dns = false;
+		feedback("网络设置已更新。");
+		return;
+	}
+	case 5:
+		m->next.dns = NULL;
+		m->bad_dns = false;
+		feedback("网络设置已更新。");
+		return;
+#endif
+	}
 	if (n == 2) {
 		puts("例  6,2,4  表示 3 核，可用空格分隔");
 		if (!line("宿主 CPU 列表 › ", buf, sizeof(buf)) || !*buf) return;
@@ -564,35 +604,74 @@ out:
 	return result;
 }
 
-static void library_menu(struct menu *m)
+static void library_action(struct menu *m, int n)
 {
 	char name[66], path[4096];
-	char *args[] = {"list", name, path};
-	if (disk_command(1,args)) return;
-	puts("1  导入 raw / QCOW2 副本    2  选为终端启动盘    3  回到默认盘    4  删除副本    0  返回");
-	int n = choice("选择 › ");
-	if (n < 1 || n > 4) return;
-	if (n != 3 && !line("磁盘名称（英文、数字、点、横线或下划线）› ", name, sizeof(name))) return;
+	char size[16];
+	char *args[] = {"list", name, path, size};
+	if (n == 6) {
+		char src[4096], selected[128];
+		if (!line("库中磁盘名或绝对路径（回车用当前盘）› ", src, sizeof(src)))
+			return;
+		if (!*src) {
+			int lib = m->next.disk ? 0 : selected_disk(selected);
+			if (lib < 0)
+				return;
+			const char *disk = m->next.disk	      ? m->next.disk
+					   : lib	      ? selected
+					   : m->next.writable ? "../rootfs.ext4"
+							      : "../rootfs.squashfs";
+			if (!realpath(disk, src)) {
+				perror(disk);
+				return;
+			}
+		}
+		if (!line("新 tar 文件绝对路径 › ", path, sizeof(path)) || path[0] != '/')
+			return;
+		args[0] = "export";
+		args[1] = src;
+		if (!disk_command(3, args))
+			feedback("rootfs.tar 导出完成。");
+		return;
+	}
+	if (n != 3 && !line("磁盘名称（英文、数字、点、横线或下划线）› ", name, sizeof(name)))
+		return;
 	switch (n) {
+	case 5:
+		puts("仅使用可信 ARM64 rootfs，需预留解包及磁盘空间。");
+		if (!line("rootfs tar 压缩包绝对路径 › ", path, sizeof(path)) || path[0] != '/' ||
+		    !line("稀疏 ext4 容量 MiB（64–131072）› ", size, sizeof(size)))
+			return;
+		args[0] = "rootfs";
+		break;
 	case 1:
-		if (!line("源镜像绝对路径 › ", path, sizeof(path)) || path[0] != '/') return;
+		if (!line("源镜像绝对路径 › ", path, sizeof(path)) || path[0] != '/')
+			return;
 		args[0] = "import";
 		break;
-	case 2: args[0] = "use"; break;
-	case 3: args[0] = "default"; break;
+	case 2:
+		args[0] = "use";
+		break;
+	case 3:
+		args[0] = "default";
+		break;
 	case 4:
-		if (!confirm("永久删除此副本？已选中的启动盘不能删除。")) return;
+		if (!confirm("永久删除此副本？已选中的启动盘不能删除。"))
+			return;
 		args[0] = "delete";
 		args[2] = "confirm";
 		break;
 	}
-	if (disk_command(n==3 ? 1 : n==2 ? 2 : 3,args)) return;
-	if (n == 1 && confirm("将新副本设为终端启动盘？")) {
+	if (disk_command(n == 5 ? 4 : n == 3 ? 1 : n == 2 ? 2 : 3, args))
+		return;
+	if ((n == 1 || n == 5) && confirm("将新副本设为终端启动盘？")) {
 		args[0] = "use";
-		if (disk_command(2,args)) return;
+		if (disk_command(2, args))
+			return;
 		n = 2;
 	}
-	if (n == 2 || n == 3) m->next.disk = NULL;
+	if (n == 2 || n == 3)
+		m->next.disk = NULL;
 	feedback("磁盘操作完成。");
 }
 
@@ -651,7 +730,7 @@ static void disk_path(struct menu *m)
 	int n = choice("选择 › ");
 	if (n == 3) { m->next.disk = NULL; return; }
 	if (n != 1 && n != 2) return;
-	puts("普通 QCOW2 请在 4 → 7 导入。直连支持 raw 和 Hosted 线性 QCOW2。");
+	puts("直连支持 raw、SquashFS 和旧版 Hosted 线性盘。");
 	if (!boot_path(path)) return;
 	int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW);
 	struct stat st;
@@ -664,68 +743,63 @@ static void disk_path(struct menu *m)
 		return;
 	}
 	close(fd);
+	if (n == 2 && squash_disk(path)) { puts("SquashFS 只能只读直连。"); return; }
 	if (n == 2 && !confirm("将直接修改原盘，请确认磁盘已卸载且没有其他使用者。")) return;
 	m->direct_rw = n == 2;
 	m->next.disk = strcpy(m->disk, path);
 	feedback("本次菜单将优先使用指定磁盘。");
 }
 
-static void devices(struct menu *m)
+static void disks(struct menu *m)
 {
-	title("磁盘与网络");
-	show_config(m);
-	puts("\n启动设置仅在本次菜单有效。扩容会永久修改持久盘。");
-	puts("1  临时盘  关机丢弃写入\n2  持久盘  写入已有 ext4");
-#ifdef HOSTED_SLIRP
-	puts("3  开启网络或修改 DNS\n4  关闭网卡");
-#endif
-	puts("5  扩容默认 ext4 盘\n6  默认盘备份管理\n7  磁盘库 · raw / QCOW2 导入、选择、删除\n8  Linux 启动 · 内核、initramfs、参数\n9  指定磁盘路径 · 直连\n0  返回");
-	int choice_id = choice("选择 › ");
-	char selected[128];
-	if ((choice_id == 1 || choice_id == 2 || choice_id == 5 || choice_id == 6) &&
-	    selected_disk(selected)) {
-		puts("请先在磁盘库中选 3 返回默认盘，再操作默认镜像。");
+	title("磁盘");
+	char *list[] = { "list" };
+	if (disk_command(1, list)) return;
+	if (m->next.disk) printf("下次启动  %s\n", m->next.disk);
+	puts("\n1  临时盘          2  持久盘\n"
+	     "3  导入磁盘        4  从 rootfs 建盘\n"
+	     "5  扩容默认盘      6  默认盘备份与恢复\n"
+	     "7  选择或删除副本  8  导出 rootfs\n"
+	     "9  直连外部路径    0  返回");
+	int n = choice("选择 › ");
+	switch (n) {
+	case 0: case -2: return;
+	case 3: library_action(m, 1); return;
+	case 4: library_action(m, 5); return;
+	case 5: case 6: {
+		char selected[128];
+		if (selected_disk(selected) || (m->next.disk && strcmp(m->next.disk,"../rootfs.ext4"))) {
+			puts("扩容和备份仅适用于默认持久盘，请先切回默认盘。");
+			return;
+		}
+		manage_disk(m->next.device, n == 5);
 		return;
 	}
-	switch (choice_id) {
-	case 0: case 10: return;
-	case 7: library_menu(m); return;
-	case 8: linux_boot(m); return;
+	case 7:
+		puts("1  选为启动盘    2  取消选盘    3  删除副本    0  返回");
+		n = choice("选择 › ");
+		if (n >= 1 && n <= 3) library_action(m, n + 1);
+		return;
+	case 8: library_action(m, 6); return;
 	case 9: disk_path(m); return;
-	case 5: manage_disk(m->next.device, true); return;
-	case 6: manage_disk(m->next.device, false); return;
-	case 1: m->next.disk = NULL; m->next.writable = false; break;
-	case 2:
-		if (!ext4_available()) {
+	case 1: case 2: {
+		if (n == 2 && !ext4_available()) {
 			puts("需要已有的 ../rootfs.ext4 普通镜像。");
 			return;
 		}
-		m->next.disk = NULL;
-		m->next.writable = true;
-		break;
-#ifdef HOSTED_SLIRP
-	case 3: {
-		struct in_addr addr;
-		char buf[HOSTED_DNS_SIZE];
-		puts("VirtIO 网卡  ·  DHCP  ·  MTU 1500");
-		if (!line("DNS 服务器 IPv4 › ", buf, sizeof(buf)) || !*buf) return;
-		if (inet_pton(AF_INET, buf, &addr) != 1) {
-			puts("IPv4 地址无效，已保留原设置。");
-			return;
+		char selected[128];
+		if (selected_disk(selected)) {
+			if (!confirm("取消磁盘库选盘并切换到默认盘？副本将保留。")) return;
+			char *args[] = { "default" };
+			if (disk_command(1, args)) return;
 		}
-		strcpy(m->server, buf);
-		m->next.dns = m->server;
-		m->bad_dns = false;
-		break;
+		m->next.disk = NULL;
+		m->next.writable = n == 2;
+		feedback("已更新下次启动盘。");
+		return;
 	}
-	case 4:
-		m->next.dns = NULL;
-		m->bad_dns = false;
-		break;
-#endif
-	default: puts("请选择菜单中的编号。"); return;
+	default: puts("请选择菜单中的编号。");
 	}
-	feedback("已更新下次启动设备。");
 }
 
 /* Keep terminal handling, the VM lock and module teardown in the operation
@@ -751,7 +825,6 @@ static int invoke(struct menu *m, const struct view *v, const char *action, cons
 		if (!strcmp(action, "verify")) check_bundle();
 		else if (!strcmp(action, "init")) init_bundle();
 		else if (!strcmp(action, "log")) menu_log(text);
-		else if (!strcmp(action, "send")) console_send(text);
 		else if (!strcmp(action, "console")) {
 			if (console_attach()) {
 				perror("console");
@@ -765,7 +838,7 @@ static int invoke(struct menu *m, const struct view *v, const char *action, cons
 			else if (!strcmp(action, "run")) {
 				int which = selected_disk(selected);
 				if (which < 0) exit(1);
-				if (which) { o.disk = selected; o.writable = true; }
+				if (which) { o.disk = selected; o.writable = !squash_disk(selected); }
 				else o.disk = o.writable ? "../rootfs.ext4" : "../rootfs.squashfs";
 			}
 			exit(hosted_action(&o, action, v ? &v->s : NULL));
@@ -808,16 +881,10 @@ static bool managed(const struct view *v)
 	return false;
 }
 
-static void serial(struct menu *m, const struct view *v, bool send)
+static void serial(struct menu *m, const struct view *v)
 {
 	if (!managed(v)) return;
-	if (send) {
-		char buf[HIO_CONSOLE_MAX + 1];
-		puts("直接发送到当前串口。勿在这里输入口令。");
-		if (line("发送一行，留空取消 › ", buf, sizeof(buf)) && *buf &&
-		    !invoke(m, v, "send", buf))
-			puts("已发送，回到串口或日志查看输出。");
-	} else if (!tty) {
+	if (!tty) {
 		puts("进入串口需要交互终端，也可使用 hosted console。");
 	} else {
 		puts("进入 hvc0，单独输入 .exit 回到菜单。");
@@ -844,7 +911,7 @@ static void start(struct menu *m, const struct view *v)
 	char selected[128];
 	int library = m->next.disk ? 0 : selected_disk(selected);
 	if (library < 0 || m->bad_dns || (!m->next.disk && !library && m->next.writable && !ext4_available())) {
-		puts("请在 4 中检查磁盘和网络。");
+		puts("请在 3 检查网络，在 4 检查磁盘。");
 		return;
 	}
 	puts("\n只运行可信客体，EL1 不提供硬件隔离。");
@@ -864,15 +931,17 @@ static void start(struct menu *m, const struct view *v)
 	if (invoke(m, NULL, module_install ? (library ? "start-library" : "start-loaded") : "start", NULL)) return;
 	if (n == 2) {
 		struct view live = inspect(m->next.device);
-		serial(m, &live, false);
+		serial(m, &live);
 	} else {
 		feedback("启动已开始，用 2 进入串口。");
 	}
 }
 
+static void advanced(struct menu *m, const struct view *v);
+
 static void monitor(struct menu *m, const struct view *v)
 {
-	title("状态与日志");
+	title("状态与维护");
 	show_state(v);
 	if (v->loaded) {
 		show_field(&v->s, "执行  ", "vcpu");
@@ -885,8 +954,10 @@ static void monitor(struct menu *m, const struct view *v)
 		show_field(&v->s, "  退出 ", "exit_reason");
 		putchar('\n');
 	}
-	puts("\n1  串口日志    console\n2  设备日志    vmm.log\n3  原始状态    HKVM_STATUS\n0  返回");
+	puts("\n1  串口日志    console\n2  设备日志    vmm.log\n3  原始状态    HKVM_STATUS\n4  校验运行包\n5  高级操作与帮助\n0  返回");
 	switch (choice("选择 › ")) {
+	case 4: check_files(m); return;
+	case 5: advanced(m, v); return;
 	case 1: invoke(m, NULL, "log", "console"); break;
 	case 2: invoke(m, NULL, "log", "vmm.log"); break;
 	case 3:
@@ -906,7 +977,7 @@ static void power(struct menu *m, const struct view *v)
 	if (n < 1 || n > 3 || !managed(v)) return;
 	if (n == 1) {
 		puts("登录客体后执行 systemctl poweroff。");
-		serial(m, v, false);
+		serial(m, v);
 		return;
 	}
 	puts("会丢失尚未写盘的数据。");
@@ -918,26 +989,21 @@ static void power(struct menu *m, const struct view *v)
 static void advanced(struct menu *m, const struct view *v)
 {
 	title("高级与帮助");
-	puts("1  命令行用法\n2  恢复本次菜单的初始设置");
+	puts("1  命令行用法");
 	puts("\n以下操作需要手动加载的空闲模块。");
-	puts("3  启动预演  prepare\n4  前台运行  run\n5  释放预演资源  release\n0  返回");
+	puts("2  启动预演  prepare\n3  前台运行  run\n4  释放预演资源  release\n0  返回");
 	int n = choice("选择 › ");
 	if (n == 1) {
 		hosted_usage();
-		puts("\n串口中单独输入 .exit 返回菜单。\n启动设置只在本次菜单生效。\n修改设备不会热插拔，需关机后再启动。");
+		puts("\n串口中单独输入 .exit 返回菜单。\n用 5 → 3 保存已选虚拟机的设置。\n修改设备不会热插拔，需关机后再启动。");
 		return;
 	}
-	if (n == 2) {
-		defaults(m);
-		feedback("已重新读取默认设置。");
-		return;
-	}
-	if (n < 3 || n > 5) return;
+	if (n < 2 || n > 4) return;
 	if (!v->loaded || v->busy || v->owner) {
 		puts("需要空闲的手动加载模块。普通启动请用 1。");
 		return;
 	}
-	if (n == 5) {
+	if (n == 4) {
 		if (status_is(&v->s, "vm", "empty")) puts("没有预演资源需要释放。");
 		else if (confirm("释放当前后端的虚拟机资源？"))
 			invoke(m, v, "release", NULL);
@@ -949,16 +1015,164 @@ static void advanced(struct menu *m, const struct view *v)
 	}
 	char selected[128];
 	if (!online(&m->next.cfg, false) ||
-	    (n == 4 && (m->bad_dns || (!m->next.disk && !selected_disk(selected) &&
+	    (n == 3 && (m->bad_dns || (!m->next.disk && !selected_disk(selected) &&
 	     m->next.writable && !ext4_available())))) {
 		puts("请检查 CPU、磁盘和网络配置。");
 		return;
 	}
 	show_config(m);
-	if (n == 4)
+	if (n == 3)
 		puts("前台模式直接连接标准输入输出。\n请在客体内关机，.exit 不适用于前台模式。");
-	if (confirm(n == 3 ? "用 input 预演启动？" : "使用当前参数前台运行？"))
-		invoke(m, v, n == 3 ? "prepare" : "run", NULL);
+	if (confirm(n == 2 ? "用 input 预演启动？" : "使用当前参数前台运行？"))
+		invoke(m, v, n == 2 ? "prepare" : "run", NULL);
+}
+
+static int save_vm(struct menu *m, const char *name, bool replace)
+{
+	struct launch *o = &m->next;
+	struct profile p = {.ram = o->cfg.ram_mib};
+	char selected[128];
+	int library = o->disk ? 0 : selected_disk(selected);
+	if (library < 0 || m->bad_dns)
+		return 1;
+	p.rw = o->disk ? m->direct_rw : (library ? !squash_disk(selected) : o->writable);
+	strcpy(p.disk, o->disk	 ? o->disk
+		       : library ? selected
+		       : p.rw	 ? "../rootfs.ext4"
+				 : "../rootfs.squashfs");
+	for (unsigned i = 0; i < o->cfg.count; i++)
+		sprintf(p.pins + strlen(p.pins), "%s%u", i ? "," : "", o->cfg.host_cpu[i]);
+	if (o->dns)
+		strcpy(p.dns, o->dns);
+	if (o->kernel)
+		strcpy(p.kernel, o->kernel);
+	if (o->initrd)
+		strcpy(p.initrd, o->initrd);
+	if (o->append)
+		strcpy(p.append, o->append);
+	return profile_save(name, &p, replace);
+}
+
+static int load_vm(struct menu *m, const char *name)
+{
+	struct profile p;
+	struct hkvm_config cfg = {0};
+	struct in_addr addr;
+	if (profile_load(name, &p) || p.ram < MIN_MIB || p.ram > MAX_MIB ||
+	    !topology(&cfg, p.pins) || (*p.dns && inet_pton(AF_INET, p.dns, &addr) != 1))
+		return 1;
+#ifndef HOSTED_SLIRP
+	if (*p.dns) {
+		puts("此配置需要带网络支持的 VMM。");
+		return 1;
+	}
+#endif
+	cfg.ram_mib = p.ram;
+	m->next.cfg = cfg;
+	m->next.disk = strcpy(m->disk, p.disk);
+	m->next.writable = m->direct_rw = p.rw;
+	m->next.dns = *p.dns ? strcpy(m->server, p.dns) : NULL;
+	m->bad_dns = false;
+	m->next.kernel = *p.kernel ? strcpy(m->kernel, p.kernel) : NULL;
+	m->next.initrd = *p.initrd ? strcpy(m->initrd, p.initrd) : NULL;
+	m->next.append = *p.append ? strcpy(m->append, p.append) : NULL;
+	strcpy(m->vm, name);
+	return 0;
+}
+
+static void vm_menu(struct menu *m)
+{
+	title("虚拟机管理");
+	if (profile_list()) {
+		puts("请检查机器数据目录权限。");
+		return;
+	}
+	puts("1  用当前设置创建虚拟机    2  选择虚拟机\n"
+	     "3  保存当前虚拟机的修改    4  删除配置（保留磁盘）\n"
+	     "5  返回默认配置            0  返回\n"
+	     "在 4 中导入或选择磁盘。创建配置不会复制磁盘，同盘共享写入。");
+	int n = choice("选择 › ");
+	if (n < 1 || n > 5)
+		return;
+	if (n == 5) {
+		defaults(m);
+		if (module_install)
+			module_defaults(m);
+		feedback("已返回默认配置。");
+		return;
+	}
+	char name[66];
+	if (n == 3) {
+		if (!*m->vm) {
+			puts("请先创建或选择虚拟机。");
+			return;
+		}
+		strcpy(name, m->vm);
+	} else if (!line("虚拟机名称（英文、数字、点、横线或下划线）› ", name, sizeof(name)))
+		return;
+	if (n == 4) {
+		if (!confirm("仅删除该虚拟机配置，保留所有磁盘？"))
+			return;
+		if (profile_remove(name)) {
+			puts("删除失败，请先关机并检查名称。");
+			return;
+		}
+		if (!strcmp(name, m->vm)) {
+			defaults(m);
+			if (module_install)
+				module_defaults(m);
+		}
+		feedback("已删除虚拟机配置。");
+		return;
+	}
+	if (n == 1 || n == 3) {
+		show_config(m);
+		if (!confirm(n == 1 ? "确认按以上设置创建？" : "确认更新当前虚拟机配置？"))
+			return;
+		if (save_vm(m, name, n == 3)) {
+			puts("保存失败，请检查名称、磁盘、重名及关机状态。");
+			return;
+		}
+	}
+	if (load_vm(m, name)) {
+		puts("无法读取虚拟机配置。");
+		return;
+	}
+	feedback("已选择虚拟机。用 1 启动，修改后用 5 → 3 保存。");
+}
+
+static void initial_settings(struct menu *m)
+{
+	char cwd[256];
+	module_install = getcwd(cwd, sizeof(cwd)) && !strcmp(cwd, "/data/adb/hosted/machine");
+	defaults(m);
+	if (module_install)
+		module_defaults(m);
+}
+
+int vm_command(const char *action, const char *name)
+{
+	struct menu m = {.next.device = HIO_DEVICE};
+	initial_settings(&m);
+	if (!strcmp(action, "create")) {
+		if (save_vm(&m, name, false)) {
+			puts("无法创建，请先关机、选择磁盘并使用新名称。");
+			return 1;
+		}
+		return 0;
+	}
+	if (load_vm(&m, name)) {
+		puts("无法读取虚拟机配置。");
+		return 1;
+	}
+	show_config(&m);
+	if (!strcmp(action, "show"))
+		return 0;
+	if (strcmp(action, "start") || !online(&m.next.cfg, false))
+		return 1;
+	if (module_install && invoke(&m, NULL, "owned", NULL))
+		return 1;
+	return invoke(&m, NULL, module_install ? "start-loaded" : "start", NULL);
 }
 
 int hosted_menu(const char *device)
@@ -969,18 +1183,18 @@ int hosted_menu(const char *device)
 	tty = isatty(STDIN_FILENO);
 	color = tty && isatty(STDOUT_FILENO) && term && strcmp(term, "dumb") && !getenv("NO_COLOR");
 	setvbuf(stdin, NULL, _IONBF, 0);
-	defaults(&m);
-	char cwd[256];
-	module_install = getcwd(cwd, sizeof(cwd)) && !strcmp(cwd, "/data/adb/hosted/machine");
-	if (module_install) module_defaults(&m);
+	initial_settings(&m);
 	while (!done) {
 		struct view v = inspect(device);
-		title("Hosted Linux  /  虚拟机");
+		title("Hosted Linux");
 		show_state(&v);
-		putchar('\n');
-		show_config(&m);
-		puts("\n1  启动          2  进入串口\n3  CPU 与内存    4  磁盘与网络 · Linux 启动\n5  状态与日志    6  发送一行\n7  校验运行包    8  电源操作\n9  高级与帮助    0  退出菜单");
-		putchar('\n');
+		bool running = v.busy;
+		if (!running) {
+			putchar('\n');
+			config_summary(&m, false);
+		}
+		puts(running ? "\n1  电源操作    2  进入串口" : "\n1  启动        2  进入串口");
+		puts("3  启动配置    4  磁盘\n5  虚拟机      6  状态与维护\n0  退出菜单\n");
 		if (notice) {
 			puts(notice);
 			notice = NULL;
@@ -989,18 +1203,19 @@ int hosted_menu(const char *device)
 		hold = true;
 		int n = choice("选择 › ");
 		if (n == 0) break;
-		if (n == 10) continue;
+		if (n == -2) continue;
 		v = inspect(device);
 		switch (n) {
-		case 1: start(&m, &v); break;
-		case 2: serial(&m, &v, false); break;
-		case 3: compute(&m); break;
-		case 4: devices(&m); break;
-		case 5: monitor(&m, &v); break;
-		case 6: serial(&m, &v, true); break;
-		case 7: check_files(&m); break;
-		case 8: power(&m, &v); break;
-		case 9: advanced(&m, &v); break;
+		case 1:
+			if (running != v.busy) puts("状态已变化，请重新选择。");
+			else if (running) power(&m, &v);
+			else start(&m, &v);
+			break;
+		case 2: serial(&m, &v); break;
+		case 3: settings(&m); break;
+		case 4: disks(&m); break;
+		case 5: vm_menu(&m); break;
+		case 6: monitor(&m, &v); break;
 		default: puts("请输入菜单中的数字。"); break;
 		}
 		pause_menu();

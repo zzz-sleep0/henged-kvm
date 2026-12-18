@@ -55,5 +55,4 @@ done
 debugfs -w -f commands root.raw
 debugfs -R 'cat /etc/systemd/system/hosted-test.service' root.raw | cmp test.service -
 e2fsck -fn root.raw
-qemu-img convert -f raw -O qcow2 root.raw reboot-test.qcow2
-qemu-img check reboot-test.qcow2
+mv root.raw reboot-test.ext4

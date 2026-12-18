@@ -31,7 +31,7 @@ On an Android ARM64 test device, Arch Linux ARM booted to a systemd login on `hv
 
 A single device `/dev/hkvm` provides [management ioctls](abi/hosted-uapi.h) and [device frames](abi/hosted-io.h). Update the KO, guest and VMM together.
 
-In the `hosted` terminal menu, use **4 → 7** to import raw or QCOW2 disks, **4 → 8** for Linux direct boot (paired Image, initramfs and kernel arguments), and **4 → 9** for a direct disk path.
+In the terminal VMM, use **4 → 3** to copy an ext4 or SquashFS image from an absolute path, **4 → 4** to populate sparse ext4 from a rootfs tarball, or **4 → 8** to export an offline disk as tar. Use **3 → 6** for a matching external Hosted kernel, initramfs and boot arguments, and **4 → 9** for direct disk paths. Use **5** to create, select and save named VMs, then **1** to start one. Only one VM runs at a time. New QCOW2 imports are disabled. Existing linear Hosted copies can still be exported.
 
 See [Booting with an external Ubuntu initramfs](docs/EXTERNAL-INITRD.md) for the CLI, tested image and limitations (Chinese).
 
@@ -55,10 +55,11 @@ Enter a number followed by Enter. Choose **1 → 2** to start and attach, or **2
 
 | Keys | Actions |
 |---|---|
-| 3, 4 | Set vCPUs, pinning, RAM, storage and DNS for subsequent starts in this menu session |
-| 5, 6 | View status, console and device logs or send a line to hvc0 |
-| 7, 8 | Set up or verify the bundle, enter the console for a clean shutdown, or confirm a reset or forced stop |
-| 9 | View CLI help, restore defaults or operate a manually loaded backend |
+| 1 | While running, open power controls for shutdown via console, reset or forced stop |
+| 3 | Set vCPUs, pinning, RAM, networking and Linux boot options |
+| 4 | Manage disks and import or export a rootfs |
+| 5 | Create, select, save or delete VM profiles |
+| 6 | Inspect status and logs, verify the bundle or open advanced controls |
 
 After shutdown, unmount the image and choose **4 → 5** to grow the sparse ext4 disk to a new total size in whole GiB. Allow space for a copy of the data and filesystem metadata. Future writes consume host space. **4 → 6** shows actual allocation and manages one backup at `../rootfs.ext4.bak`. A successful grow or manual backup replaces the previous backup. Restore discards newer changes. After verifying boot, shut down and select **4 → 6 → 3** to delete the backup.
 
@@ -135,7 +136,7 @@ Skip the following build steps when using a machine package.
 
 1. **Guest** — Run [build-hosted](.github/workflows/build.yml) in GitHub Actions. The workflow applies the numbered patches to pinned Linux v7.4-rc5 on ARM64 with LLVM 18. Extract `guest-arm64-4k` and keep its directory layout, including `.config` and the ABI headers.
 2. **Host module** — Prepare a [matching Android kernel build tree](docs/LOCAL-KO-BUILD.md) with generated headers, symbol CRCs and the required BTF inputs. On native ARM64 Linux, set the paths below and use a fresh bundle directory.
-3. **VMM** — The default build runs offline tests without networking. For the network build, install development files and static libraries for libslirp, GLib and PCRE2.
+3. **VMM** — The default build runs offline tests without networking. For the network build, install development files and static libraries for libslirp, GLib and PCRE2. Disk conversion requires libarchive, libsquashfs, libext2fs and compression libraries. See the build workflow for the complete package list.
 
 ```sh
 GUEST_DIR=/path/to/guest-arm64-4k

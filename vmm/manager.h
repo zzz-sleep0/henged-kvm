@@ -27,3 +27,4 @@ int hosted_action(const struct launch *options, const char *action, const struct
 int hosted_menu(const char *device);
 void hosted_usage(void);
 int manage_disk(const char *device, bool grow);
+int vm_command(const char *action, const char *name);

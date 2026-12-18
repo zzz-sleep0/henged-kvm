@@ -19,6 +19,7 @@
 #include "../abi/hosted-io.h"
 #include "machine.h"
 #include "image.h"
+#include "profile.h"
 #include "lifecycle.h"
 #include "manager.h"
 
@@ -254,6 +255,9 @@ void hosted_usage(void)
 	     "Managed disk override: --disk FILE [--writable]\n"
 	     "hosted start-loaded [start options]  Use an already loaded backend\n"
 	     "hosted disk list | import NAME PATH | use NAME | default | delete NAME confirm\n"
+	     "hosted disk rootfs NAME /rootfs.tar[.gz|.xz|.zst|.bz2] MiB\n"
+	     "hosted disk export NAME_OR_ABSOLUTE_PATH /new.tar\n"
+	     "hosted vm list | create NAME | show NAME | start NAME | delete NAME confirm\n"
 	     "hosted disk-grow | disk-backup  Interactive disk tools\n"
 	     "hosted verify | log | send [LINE]\n"
 	     "hosted run --firmware INPUT --disk IMAGE [--writable] [--dns IPv4]\n"
@@ -307,6 +311,15 @@ int main(int argc, char **argv)
 			die("Open Hosted Linux WebUI once to initialize the data directory");
 	}
 
+	if (argc >= 2 && !strcmp(argv[1], "vm")) {
+		if (argc == 3 && !strcmp(argv[2],"list")) return profile_list();
+		if (argc == 4 && (!strcmp(argv[2],"create") || !strcmp(argv[2],"show") ||
+				  !strcmp(argv[2],"start"))) return vm_command(argv[2],argv[3]);
+		if (argc == 5 && !strcmp(argv[2],"delete") && !strcmp(argv[4],"confirm"))
+			return profile_remove(argv[3]);
+		hosted_usage();
+		return 1;
+	}
 	if (argc >= 2 && !strcmp(argv[1], "disk")) {
 		if (argc == 2) { hosted_usage(); return 0; }
 		if (argc == 5 && !strcmp(argv[2], "import") && argv[4][0] != '/')
@@ -417,7 +430,7 @@ int hosted_action(const struct launch *options, const char *action, const struct
 	if (!options->disk && (library || (start && !preloaded))) {
 		int which = selected_disk(selected);
 		if (which < 0 || (library && !which)) fail("Invalid selected disk", NULL);
-		if (which) { path = selected; writable = true; }
+		if (which) { path = selected; writable = !squash_disk(path); }
 	}
 	struct snapshot s;
 	int disk = -1;
@@ -449,7 +462,7 @@ int hosted_action(const struct launch *options, const char *action, const struct
 		uint64_t size = info.st_size, base;
 		if (S_ISREG(info.st_mode) && image_offset(disk, &size, &base)) die(path);
 	}
-	if (start) background_start(&device_fd, preloaded, writable || options->disk);
+	if (start) background_start(&device_fd, preloaded, writable || options->disk || path == selected);
 	device_fd = open(device, ((run || prepare) ? O_RDWR : status ? O_RDONLY : O_WRONLY)
 			 | O_CLOEXEC | O_NONBLOCK);
 	if (device_fd < 0 && errno == ENOENT && (status || stop) && !strcmp(device, HIO_DEVICE)) {

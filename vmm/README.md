@@ -13,28 +13,25 @@
 
 | 按键 | 功能 |
 |---|---|
-| 1 | 预览配置，选 1 后台启动或 2 启动并进入串口 |
-| 2 | 连接当前目录的 hvc0，在空行输入 `.exit` 返回菜单 |
-| 3 | 修改 vCPU 数、绑核或内存。绑核可输入 `6 2 4` 或 `6,2,4`，自动设为三核。内存范围为 160–2048 MiB |
-| 4 | 下次使用临时写入层或已有的 ext4 持久盘，设置 IPv4 DNS 或关闭网卡。还可进入磁盘库、Linux 启动设置和路径直连。无网络版会标明限制 |
-| 5 | 查看 vCPU、活跃掩码、调用计数、串口日志、VMM 日志或原始 HKVM_STATUS |
-| 6 | 向当前串口发送一行。请勿在这里输入口令 |
-| 7 | 校验安装。首次使用时确认底盘来源，程序核验 SHA256SUMS 和 KMI 后为自备底盘记录哈希。已有 checksums 不会被改写 |
-| 8 | 串口内正常关机，或另行确认重置、强制停止。菜单不会自动发送关机命令 |
-| 9 | 命令用法、恢复默认设置、手动加载模块后的预演、前台运行和资源释放 |
+| 1 | 关机时选择后台启动或启动并进入串口。运行时可进入串口关机、重置或强制停止 |
+| 2 | 连接 hvc0，单独输入 `.exit` 返回菜单 |
+| 3 | 核数、绑核、内存、网络和 Linux 直接启动设置 |
+| 4 | 切换临时或持久盘，导入、创建、管理和导出磁盘 |
+| 5 | 创建、选择、保存、删除虚拟机配置或恢复默认设置 |
+| 6 | 查看状态与日志，校验运行包，进入高级操作和帮助 |
 
 ### Linux 直接启动
 
 | 菜单 | 操作 |
 |---|---|
-| 4 → 7 → 1 | 输入名称和源文件绝对路径，导入 raw ext4 或独立 QCOW2 到私有目录。确认后选为终端启动盘。 |
-| 4 → 8 → 1 / 2 | 使用配套内核或指定本地 Image。启动时校验与 input 内的 Hosted Image 完全一致。 |
-| 4 → 8 → 3 / 4 | 自动检测或要求从磁盘读取 initramfs。Ubuntu Noble 官方镜像建议保留自动检测。 |
-| 4 → 8 → 5 / 6 | 使用内置 /init 或输入外部 initramfs 的绝对路径。 |
-| 4 → 8 → 7 / 8 | 设置或清除追加参数。手动指定时记得提供根设备，例如 `root=/dev/vda1 rw`。 |
+| 4 → 3 | 输入名称和源文件绝对路径，导入 raw ext4 或 SquashFS 到私有目录。确认后选为终端启动盘。 |
+| 3 → 6 → 1 / 2 | 使用配套内核或指定本地 Image。启动时校验与 input 内的 Hosted Image 完全一致。 |
+| 3 → 6 → 3 / 4 | 自动检测或要求从磁盘读取 initramfs。用于旧版线性盘。 |
+| 3 → 6 → 5 / 6 | 使用内置 /init 或输入外部 initramfs 的绝对路径。 |
+| 3 → 6 → 7 / 8 | 设置或清除追加参数。手动指定时记得提供根设备，例如 `root=/dev/vda1 rw`。 |
 | 4 → 9 → 1 / 2 / 3 | 只读直连、确认后直接写原盘、取消直连。支持 raw 和 Hosted 导入后的线性 QCOW2。 |
 
-直连路径在本次菜单内优先于磁盘库。选择库中的启动盘会取消直连。退出后保留磁盘库的选择，其他启动参数随本次菜单结束而清除。通过 1 查看启动预览。详见[原版 initramfs 与磁盘布局](../docs/EXTERNAL-INITRD.md)。
+直连路径在本次菜单内优先于磁盘库。选择库中的启动盘会取消直连。退出后保留磁盘库的选择，未保存的启动参数随本次菜单结束而清除。通过 1 查看启动预览。详见[原版 initramfs 与磁盘布局](../docs/EXTERNAL-INITRD.md)。
 
 关机并确认镜像未挂载后，选 **4 → 5** 输入目标总容量（整数 GiB）。稀疏扩容需要容纳数据副本和文件系统元数据，后续写入也会消耗宿主空间。**4 → 6** 可查看实占及管理唯一备份 `../rootfs.ext4.bak`。扩容成功或手动备份成功会替换旧备份。恢复会丢弃备份后的修改。启动验证后，关机并选 **4 → 6 → 3** 可删除备份。
 
@@ -123,34 +120,35 @@ Guest 使用 virtio-net 的 RX 和 TX 队列。VMM 直接在队列和 libslirp �
 
 直接启动 VMM 时执行 `./hosted run --firmware input --writable --disk /path/to/rootfs.ext4`。
 
-### 终端磁盘库
+### 磁盘库与命名虚拟机
 
-在模块的 `/data/adb/hosted/machine` 目录运行。进入菜单 **4 → 7**，按提示输入副本名称和源文件的绝对路径。也可使用以下命令。
+从模块的 `/data/adb/hosted/machine` 或独立运行包的 machine 目录执行。使用可信的 ARM64 系统，先关机、卸载镜像。选择以下一种来源，名称不可重复。
 
 ```sh
-./hosted disk import arch /sdcard/Download/arch.qcow2
+./hosted disk import debian /sdcard/Download/debian.ext4
+./hosted disk import base /sdcard/Download/rootfs.squashfs
+./hosted disk rootfs arch /sdcard/Download/arch-rootfs.tar.gz 4096
+```
+
+- **4 → 3** 从任意可读的绝对路径复制普通文件到 `../disks/`。整盘 raw ext4 使用持久写入，SquashFS 使用只读底盘和临时写入层。拒绝新导入 QCOW2。旧版 Hosted 线性副本仍可使用和导出。
+- **4 → 4** 把 tar、tar.gz、tar.xz、tar.zst 或 tar.bz2 解包到私有临时目录，用宿主的 `mke2fs -d` 创建稀疏 ext4。容量为 64–131072 MiB。需要同时容纳解包文件和镜像实占空间。压缩包顶层应直接包含 etc、usr 等目录。不会替你设置登录账户、修改 fstab 或安装 init。
+- **4 → 8** 从磁盘名、绝对路径或当前盘导出未压缩的 tar。只导出根文件系统，不含独立分区、RAM 写入层、虚拟机配置及磁盘布局。支持 ext4、SquashFS 和旧版线性盘中的单一 Linux 根分区。请先正常关机，需要回放日志的 ext4 会被拒绝。保留常规权限、数字属主、软硬链接，暂不迁移扩展属性（含文件 capabilities）、ACL 和套接字。请保留原盘备份。
+- **5 → 1** 将当前磁盘路径、读写模式、CPU、绑核、内存、DNS、外置内核和 initramfs 路径及启动参数保存到 `../vms/`。先用 **4 → 7** 选盘，再用 **3** 和 **4** 配置。外置内核仍须和配套 Hosted Image 逐字节一致，普通发行版内核无法使用。
+- **5 → 2** 选择已保存的虚拟机，再用 **1** 启动。修改后用 **5 → 3** 显式保存，下次进入菜单重新选择。**5 → 4** 仅删除配置。**5 → 5** 返回默认设置。一次只能运行一台，串口与电源操作作用于实际运行中的实例。多份配置若引用同一磁盘会共享写入，独立系统请分别导入。
+
+```sh
 ./hosted disk list
 ./hosted disk use arch
-./hosted
+./hosted vm create work
+./hosted vm list
+./hosted vm show work
+./hosted vm start work
+./hosted console
+# 在客体内正常关机，等待 VMM 退出
+./hosted disk export arch /sdcard/Download/work.tar
 ```
 
-使用主菜单 1 启动。磁盘库选择跨终端会话保存，WebUI 继续使用原配置。关机后运行 `./hosted disk default` 恢复默认盘，`./hosted disk delete arch confirm` 永久删除未选中的私有副本。默认盘的扩容和备份不作用于磁盘库。
-
-源文件须为可信、离线的 ARM64 Linux 整盘 ext4，支持 raw 和独立、无加密、无内部快照的普通 QCOW2 v2/v3，虚拟容量上限 128 GiB。支持 zlib 压缩簇。QCOW2 可带标准 512 字节扇区 GPT，要求仅有一个 Linux filesystem 类型的 ext4 分区。当根分区是第 1 项时，VirtIO 提供完整 GPT 磁盘，Hosted initramfs 从 vda1 挂载根目录，其他分区由发行版挂载。其他根分区编号沿用旧行为，只向 Guest 提供根分区。暂不支持后备链或扩展 L2。导入至 `../disks/`，同名拒绝覆盖。QCOW2 副本重排为 64 KiB 簇的 v3 镜像，映射固定，宿主稀疏文件按写入分配空间。外部工具重排过的副本需重新导入。原始镜像和默认盘保持独立。
-
-### Ubuntu 官方原盘验收
-
-从 [Ubuntu Noble 官方目录](https://cloud-images.ubuntu.com/noble/current/) 下载 `noble-server-cloudimg-arm64.img`，对照同一批次的 SHA256SUMS 校验。使用更新后的配套 KO、Hosted 内核和 VMM。在手机上手动加载 KO 后，从 machine 目录执行
-
-```sh
-./hosted disk import noble /sdcard/Download/noble-server-cloudimg-arm64.img
-./hosted disk use noble
-./hosted
-```
-
-在菜单里启用网络，选择启动并进入串口。使用全新导入的副本，不改 fstab、账户和服务，不注入启动脚本。导入重排 QCOW2 容器，保留磁盘扇区内容。首次开机后发行版本身会写入副本。
-
-验收时记录 vda1、vda15、vda16，确认 /boot 和 /boot/efi 挂载成功、multi-user.target 到达、hvc0 显示登录提示，另查 FAILED 和超时。官方云镜像需要独立的账户配置，看到登录提示不代表已经验证交互登录。此流程使用 Hosted 内核和 initramfs，不执行镜像自带的 EFI 引导器和 Ubuntu 内核。
+CLI 创建时使用当前选盘与默认设置。在模块安装目录使用 `vm start` 前请手动加载 KO。WebUI 的默认盘配置独立。用 `./hosted vm delete work confirm` 删除配置，`./hosted disk default` 取消库选盘。只有未选中且无配置引用的磁盘才能用 `./hosted disk delete arch confirm` 删除。默认盘的扩容和备份不作用于磁盘库。
 
 ### Ubuntu 重启回归（改盘，仅用于自动化测试）
 
@@ -160,6 +158,6 @@ Guest 使用 virtio-net 的 RX 和 TX 队列。VMM 直接在队列和 libslirp �
 sh scripts/prepare-ubuntu-test.sh noble-server-cloudimg-arm64.img ubuntu-test
 ```
 
-脚本只生成一次性测试盘。它提取根分区，移除独立启动分区挂载，禁用 cloud-init、multipath、Snap 和等待网络的服务，加入自动回归服务。不要将此镜像作为日常系统。导入 ubuntu-test/reboot-test.qcow2 后启动，预期串口依次出现 UBUNTU-FIRST-BOOT、重启、UBUNTU-REBOOT-PASS，随后自动关机。再次测试请重新导入干净副本。
+脚本只生成一次性测试盘。它提取根分区，移除独立启动分区挂载，禁用 cloud-init、multipath、Snap 和等待网络的服务，加入自动回归服务。不要将此镜像作为日常系统。导入 ubuntu-test/reboot-test.ext4 后启动，预期串口依次出现 UBUNTU-FIRST-BOOT、重启、UBUNTU-REBOOT-PASS，随后自动关机。再次测试请重新导入干净副本。
 
 Guest 发起 HOSTED_STOP_REBOOT 时，KO 在同一 VMM 会话内重置设备、重建内存并重新进入客体。HOSTED_STOP_POWEROFF 不触发重启。

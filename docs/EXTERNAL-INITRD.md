@@ -1,11 +1,10 @@
 # 使用外部 initramfs
 
-### 直接从 Ubuntu 磁盘启动
+### 旧版 Ubuntu 线性磁盘
 
-在 machine 目录手动加载配套 KO 后，首次导入磁盘。以后运行第二条命令即可，菜单选盘启动也会使用相同的检测逻辑。
+仅适用于旧版本已导入的 noble 副本。当前版本不再导入 QCOW2。新系统请使用 rootfs 压缩包或整盘 ext4。在 machine 目录手动加载配套 KO 后运行以下命令。
 
 ```sh
-./hosted disk import noble /sdcard/Download/noble-server-cloudimg-arm64.img
 ./hosted start-loaded --disk ../disks/noble --writable --memory 1536 --cpus 4 --dns 1.1.1.1
 ./hosted console
 ```
@@ -27,7 +26,6 @@ guestfish --ro -a noble-server-cloudimg-arm64.img -m /dev/sda16 \
 将这两个文件复制到手机。手动加载配套 KO，进入 machine 目录，首次导入一个新副本后启动。
 
 ```sh
-./hosted disk import noble /sdcard/Download/noble-server-cloudimg-arm64.img
 ./hosted start-loaded --cpus 4 --memory 1536 --dns 1.1.1.1 \
   --disk ../disks/noble --writable \
   --initrd /sdcard/Download/noble.initrd \

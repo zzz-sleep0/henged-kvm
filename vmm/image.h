@@ -1,8 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #pragma once
 #include <stdint.h>
+#include <stddef.h>
+#include <stdbool.h>
+bool squash_disk(const char *path);
 int image_offset(int fd, uint64_t *bytes, uint64_t *base);
 int disk_command(int argc, char **argv);
 int selected_disk(char path[128]);
-#include <stddef.h>
 int disk_initrd(int fd, void **archive, size_t *length);
+int root_view(int fd, uint64_t *bytes, uint64_t *base);
+int rootfs_export(const char *src, const char *out);
+int rootfs_import(const char *src, const char *out, const char *size);

@@ -31,7 +31,7 @@ Hosted Linux 可以在不依赖 EL2 的 Android ARM64 宿主上运行一个独�
 
 通过单一设备 `/dev/hkvm` 提供[管理 ioctl](abi/hosted-uapi.h) 和[设备帧](abi/hosted-io.h)。请配套更新 KO、Guest 和 VMM。
 
-运行 `hosted`，按 **4 → 7** 导入 raw 或 QCOW2 磁盘，**4 → 8** 配置 Linux 直接启动（配套内核、initramfs 和内核参数），**4 → 9** 直连磁盘路径。
+运行终端版 `hosted`，按 **4 → 3** 从绝对路径复制 ext4 或 SquashFS，或按 **4 → 4** 把 rootfs 压缩包写入稀疏 ext4。按 **4 → 8** 将离线盘导出为 tar。**3 → 6** 设置外置配套内核、initramfs 与启动参数，**4 → 9** 直连磁盘。用 **5** 创建、切换和保存[命名虚拟机](vmm/README.md#磁盘库与命名虚拟机)，再选 **1** 启动。一次运行一台。已停止新导入 QCOW2，旧版 Hosted 线性副本仍可导出。
 
 参见[使用 Ubuntu 原版 initramfs 启动](docs/EXTERNAL-INITRD.md)，了解命令行、验证镜像和已知限制。
 
@@ -55,10 +55,11 @@ cd /data/local/tmp/hl/machine
 
 | 入口 | 操作 |
 |---|---|
-| 3、4 | 设置下次启动的 vCPU 数、绑核、内存、临时或持久盘及 DNS。设置仅在本次菜单有效 |
-| 5、6 | 查看状态、串口和设备日志，或向当前串口发送一行文本 |
-| 7、8 | 首次配置或校验运行包，进入客体正常关机，或确认重置、强制停止 |
-| 9 | 查看命令用法、恢复默认设置，操作手动加载的后端 |
+| 1 | 已启动时显示电源操作，可进入串口关机、重置或强制停止 |
+| 3 | 核数、绑核、内存、网络和 Linux 启动 |
+| 4 | 管理磁盘，导入或导出 rootfs |
+| 5 | 创建、选择、保存或删除虚拟机配置 |
+| 6 | 状态、日志、校验和高级操作 |
 
 关机并确认镜像未挂载后，选 **4 → 5** 输入目标总容量（整数 GiB）。稀疏扩容需要容纳数据副本和文件系统元数据，后续写入也会消耗宿主空间。**4 → 6** 可查看实占及管理唯一备份 `../rootfs.ext4.bak`。扩容成功或手动备份成功会替换旧备份。恢复会丢弃备份后的修改。启动验证后，关机并选 **4 → 6 → 3** 可删除备份。
 
@@ -135,7 +136,7 @@ sha256sum ../rootfs.squashfs >> checksums
 
 1. **客体内核**　通过 GitHub Actions 运行 [build-hosted](.github/workflows/build.yml)。工作流在 ARM64 环境上按编号应用补丁，使用 LLVM 18 构建固定版本的 Linux v7.4-rc5。解压 `guest-arm64-4k`，保留目录结构、隐藏文件 `.config` 和 ABI 头文件。
 2. **宿主模块**　准备[与目标 Android 内核匹配的构建目录](docs/LOCAL-KO-BUILD.md)，包括生成的头文件、符号 CRC 和所需的 BTF 文件。在原生 ARM64 Linux 环境中设置下方路径，使用新的打包目录。
-3. **用户态 VMM**　默认构建可运行无需联网的离线测试。网络版还需安装 libslirp、GLib 和 PCRE2 的开发文件与静态库。
+3. **用户态 VMM**　默认构建可运行无需联网的离线测试。网络版还需安装 libslirp、GLib 和 PCRE2 的开发文件与静态库。 磁盘转换需要 libarchive、libsquashfs、libext2fs 及压缩库，完整依赖列表见构建工作流。
 
 ```sh
 GUEST_DIR=/path/to/guest-arm64-4k

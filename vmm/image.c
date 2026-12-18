@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* Import standalone QCOW2 into a linear v3 image. All mappings are private
- * and immutable. Sparse allocation and discard happen in the host filesystem. */
+/* Only read legacy linear QCOW2 layouts. New library disks are raw. */
 #include <dirent.h>
 #include <endian.h>
 #include <errno.h>
@@ -15,6 +14,7 @@
 #include <unistd.h>
 #include <zlib.h>
 #include "image.h"
+#include "profile.h"
 #include "../abi/hosted-uapi.h"
 #include <ext2fs/ext2fs.h>
 #include <sys/mman.h>
@@ -45,13 +45,12 @@ static int io(int fd, void *buf, size_t len, uint64_t off, bool write)
 }
 
 /* Header, L1, refcount table, refcount blocks, L2 tables, guest data. */
-static int layout(int fd, uint64_t size, uint64_t *base, bool create)
+static int layout(int fd, uint64_t size, uint64_t *base)
 {
 	if (!size || size>LIMIT || size%512) return -1;
 	uint64_t clusters=ceildiv(size,C), l2=ceildiv(clusters,C/8);
 	uint64_t refs=ceildiv(3+l2+clusters,C/2-1), first=3+refs+l2;
 	*base=first*C;
-	if (create && ftruncate(fd,*base+size)) return -1;
 	unsigned char block[C], actual[C];
 	for (uint64_t i=0;i<first;i++) {
 		memset(block,0,C);
@@ -72,9 +71,7 @@ static int layout(int fd, uint64_t size, uint64_t *base, bool create)
 			for (uint64_t j=0;j<C/8 && start+j<clusters;j++)
 				put64(block+8*j,COPY | ((first+start+j)*C));
 		}
-		if (create) {
-			if (io(fd,block,C,i*C,true)) return -1;
-		} else if (io(fd,actual,C,i*C,false) || memcmp(actual,block,C)) return -1;
+		if (io(fd,actual,C,i*C,false) || memcmp(actual,block,C)) return -1;
 	}
 	return 0;
 }
@@ -119,29 +116,6 @@ static int partition(int fd, uint64_t *bytes, uint64_t *base, bool export_disk, 
 	return 0;
 }
 
-/* A compressed L2 descriptor counts sectors including the leading offset.
- * The final sector can contain the beginning of the next stream. */
-static int inflate_cluster(int src, int dst, uint64_t desc, unsigned bits,
-			   uint64_t where, uint64_t remaining)
-{
-	unsigned shift=62-(bits-8);
-	uint64_t offset=desc&((1ULL<<shift)-1);
-	size_t len=(((desc&~(1ULL<<62))>>shift)+1)*512-(offset&511);
-	size_t cluster=1U<<bits;
-	unsigned char *buf=malloc(len+cluster);
-	if (!buf) return -1;
-	z_stream z={.next_in=buf,.avail_in=len,.next_out=buf+len,.avail_out=cluster};
-	int rc=-1;
-	if (!io(src,buf,len,offset,false) && inflateInit2(&z,-12)==Z_OK) {
-		int result=inflate(&z,Z_FINISH);
-		if (result==Z_STREAM_END && z.total_out==cluster)
-			rc=io(dst,buf+len,remaining<cluster ? remaining : cluster,where,true);
-		inflateEnd(&z);
-	}
-	free(buf);
-	return rc;
-}
-
 static int image_view(int fd, uint64_t *bytes, uint64_t *base, bool export_disk)
 {
 	unsigned char h[32];
@@ -151,8 +125,8 @@ static int image_view(int fd, uint64_t *bytes, uint64_t *base, bool export_disk)
 	if (get32(h)!=MAGIC) return 0;
 	if (io(fd,h,sizeof(h),0,false)) return -1;
 	uint64_t size=get64(h+24);
-	if (layout(fd,size,base,false) || *bytes!=size+*base) {
-		fprintf(stderr,"Invalid or non-linear QCOW2. Import with hosted disk import first.\n");
+	if (layout(fd,size,base) || *bytes!=size+*base) {
+		fprintf(stderr,"Invalid or non-linear QCOW2. QCOW2 import is no longer supported.\n");
 		errno=EINVAL;
 		return -1;
 	}
@@ -160,58 +134,45 @@ static int image_view(int fd, uint64_t *bytes, uint64_t *base, bool export_disk)
 	return partition(fd,bytes,base,export_disk,false);
 }
 
+int root_view(int fd, uint64_t *bytes, uint64_t *base)
+{
+	if (image_view(fd,bytes,base,false)) return -1;
+	return *base ? 0 : partition(fd,bytes,base,false,false);
+}
+
 int image_offset(int fd, uint64_t *bytes, uint64_t *base)
 {
 	return image_view(fd,bytes,base,true);
 }
 
-static int extract(int src,int dst,uint64_t length)
+static bool squash_fd(int fd)
 {
-	unsigned char h[104], entry[8], buf[C];
+	char magic[4];
+	return !io(fd,magic,4,0,false) && !memcmp(magic,"hsqs",4);
+}
+
+bool squash_disk(const char *path)
+{
+	int fd=open(path,O_RDONLY|O_NONBLOCK|O_NOFOLLOW);
+	if (fd<0) return false;
+	bool ro=squash_fd(fd);
+	close(fd);
+	return ro;
+}
+
+static int extract(int src, int dst, uint64_t length)
+{
+	unsigned char buf[C];
 	static const unsigned char zeros[C];
-	uint64_t size=length, base=0, cluster=C, l1=0, table=0;
-	if (io(src,h,sizeof(h),0,false)) return -1;
-	bool qc=get32(h)==MAGIC;
-	if (qc) {
-		uint32_t version=get32(h+4), bits=get32(h+20);
-		size=get64(h+24);
-		if ((version!=2 && version!=3) || bits<9 || bits>21 || get64(h+8) ||
-		    get32(h+16) || get32(h+32) || get32(h+60) ||
-		    (version==3 && (get64(h+72) || get32(h+100)<104))) return -1;
-		cluster=1ULL<<bits;
-		l1=get64(h+40);
-		if (!l1 || l1%cluster || l1>=length || !size || size>LIMIT ||
-		    ceildiv(size,cluster*cluster/8)>get32(h+36) || layout(dst,size,&base,true)) return -1;
-	} else if (!size || size>LIMIT || size%512 || ftruncate(dst,size)) return -1;
-	for (uint64_t off=0;off<size;off+=cluster) {
-		uint64_t pos=off;
-		if (qc) {
-			uint64_t index=off/cluster, slot=index%(cluster/8);
-			if (!slot) {
-				if (io(src,entry,8,l1+index/(cluster/8)*8,false)) return -1;
-				table=get64(entry)&~COPY;
-				if (table%cluster || table>length || (table && length-table<cluster)) return -1;
-			}
-			if (!table) continue;
-			if (io(src,entry,8,table+slot*8,false)) return -1;
-			pos=get64(entry)&~COPY;
-			if (pos&(1ULL<<62)) {
-				if (inflate_cluster(src,dst,pos,get32(h+20),base+off,size-off)) return -1;
-				continue;
-			}
-			if (!pos || (pos&1)) continue;
-			if (pos%cluster || pos>=length) return -1;
-		}
-		for (uint64_t j=0;j<cluster && off+j<size;j+=C) {
-			size_t n=cluster<C ? cluster : C;
-			if (n>size-off-j) n=size-off-j;
-			if (io(src,buf,n,pos+j,false) ||
-			    (memcmp(buf,zeros,n) && io(dst,buf,n,base+off+j,true))) return -1;
-		}
+	if (length < 2048 || length > LIMIT || length % 512 ||
+	    io(src,buf,4,0,false) || get32(buf)==MAGIC ||
+	    (!squash_fd(src) && (io(src,buf,2,1080,false) || buf[0]!=0x53 || buf[1]!=0xef)) ||
+	    ftruncate(dst,length)) return -1;
+	for (uint64_t off=0; off<length; off+=C) {
+		size_t n=length-off<C ? length-off : C;
+		if (io(src,buf,n,off,false) ||
+		    (memcmp(buf,zeros,n) && io(dst,buf,n,off,true))) return -1;
 	}
-	if (qc && partition(dst,&size,&base,false,false)) return -1;
-	if (size<2048 || io(dst,buf,2,base+1080,false) || buf[0]!=0x53 || buf[1]!=0xef)
-		return -1;
 	return 0;
 }
 
@@ -242,7 +203,7 @@ static int import_disk(const char *src,const char *path)
 	if (extract(in,out,st.st_size) || fsync(out) || fstat(in,&after) ||
 	    after.st_size!=st.st_size || after.st_mtim.tv_sec!=st.st_mtim.tv_sec ||
 	    after.st_mtim.tv_nsec!=st.st_mtim.tv_nsec) {
-		fprintf(stderr,"导入失败，请检查空间及源盘。仅支持整盘 ext4 或独立的 QCOW2 v2/v3 ext4。\n");
+		fprintf(stderr,"导入失败，请检查空间及源盘。仅支持整盘 raw ext4 或 SquashFS。\n");
 		goto done;
 	}
 	if (link(temp,path)) goto done;
@@ -273,18 +234,29 @@ static int command(int argc,char **argv)
 			unsigned char h[32];
 			int fd=openat(dirfd(d),e->d_name,O_RDONLY|O_NOFOLLOW);
 			if (fd<0) continue;
+			bool sq=squash_fd(fd);
 			bool qc=!io(fd,h,32,0,false) && get32(h)==MAGIC;
 			close(fd);
 			printf("%c %s  %s  %.1f / %.1f MiB\n",selected && !strcmp(current+strlen(DIRNAME),e->d_name)?'*':' ',
-			       e->d_name,qc?"QCOW2":"raw", (qc?get64(h+24):(uint64_t)st.st_size)/1048576.,st.st_blocks/2048.);
+			       e->d_name,sq?"SquashFS":qc?"旧版线性盘":"raw", (qc?get64(h+24):(uint64_t)st.st_size)/1048576.,st.st_blocks/2048.);
 		}
 		closedir(d);
 		return 0;
 	}
 	if (argc==1 && !strcmp(argv[0],"default")) return selected && unlink(SELECTED);
+	if (argc==3 && !strcmp(argv[0],"export") && argv[2][0]=='/') {
+		const char *src=argv[1];
+		if (valid(src)) {
+			snprintf(path,sizeof(path),DIRNAME "%s",src);
+			src=path;
+		} else if (*src!='/') return 1;
+		return rootfs_export(src,argv[2]);
+	}
 	if (argc<2 || !valid(argv[1])) return 1;
 	snprintf(path,sizeof(path),DIRNAME "%s",argv[1]);
-	if (argc==3 && !strcmp(argv[0],"import")) {
+	if (argc==4 && !strcmp(argv[0],"rootfs") && argv[2][0]=='/')
+		return rootfs_import(argv[2],path,argv[3]);
+	if (argc==3 && !strcmp(argv[0],"import") && argv[2][0]=='/') {
 		if (!access(path,F_OK)) { puts("同名磁盘已存在"); return 1; }
 		return import_disk(argv[2],path);
 	}
@@ -295,8 +267,8 @@ static int command(int argc,char **argv)
 		int image=open(path,O_RDONLY|O_NOFOLLOW);
 		if (image<0) return 1;
 		unsigned char magic[2];
-		int invalid=image_view(image,&bytes,&base,false) || bytes<2048 ||
-			io(image,magic,2,base+1080,false) || magic[0]!=0x53 || magic[1]!=0xef;
+		int invalid=!squash_fd(image) && (image_view(image,&bytes,&base,false) || bytes<2048 ||
+			io(image,magic,2,base+1080,false) || magic[0]!=0x53 || magic[1]!=0xef);
 		close(image);
 		if (invalid) return 1;
 		char temp[]=DIRNAME ".select-XXXXXX";
@@ -310,7 +282,7 @@ static int command(int argc,char **argv)
 	if (argc==3 && !strcmp(argv[0],"delete") && !strcmp(argv[2],"confirm") && strcmp(current,path)) {
 		int fd=open(path,O_RDONLY|O_NOFOLLOW);
 		if (fd<0) return 1;
-		int rc=flock(fd,LOCK_EX|LOCK_NB) || unlink(path);
+		int rc=flock(fd,LOCK_EX|LOCK_NB) || profile_references(path) || unlink(path);
 		close(fd);
 		return rc;
 	}
