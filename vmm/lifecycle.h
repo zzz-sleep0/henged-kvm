@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #pragma once
-void background_start(int *device);
+void background_start(int *device, int preloaded);
 void wait_shutdown(void);
 void console_log(void);
 void menu_log(const char *name);

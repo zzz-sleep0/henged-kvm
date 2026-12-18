@@ -399,8 +399,10 @@ static void disk_usage(const char *label, const struct stat *st)
 	       st->st_blocks / 2048.0);
 }
 
-static void manage_disk(const char *device, enum disk_action action)
+int manage_disk(const char *device, bool grow)
 {
+	enum disk_action action = grow ? GROW : SAVE;
+	int result = 1;
 	struct view v = inspect(device);
 	struct stat st, bak, current;
 	char input[16], tmp[] = ROOT_DISK ".grow.XXXXXX", saved[80];
@@ -408,40 +410,40 @@ static void manage_disk(const char *device, enum disk_action action)
 
 	if (!ext4_available() || lstat(ROOT_DISK, &st)) {
 		puts("需要已有的 ../rootfs.ext4 普通镜像。");
-		return;
+		return 1;
 	}
 	bool exists = !lstat(BACKUP, &bak);
 	if ((!exists && errno != ENOENT) || (exists && !S_ISREG(bak.st_mode))) {
 		puts("备份路径异常。");
-		return;
+		return 1;
 	}
 	disk_usage("持久盘", &st);
 	if (exists) disk_usage("备份", &bak);
 	else puts("暂无备份。");
 	if (v.error || v.busy || v.owner) {
 		puts("请先正常关机，确认虚拟机已停止。");
-		return;
+		return 1;
 	}
 	off_t size = st.st_size;
 	if (action == GROW) {
 		if (!line("目标总容量（整数 GiB，0 取消）› ", input, sizeof(input)) ||
-		    !*input || !strcmp(input, "0")) return;
+		    !*input || !strcmp(input, "0")) return 1;
 		unsigned long gib = strtoul(input, NULL, 10);
 		if (input[strspn(input, "0123456789")] || gib > 0x7fffffffUL ||
 		    (off_t)(gib << 30) <= st.st_size) {
 			puts("请输入大于当前容量的整数，只支持扩容。");
-			return;
+			return 1;
 		}
 		size = (off_t)gib << 30;
 		printf("将稀疏扩至 %lu GiB，保留原盘备份。\n", gib);
 	} else {
 		puts("1  创建或更新备份\n2  从备份恢复\n3  删除备份\n0  返回");
 		int n = choice("选择 › ");
-		if (n < 1 || n > 3) return;
+		if (n < 1 || n > 3) return 1;
 		action = (enum disk_action)n;
 		if (action != SAVE && !exists) {
 			puts("没有可用备份。");
-			return;
+			return 1;
 		}
 		if (action == RESTORE) {
 			size = bak.st_size;
@@ -451,11 +453,11 @@ static void manage_disk(const char *device, enum disk_action action)
 	if (exists && (action == GROW || action == SAVE))
 		puts("成功后会替换上一份备份。");
 	if (action == DELETE_BACKUP) {
-		if (!confirm("确认已启动验证且不再需要回退？永久删除唯一备份？")) return;
-	} else if (!confirm("确认已正常关机且镜像未挂载？")) return;
+		if (!confirm("确认已启动验证且不再需要回退？永久删除唯一备份？")) return 1;
+	} else if (!confirm("确认已正常关机且镜像未挂载？")) return 1;
 	if (geteuid() || !private_dir(".") || !private_dir("..")) {
 		puts("需要 root 私有目录。");
-		return;
+		return 1;
 	}
 	dir = open("..", O_DIRECTORY | O_RDONLY | O_CLOEXEC);
 	lock = open("pid", O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
@@ -516,6 +518,7 @@ static void manage_disk(const char *device, enum disk_action action)
 	disk_usage(action == SAVE ? "备份" : "持久盘", &current);
 sync:
 	if (fsync(dir)) perror("目录同步失败，请核对镜像");
+	else result = 0;
 	goto out;
 error:
 	perror("磁盘操作失败");
@@ -528,6 +531,7 @@ out:
 	if (old >= 0) close(old);
 	if (lock >= 0) close(lock);
 	if (dir >= 0) close(dir);
+	return result;
 }
 
 static void devices(struct menu *m)
@@ -542,8 +546,8 @@ static void devices(struct menu *m)
 	puts("5  离线扩容持久盘\n6  磁盘备份管理\n0  返回");
 	switch (choice("选择 › ")) {
 	case 0: case 10: return;
-	case 5: manage_disk(m->next.device, GROW); return;
-	case 6: manage_disk(m->next.device, SAVE); return;
+	case 5: manage_disk(m->next.device, true); return;
+	case 6: manage_disk(m->next.device, false); return;
 	case 1: m->next.writable = false; break;
 	case 2:
 		if (!ext4_available()) {

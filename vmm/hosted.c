@@ -196,6 +196,8 @@ void hosted_usage(void)
 {
 	puts("hosted [menu]   Interactive manager / 中文菜单 (from machine/)\n"
 	     "hosted start [--cpus N] [--pin LIST] [--memory MiB] [--dns IPv4] (from machine/)\n"
+	     "hosted start-loaded [start options]  Use an already loaded backend\n"
+	     "hosted disk-grow | disk-backup  Interactive disk tools\n"
 	     "hosted verify | log | send [LINE]\n"
 	     "hosted run --firmware INPUT --disk IMAGE [--writable] [--dns IPv4]\n"
 	     "           [--memory MiB] [--cpus N] [--pin HOST0,HOST1,...]\n"
@@ -248,6 +250,8 @@ int main(int argc, char **argv)
 		console_send(argv[2]);
 		return 0;
 	}
+	if (argc == 2 && (!strcmp(argv[1], "disk-grow") || !strcmp(argv[1], "disk-backup")))
+		return manage_disk(device, !strcmp(argv[1], "disk-grow"));
 	if (argc == 2 && !strcmp(argv[1], "log")) {
 		console_log();
 		return 0;
@@ -280,7 +284,8 @@ int main(int argc, char **argv)
 		fail("Expected one action. See hosted --help", NULL);
 	const char *action = argv[optind];
 	bool run = !strcmp(action, "run"), prepare = !strcmp(action, "prepare");
-	bool start = !strcmp(action, "start");
+	bool preloaded = !strcmp(action, "start-loaded");
+	bool start = preloaded || !strcmp(action, "start");
 	if (!strcmp(action, "menu")) {
 		if (input || path || dns || writable || configured)
 			fail("Set launch options in the menu or use start", NULL);
@@ -318,7 +323,8 @@ int hosted_action(const struct launch *options, const char *action, const struct
 {
 	struct hkvm_config cfg = options->cfg;
 	const char *device = options->device, *dns = options->dns;
-	bool start = !strcmp(action, "start"), run = start || !strcmp(action, "run");
+	bool preloaded = !strcmp(action, "start-loaded");
+	bool start = preloaded || !strcmp(action, "start"), run = start || !strcmp(action, "run");
 	bool prepare = !strcmp(action, "prepare"), status = !strcmp(action, "status");
 	bool stop = !strcmp(action, "stop"), writable = options->writable;
 	const char *input = start ? "input" : options->input;
@@ -349,7 +355,7 @@ int hosted_action(const struct launch *options, const char *action, const struct
 		if (flock(disk, (writable ? LOCK_EX : LOCK_SH) | LOCK_NB))
 			die("Disk image is busy");
 	}
-	if (start) background_start(&device_fd);
+	if (start) background_start(&device_fd, preloaded);
 	device_fd = open(device, ((run || prepare) ? O_RDWR : status ? O_RDONLY : O_WRONLY)
 			 | O_CLOEXEC | O_NONBLOCK);
 	if (device_fd < 0 && errno == ENOENT && (status || stop) && !strcmp(device, HIO_DEVICE)) {
@@ -378,6 +384,8 @@ int hosted_action(const struct launch *options, const char *action, const struct
 			die("VMM device loop");
 		read_status(&s);
 		fprintf(stderr, "%s", s.line);
+		if (preloaded && status_is(&s, "state", "done") && !status_is(&s, "vm", "empty"))
+			issue(&s, "release");
 		return status_is(&s, "exit_reason", "stopped") || status_is(&s, "rc", "0") ? 0 : 1;
 	}
 	if (!strcmp(action, "reset") && (!status_is(&s, "op", "linux-boot") ||

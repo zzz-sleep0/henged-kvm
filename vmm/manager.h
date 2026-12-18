@@ -25,3 +25,4 @@ int default_network(char server[HOSTED_DNS_SIZE]);
 int hosted_action(const struct launch *options, const char *action, const struct snapshot *guard);
 int hosted_menu(const char *device);
 void hosted_usage(void);
+int manage_disk(const char *device, bool grow);

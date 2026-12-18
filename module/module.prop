@@ -1,0 +1,6 @@
+id=hosted_linux
+name=Hosted Linux
+version=0.2.0-dev
+versionCode=200
+author=Hosted Linux
+description=ARM64 EL1 · 在 WebUI 首次手动加载内核模块。默认不开机加载，不自动启动客体。

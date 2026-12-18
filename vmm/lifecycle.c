@@ -164,7 +164,7 @@ static int local_file(const char *name, int flags)
 	return fd;
 }
 
-void background_start(int *device)
+void background_start(int *device, int preloaded)
 {
 	struct stat st;
 	int lock, ko, keys, out, err;
@@ -175,17 +175,19 @@ void background_start(int *device)
 		reject("Start as root in a private root-owned machine directory");
 	lock = local_file("pid", O_RDWR | O_CREAT);
 	if (flock(lock, LOCK_EX | LOCK_NB)) error_exit("Instance busy");
-	if (!access("/sys/module/hosted_guest", F_OK)) reject("Backend already loaded");
+	if (!preloaded && !access("/sys/module/hosted_guest", F_OK)) reject("Backend already loaded");
 	check_bundle();
 	if (mkfifo("keys", 0600) && errno != EEXIST) error_exit("keys");
 	keys = local_file("keys", O_RDWR | O_NONBLOCK);
 	if (fstat(keys, &st) || !S_ISFIFO(st.st_mode) || st.st_uid || fchmod(keys, 0600))
 		reject("Expected private keys FIFO");
-	ko = local_file("hosted_guest.ko", O_RDONLY);
-	if (syscall(SYS_finit_module, ko, "", 0)) error_exit("Load hosted_guest");
-	close(ko);
-	active_fd = device;
-	if (atexit(unload)) { unload(); reject("Cannot register cleanup"); }
+	if (!preloaded) {
+		ko = local_file("hosted_guest.ko", O_RDONLY);
+		if (syscall(SYS_finit_module, ko, "", 0)) error_exit("Load hosted_guest");
+		close(ko);
+		active_fd = device;
+		if (atexit(unload)) { unload(); reject("Cannot register cleanup"); }
+	}
 	for (int i = 0; i < 50 && access(HIO_DEVICE, F_OK); i++) usleep(100000);
 	if (stat(HIO_DEVICE, &st) || !S_ISCHR(st.st_mode)) reject("Missing " HIO_DEVICE);
 	out = local_file("console", O_WRONLY | O_CREAT | O_TRUNC);
