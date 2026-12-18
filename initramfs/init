@@ -31,6 +31,7 @@ ROOTDEV=/dev/vda
 if [ -b "$ROOTDEV" ]; then
 	if [ "$(cat /sys/block/vda/ro)" = 0 ]; then
 		mkdir -p /newroot
+		[ ! -b /dev/vda1 ] || ROOTDEV=/dev/vda1
 		if /bin/busybox mount -t ext4 -o rw "$ROOTDEV" /newroot; then
 			echo "hosted persistent ext4 root ready"
 			exec /bin/busybox switch_root /newroot /sbin/init

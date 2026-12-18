@@ -123,9 +123,23 @@ Guest 使用 virtio-net 的 RX 和 TX 队列。VMM 直接在队列和 libslirp �
 
 使用主菜单 1 启动。磁盘库选择跨终端会话保存，WebUI 继续使用原配置。关机后运行 `./hosted disk default` 恢复默认盘，`./hosted disk delete arch confirm` 永久删除未选中的私有副本。默认盘的扩容和备份不作用于磁盘库。
 
-源文件须为可信、离线的 ARM64 Linux 整盘 ext4，支持 raw 和独立、无加密、无内部快照的普通 QCOW2 v2/v3，虚拟容量上限 128 GiB。支持 zlib 压缩簇。QCOW2 可带标准 512 字节扇区 GPT，要求仅有一个 Linux filesystem 类型的 ext4 分区。仅将该分区呈现为 vda。其他分区不会挂入客体，需提前处理 fstab。暂不支持后备链或扩展 L2。导入至 `../disks/`，同名拒绝覆盖。QCOW2 副本重排为 64 KiB 簇的 v3 镜像，映射固定，宿主稀疏文件按写入分配空间。外部工具重排过的副本需重新导入。原始镜像和默认盘保持独立。
+源文件须为可信、离线的 ARM64 Linux 整盘 ext4，支持 raw 和独立、无加密、无内部快照的普通 QCOW2 v2/v3，虚拟容量上限 128 GiB。支持 zlib 压缩簇。QCOW2 可带标准 512 字节扇区 GPT，要求仅有一个 Linux filesystem 类型的 ext4 分区。当根分区是第 1 项时，VirtIO 提供完整 GPT 磁盘，Hosted initramfs 从 vda1 挂载根目录，其他分区由发行版挂载。其他根分区编号沿用旧行为，只向 Guest 提供根分区。暂不支持后备链或扩展 L2。导入至 `../disks/`，同名拒绝覆盖。QCOW2 副本重排为 64 KiB 簇的 v3 镜像，映射固定，宿主稀疏文件按写入分配空间。外部工具重排过的副本需重新导入。原始镜像和默认盘保持独立。
 
-### Ubuntu 重启回归
+### Ubuntu 官方原盘验收
+
+从 [Ubuntu Noble 官方目录](https://cloud-images.ubuntu.com/noble/current/) 下载 `noble-server-cloudimg-arm64.img`，对照同一批次的 SHA256SUMS 校验。使用更新后的配套 KO、Hosted 内核和 VMM。在手机上手动加载 KO 后，从 machine 目录执行
+
+```sh
+./hosted disk import noble /sdcard/Download/noble-server-cloudimg-arm64.img
+./hosted disk use noble
+./hosted
+```
+
+在菜单里启用网络，选择启动并进入串口。使用全新导入的副本，不改 fstab、账户和服务，不注入启动脚本。导入重排 QCOW2 容器，保留磁盘扇区内容。首次开机后发行版本身会写入副本。
+
+验收时记录 vda1、vda15、vda16，确认 /boot 和 /boot/efi 挂载成功、multi-user.target 到达、hvc0 显示登录提示，另查 FAILED 和超时。官方云镜像需要独立的账户配置，看到登录提示不代表已经验证交互登录。此流程使用 Hosted 内核和 initramfs，不执行镜像自带的 EFI 引导器和 Ubuntu 内核。
+
+### Ubuntu 重启回归（改盘，仅用于自动化测试）
 
 用 Ubuntu Noble ARM64 官方 cloud image 测试。先按 Ubuntu 发布的 SHA256SUMS 校验源文件。Linux 构建机需有 qemu-img、Python 3 和 e2fsprogs。从仓库根目录运行：
 

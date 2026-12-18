@@ -14,7 +14,6 @@ hosted: $(MANAGER) image.h manager.h lifecycle.h machine.h net.h virtio.h ../abi
 	$(CC) $(CFLAGS) -std=gnu11 -Wall -Wextra -Werror $(MANAGER) $(LDFLAGS) $(LDLIBS) -o $@ -lcrypto
 
 check: hosted
-	python3 test-image.py
 	@set -e; t=$$(mktemp); trap 'rm -f "$$t"' EXIT; \
 		$(CC) $(CFLAGS) -std=gnu11 -Wall -Wextra -Werror test-virtio.c net.c -Wl,--wrap=ioctl,--wrap=fdatasync,--wrap=fallocate $(LDFLAGS) $(LDLIBS) -o "$$t"; \
 		"$$t"
@@ -25,6 +24,7 @@ check: hosted
 	python3 test-console.py ./hosted
 	@set -e; t=$$(mktemp); trap 'rm -f "$$t"' EXIT; \
 		$(CC) $(CFLAGS) -std=gnu11 -Wall -Wextra -Werror test-machine.c image.c machine.c net.c virtio.c $(LDFLAGS) $(LDLIBS) -o "$$t"; \
+		python3 test-image.py "$$t"; \
 		"$$t"
 ifeq ($(SLIRP),1)
 	@set -e; t=$$(mktemp); trap 'rm -f "$$t"' EXIT; \

@@ -2,6 +2,7 @@
 import fcntl
 import pathlib
 import struct
+import sys
 import subprocess
 import tempfile
 
@@ -62,6 +63,8 @@ with tempfile.TemporaryDirectory() as root:
         src.write_bytes(fixture)
         disk('import', 'ubuntu' if valid else 'invalid', src, ok=valid)
     disk('use', 'ubuntu')
+    if len(sys.argv) == 2:
+        subprocess.run([sys.argv[1], root / 'disks/ubuntu'], check=True)
     with (machine / 'pid').open('r') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         disk('default', ok=False)

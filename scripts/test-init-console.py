@@ -44,6 +44,10 @@ def main():
     original = subprocess.check_output(['git', 'show', '6f545cd:initramfs/init'],
                                        cwd=ROOT, text=True)
     current = (ROOT / 'initramfs/init').read_text()
+    # This test simulates the console fallback without touching real disks.
+    prefix, disk = current.split("ROOTDEV=/dev/vda\n", 1)
+    current = prefix + "if [ ! -t 0 ]; then" + disk.split("if [ ! -t 0 ]; then", 1)[1]
+    current = current.replace("$(/bin/busybox cat /sys/devices/system/cpu/online)", "0")
     master, slave = pty.openpty()
     try:
         os.set_blocking(master, False)

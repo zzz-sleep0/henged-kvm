@@ -12,8 +12,23 @@
 #include <linux/virtio_blk.h>
 #include "../abi/hosted-io.h"
 
-int main(void)
+#include "image.h"
+#include <sys/stat.h>
+
+int main(int argc, char **argv)
 {
+	if (argc == 2) {
+		struct stat st;
+		int fd = open(argv[1], O_RDONLY);
+		assert(fd >= 0 && !fstat(fd, &st));
+		uint64_t bytes = st.st_size, base;
+		assert(!image_offset(fd, &bytes, &base));
+		assert(bytes == 131072 && base + bytes == (uint64_t)st.st_size);
+		char magic[8];
+		assert(pread(fd, magic, 8, base + 512) == 8 && !memcmp(magic, "EFI PART", 8));
+		close(fd);
+		return 0;
+	}
 	int s[2], output[2], input[2], status;
 	FILE *disk = tmpfile();
 	pid_t pid;

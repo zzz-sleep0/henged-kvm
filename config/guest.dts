@@ -9,7 +9,7 @@
 	chosen {
 		/* Template only. The loader fills the private copy before entry. */
 		rng-seed = <0 0 0 0 0 0 0 0>;
-		bootargs = "nokaslr maxcpus=8 console=hvc0 oops=panic";
+		bootargs = "nokaslr maxcpus=8 console=hvc0 oops=panic ip=dhcp systemd.wants=systemd-network-generator.service";
 	};
 
 	/*

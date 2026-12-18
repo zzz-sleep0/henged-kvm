@@ -76,12 +76,12 @@ static int layout(int fd, uint64_t size, uint64_t *base, bool create)
 	return 0;
 }
 
-/* The guest mounts /dev/vda directly. Keep GPT intact in the private QCOW2
- * and expose only the unique Linux filesystem partition to VirtIO. */
+/* Validate the unique ext4 candidate. Export the entire disk for p1 roots.
+ * Preserve the legacy slice for other layouts until init can identify them. */
 static uint64_t le64(const void *p) { uint64_t n; memcpy(&n,p,8); return le64toh(n); }
 static uint32_t le32(const void *p) { uint32_t n; memcpy(&n,p,4); return le32toh(n); }
 
-static int partition(int fd, uint64_t *bytes, uint64_t *base)
+static int partition(int fd, uint64_t *bytes, uint64_t *base, bool export_disk)
 {
 	static const unsigned char linux_fs[16] = {
 		0xaf,0x3d,0xc6,0x0f,0x83,0x84,0x72,0x47,0x8e,0x79,0x3d,0x69,0xd8,0x47,0x7d,0xe4
@@ -106,6 +106,7 @@ static int partition(int fd, uint64_t *bytes, uint64_t *base)
 		    start>end || end>=*bytes/512-33) return -1;
 	}
 	if (!start) return -1;
+	if (export_disk && !memcmp(entries,linux_fs,16)) return 0;
 	*base+=start*512;
 	*bytes=(end-start+1)*512;
 	return 0;
@@ -134,7 +135,7 @@ static int inflate_cluster(int src, int dst, uint64_t desc, unsigned bits,
 	return rc;
 }
 
-int image_offset(int fd, uint64_t *bytes, uint64_t *base)
+static int image_view(int fd, uint64_t *bytes, uint64_t *base, bool export_disk)
 {
 	unsigned char h[32];
 	*base=0;
@@ -149,7 +150,12 @@ int image_offset(int fd, uint64_t *bytes, uint64_t *base)
 		return -1;
 	}
 	*bytes=size;
-	return partition(fd,bytes,base);
+	return partition(fd,bytes,base,export_disk);
+}
+
+int image_offset(int fd, uint64_t *bytes, uint64_t *base)
+{
+	return image_view(fd,bytes,base,true);
 }
 
 static int extract(int src,int dst,uint64_t length)
@@ -196,7 +202,7 @@ static int extract(int src,int dst,uint64_t length)
 			    (memcmp(buf,zeros,n) && io(dst,buf,n,base+off+j,true))) return -1;
 		}
 	}
-	if (qc && partition(dst,&size,&base)) return -1;
+	if (qc && partition(dst,&size,&base,false)) return -1;
 	if (size<2048 || io(dst,buf,2,base+1080,false) || buf[0]!=0x53 || buf[1]!=0xef)
 		return -1;
 	return 0;
@@ -282,7 +288,7 @@ static int command(int argc,char **argv)
 		int image=open(path,O_RDONLY|O_NOFOLLOW);
 		if (image<0) return 1;
 		unsigned char magic[2];
-		int invalid=image_offset(image,&bytes,&base) || bytes<2048 ||
+		int invalid=image_view(image,&bytes,&base,false) || bytes<2048 ||
 			io(image,magic,2,base+1080,false) || magic[0]!=0x53 || magic[1]!=0xef;
 		close(image);
 		if (invalid) return 1;
