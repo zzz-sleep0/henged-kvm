@@ -41,12 +41,13 @@ async function refresh() {
   const own = status.includes('KO 已加载');
   const other = status.includes('KO 由其他');
   const running = /\bstate=(running|queued|uploading|stopping)\b/.test(status);
-  const image = status.includes('../rootfs.squashfs');
+  const disk = /^config .+ ext4$/m.test(status) ? 'ext4' : 'squashfs';
+  const image = status.split('\n').some(line => line.trim().endsWith('../rootfs.' + disk));
   const auto = status.includes('开机加载 已开启');
   $('kmi').textContent = 'ARM64 · ' + (status.match(/^KMI (.+)/m)?.[1] || 'EL1');
   $('state').textContent = running ? '客体运行中' : own ? '内核模块已加载' : other ? '其他实例已加载' : '内核模块未加载';
   $('guide').textContent = other ? '请先关闭原实例并卸载模块。' : !own ? '手动加载后即可配置开机行为。' :
-    running ? '打开串口查看启动进度或登录。' : !image ? '前往磁盘页导入 rootfs.squashfs。' : '确认硬件设置后即可启动。';
+    running ? '打开串口查看启动进度或登录。' : !image ? '前往磁盘页导入 rootfs.' + disk + '。' : '确认硬件设置后即可启动。';
   $('load').hidden = own || other;
   $('start').hidden = !own || running;
   $('start').disabled = !image;

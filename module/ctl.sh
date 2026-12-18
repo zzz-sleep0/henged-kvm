@@ -98,12 +98,14 @@ case "${1:-}" in
     case "$6" in ext4|squashfs) ;; *) fail "磁盘类型错误" ;; esac
     printf 'config %s %s %s %s %s\n' "$2" "$3" "${4:--}" "${5:--}" "$6" > ../config.tmp
     mv ../config.tmp ../config ;;
-  start)
+  owned|start)
     require_owner
     verify
-    [ -s disk.sha256 ] || fail "请先导入 rootfs.squashfs"
-    cat SHA256SUMS disk.sha256 > checksums.tmp
-    mv checksums.tmp checksums
+    if [ -s disk.sha256 ]; then
+        cat SHA256SUMS disk.sha256 > checksums.tmp
+        mv checksums.tmp checksums
+    fi
+    [ "$1" != owned ] || exit 0
     if [ -f ../config ]; then read -r key cpus ram pins dns disk < ../config
     else cpus=1; ram=512; pins=-; dns=-; disk=squashfs; fi
     set -- start-loaded --cpus "$cpus" --memory "$ram"
@@ -112,7 +114,10 @@ case "${1:-}" in
     if [ "$disk" = ext4 ]; then
         [ -s ../rootfs.ext4 ] || fail "请先导入 ext4"
         touch persistent
-    else rm -f persistent; fi
+    else
+        [ -s disk.sha256 ] || fail "请先导入 rootfs.squashfs"
+        rm -f persistent
+    fi
     ./hosted "$@" 9>&- ;;
   grow)
     case "$2" in ''|*[!0-9]*) fail "请输入整数 GiB" ;; esac

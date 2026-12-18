@@ -33,6 +33,7 @@ struct view {
 	long owner;
 };
 
+static bool module_install;
 static bool tty, color, done, hold;
 static const char *notice;
 
@@ -207,6 +208,24 @@ static void defaults(struct menu *m)
 	int net = default_network(m->server);
 	m->bad_dns = net < 0;
 	o->dns = net > 0 ? m->server : NULL;
+#endif
+}
+
+static void module_defaults(struct menu *m)
+{
+	FILE *f = fopen("../config", "r");
+	char pins[96], dns[16], disk[16];
+	struct hkvm_config cfg = {0};
+	if (!f) return;
+	int n = fscanf(f, "config %u %u %95s %15s %15s", &cfg.count, &cfg.ram_mib, pins, dns, disk);
+	fclose(f);
+	if (n != 5 || !topology(&cfg, strcmp(pins, "-") ? pins : NULL)) return;
+	m->next.cfg = cfg;
+	m->next.writable = !strcmp(disk, "ext4");
+#ifdef HOSTED_SLIRP
+	strcpy(m->server, dns);
+	m->next.dns = strcmp(dns, "-") ? m->server : NULL;
+	m->bad_dns = false;
 #endif
 }
 
@@ -596,6 +615,11 @@ static int invoke(struct menu *m, const struct view *v, const char *action, cons
 			fputs("运行实例已变化，请刷新。\n", stderr);
 			exit(1);
 		}
+		if (!strcmp(action, "load") || !strcmp(action, "owned")) {
+			execl("/system/bin/sh", "sh", "/data/adb/modules/hosted_linux/ctl.sh", action, NULL);
+			perror("ctl.sh");
+			exit(1);
+		}
 		if (!strcmp(action, "verify")) check_bundle();
 		else if (!strcmp(action, "init")) init_bundle();
 		else if (!strcmp(action, "log")) menu_log(text);
@@ -671,7 +695,7 @@ static void serial(struct menu *m, const struct view *v, bool send)
 
 static void start(struct menu *m, const struct view *v)
 {
-	if (v->loaded || v->owner || v->error || strcmp(m->next.device, HIO_DEVICE)) {
+	if ((v->loaded && (!module_install || v->busy)) || v->owner || v->error || strcmp(m->next.device, HIO_DEVICE)) {
 		puts("启动需要空闲的 /dev/hkvm。");
 		if (v->busy && v->owner) puts("本机正在运行，用 2 进入串口。");
 		return;
@@ -694,9 +718,13 @@ static void start(struct menu *m, const struct view *v)
 		puts("请在交互终端进入串口。");
 		return;
 	}
-	if (access("checksums", F_OK) && !check_files(m)) return;
+	if (module_install) {
+		if (!v->loaded && (!confirm("手动加载 Hosted 内核模块？") ||
+		    invoke(m, NULL, "load", NULL))) return;
+		if (invoke(m, NULL, "owned", NULL)) return;
+	} else if (access("checksums", F_OK) && !check_files(m)) return;
 	puts("正在校验并启动…");
-	if (invoke(m, NULL, "start", NULL)) return;
+	if (invoke(m, NULL, module_install ? "start-loaded" : "start", NULL)) return;
 	if (n == 2) {
 		struct view live = inspect(m->next.device);
 		serial(m, &live, false);
@@ -803,6 +831,9 @@ int hosted_menu(const char *device)
 	color = tty && isatty(STDOUT_FILENO) && term && strcmp(term, "dumb") && !getenv("NO_COLOR");
 	setvbuf(stdin, NULL, _IONBF, 0);
 	defaults(&m);
+	char cwd[256];
+	module_install = getcwd(cwd, sizeof(cwd)) && !strcmp(cwd, "/data/adb/hosted/machine");
+	if (module_install) module_defaults(&m);
 	while (!done) {
 		struct view v = inspect(device);
 		title("Hosted Linux  /  虚拟机");

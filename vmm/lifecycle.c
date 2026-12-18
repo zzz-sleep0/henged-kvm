@@ -84,13 +84,13 @@ static void check_kernel(void)
 	exit(1);
 }
 
-static void manifest(bool initialize)
+static void manifest(bool initialize, bool package_only)
 {
 	const char *required[] = {"hosted", "input", "hosted_guest.ko", "kernel", "../rootfs.squashfs"};
 	enum { count = sizeof(required) / sizeof(required[0]) };
-	unsigned mask = 0, listed = initialize ? count - 1 : count;
+	unsigned mask = 0, listed = (initialize || package_only) ? count - 1 : count;
 	char line[512], digest[count][65];
-	const char *source = initialize ? "SHA256SUMS" : "checksums";
+	const char *source = (initialize || package_only) ? "SHA256SUMS" : "checksums";
 	FILE *f = fopen(source, "r");
 
 	if (!f) error_exit(source);
@@ -135,12 +135,12 @@ static void manifest(bool initialize)
 
 void check_bundle(void)
 {
-	manifest(false);
+	manifest(false, false);
 }
 
 void init_bundle(void)
 {
-	manifest(true);
+	manifest(true, false);
 }
 
 static int *active_fd;
@@ -164,7 +164,7 @@ static int local_file(const char *name, int flags)
 	return fd;
 }
 
-void background_start(int *device, int preloaded)
+void background_start(int *device, int preloaded, int writable)
 {
 	struct stat st;
 	int lock, ko, keys, out, err;
@@ -176,7 +176,7 @@ void background_start(int *device, int preloaded)
 	lock = local_file("pid", O_RDWR | O_CREAT);
 	if (flock(lock, LOCK_EX | LOCK_NB)) error_exit("Instance busy");
 	if (!preloaded && !access("/sys/module/hosted_guest", F_OK)) reject("Backend already loaded");
-	check_bundle();
+	manifest(false, preloaded && writable);
 	if (mkfifo("keys", 0600) && errno != EEXIST) error_exit("keys");
 	keys = local_file("keys", O_RDWR | O_NONBLOCK);
 	if (fstat(keys, &st) || !S_ISFIFO(st.st_mode) || st.st_uid || fchmod(keys, 0600))

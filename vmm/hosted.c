@@ -238,6 +238,16 @@ int main(int argc, char **argv)
 	int c;
 	char server[HOSTED_DNS_SIZE];
 
+	/* A KernelSU app shortcut can launch us with cwd=/ . */
+	char executable[256];
+	ssize_t len = readlink("/proc/self/exe", executable, sizeof(executable)-1);
+	if (len > 0) {
+		executable[len] = 0;
+		if (!strcmp(executable, "/data/adb/modules/hosted_linux/machine/hosted") &&
+		    chdir("/data/adb/hosted/machine"))
+			die("Open Hosted Linux WebUI once to initialize the data directory");
+	}
+
 	if (argc == 1) {
 		if (isatty(STDIN_FILENO))
 			return hosted_menu(device);
@@ -355,7 +365,7 @@ int hosted_action(const struct launch *options, const char *action, const struct
 		if (flock(disk, (writable ? LOCK_EX : LOCK_SH) | LOCK_NB))
 			die("Disk image is busy");
 	}
-	if (start) background_start(&device_fd, preloaded);
+	if (start) background_start(&device_fd, preloaded, writable);
 	device_fd = open(device, ((run || prepare) ? O_RDWR : status ? O_RDONLY : O_WRONLY)
 			 | O_CLOEXEC | O_NONBLOCK);
 	if (device_fd < 0 && errno == ENOENT && (status || stop) && !strcmp(device, HIO_DEVICE)) {
