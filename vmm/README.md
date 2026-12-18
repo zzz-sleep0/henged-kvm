@@ -49,7 +49,7 @@ reset 异步接受，在同一 VMM 内重新加载内存。stop 终止 Guest 并
 
 ## 从源代码构建
 
-在 ARM64 Linux 上执行 make -B -C vmm LDFLAGS=-static check。按 docs/LOCAL-KO-BUILD.md 为当前补丁集的 GitHub Actions Guest 生成配套 KO。验证固件摘要后，依次拼接 Image、System.map 和 guest.dtb 生成 input。后台启动使用 root 私有的 /data/local/tmp/hl/machine 目录和上级的 rootfs.squashfs。machine 下放 hosted、input、hosted_guest.ko、kernel 和 checksums。kernel 记录配套 KMI 或宿主完整的 uname -r，checksums 覆盖前四个文件及 ../rootfs.squashfs。安装 libssl-dev 以编译内置 SHA-256 校验。确保 hosted 可执行。
+在 ARM64 Linux 上执行 make -B -C vmm LDFLAGS=-static check。按 docs/LOCAL-KO-BUILD.md 为当前补丁集的 GitHub Actions Guest 生成配套 KO。验证固件摘要后，依次拼接 Image、System.map 和 guest.dtb 生成 input。后台启动使用 root 私有的 /data/local/tmp/hl/machine 目录和上级的 rootfs.squashfs。machine 下放 hosted、input、hosted_guest.ko、kernel 和 checksums。kernel 记录配套 KMI 或宿主完整的 uname -r，checksums 覆盖前四个文件及 ../rootfs.squashfs。安装 libssl-dev、libext2fs-dev 和 comerr-dev 以编译 SHA-256 校验和磁盘启动支持。确保 hosted 可执行。
 
 加载配套 KO 后可直接执行 `./hosted run --firmware input --disk ../rootfs.squashfs --cpus 3 --pin 6,2,4`。标准输入输出连接 hvc0。用 `./hosted --help` 查看命令。默认 512 MiB、8 核、只读盘、无网卡。
 

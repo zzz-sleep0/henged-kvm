@@ -172,7 +172,7 @@ static void *map_boot_file(const char *path, size_t limit, size_t *size)
 }
 
 static void configure(struct snapshot *s, struct hkvm_config *cfg, const char *input,
-		      const struct launch *opts)
+		      const struct launch *opts, int disk, bool writable)
 {
 	struct stat st;
 	struct hkvm_boot boot = {};
@@ -200,8 +200,20 @@ static void configure(struct snapshot *s, struct hkvm_config *cfg, const char *i
 			fail("Image does not match paired Hosted firmware", NULL);
 		munmap(kernel, n);
 	}
-	if (opts->initrd) {
+	bool automatic = opts->initrd && !strcmp(opts->initrd, "auto");
+	if (automatic || (!opts->initrd && writable)) {
+		int found = disk < 0 ? -1 : disk_initrd(disk, &archive, &length);
+		if (found < 0 || (!found && automatic))
+			fail("Cannot read /initrd.img from XBOOTLDR. Use --initrd FILE or none", NULL);
+		if (found) {
+			fprintf(stderr, "Disk initramfs: XBOOTLDR /initrd.img (%zu bytes)\n", length);
+			if (!opts->append)
+				strcpy(boot.append, writable ? "root=/dev/vda1 rw" : "root=/dev/vda1 ro");
+		}
+	} else if (opts->initrd && strcmp(opts->initrd, "none")) {
 		archive = map_boot_file(opts->initrd, HKVM_INITRD_MAX, &length);
+	}
+	if (archive) {
 		if (((uint64_t)cfg->ram_mib << 20) < (160ULL << 20) + length)
 			fail("Insufficient guest RAM for initrd", NULL);
 		boot.initrd = (uintptr_t)archive;
@@ -238,7 +250,7 @@ void hosted_usage(void)
 {
 	puts("hosted [menu]   Interactive manager / 中文菜单 (from machine/)\n"
 	     "hosted start [--cpus N] [--pin LIST] [--memory MiB] [--dns IPv4] (from machine/)\n"
-	     "Boot options: [--kernel PAIRED_IMAGE] [--initrd FILE] [--append ARGS]\n"
+	     "Boot options: [--kernel PAIRED_IMAGE] [--initrd auto|none|FILE] [--append ARGS]\n"
 	     "Managed disk override: --disk FILE [--writable]\n"
 	     "hosted start-loaded [start options]  Use an already loaded backend\n"
 	     "hosted disk list | import NAME PATH | use NAME | default | delete NAME confirm\n"
@@ -456,7 +468,7 @@ int hosted_action(const struct launch *options, const char *action, const struct
 		if (!status_is(&s, "vm", "empty") || (!status_is(&s, "state", "idle") &&
 		    !status_is(&s, "state", "done")))
 			fail("Backend busy or staged. Release before reconfiguring", &s);
-		configure(&s, &cfg, input, options);
+		configure(&s, &cfg, input, options, disk, writable);
 		prepare_step(&s, "linux boot dry", "linux-boot-dry");
 		if (prepare) {
 			fputs(s.line, stdout);

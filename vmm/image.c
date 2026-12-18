@@ -15,6 +15,9 @@
 #include <unistd.h>
 #include <zlib.h>
 #include "image.h"
+#include "../abi/hosted-uapi.h"
+#include <ext2fs/ext2fs.h>
+#include <sys/mman.h>
 
 #define C 65536ULL
 #define COPY (1ULL << 63)
@@ -81,8 +84,12 @@ static int layout(int fd, uint64_t size, uint64_t *base, bool create)
 static uint64_t le64(const void *p) { uint64_t n; memcpy(&n,p,8); return le64toh(n); }
 static uint32_t le32(const void *p) { uint32_t n; memcpy(&n,p,4); return le32toh(n); }
 
-static int partition(int fd, uint64_t *bytes, uint64_t *base, bool export_disk)
+static int partition(int fd, uint64_t *bytes, uint64_t *base, bool export_disk, bool boot)
 {
+	/* Discoverable Partitions Specification XBOOTLDR, GPT byte order. */
+	static const unsigned char xboot[16] = {
+		0xff,0xc2,0x13,0xbc,0xe6,0x59,0x62,0x42,0xa3,0x52,0xb2,0x75,0xfd,0x6f,0x71,0x72
+	};
 	static const unsigned char linux_fs[16] = {
 		0xaf,0x3d,0xc6,0x0f,0x83,0x84,0x72,0x47,0x8e,0x79,0x3d,0x69,0xd8,0x47,0x7d,0xe4
 	};
@@ -98,14 +105,14 @@ static int partition(int fd, uint64_t *bytes, uint64_t *base, bool export_disk)
 	uint64_t start=0, end=0;
 	for (unsigned i=0;i<count;i++) {
 		unsigned char *entry=entries+128*i;
-		if (memcmp(entry,linux_fs,16)) continue;
+		if (memcmp(entry,boot ? xboot : linux_fs,16)) continue;
 		if (start) return -1;
 		start=le64(entry+32);
 		end=le64(entry+40);
 		if (start<34 || start<le64(hdr+40) || end>le64(hdr+48) ||
 		    start>end || end>=*bytes/512-33) return -1;
 	}
-	if (!start) return -1;
+	if (!start) return boot ? 0 : -1;
 	if (export_disk && !memcmp(entries,linux_fs,16)) return 0;
 	*base+=start*512;
 	*bytes=(end-start+1)*512;
@@ -150,7 +157,7 @@ static int image_view(int fd, uint64_t *bytes, uint64_t *base, bool export_disk)
 		return -1;
 	}
 	*bytes=size;
-	return partition(fd,bytes,base,export_disk);
+	return partition(fd,bytes,base,export_disk,false);
 }
 
 int image_offset(int fd, uint64_t *bytes, uint64_t *base)
@@ -202,7 +209,7 @@ static int extract(int src,int dst,uint64_t length)
 			    (memcmp(buf,zeros,n) && io(dst,buf,n,base+off+j,true))) return -1;
 		}
 	}
-	if (qc && partition(dst,&size,&base,false)) return -1;
+	if (qc && partition(dst,&size,&base,false,false)) return -1;
 	if (size<2048 || io(dst,buf,2,base+1080,false) || buf[0]!=0x53 || buf[1]!=0xef)
 		return -1;
 	return 0;
@@ -334,4 +341,50 @@ int disk_command(int argc,char **argv)
 	close(fd);
 	if (rc) puts("操作失败，请检查磁盘名称、路径及选中状态。");
 	return rc;
+}
+
+/* Only inspect whole GPT disks. Reuse the locked fd, never mount host filesystems. */
+int disk_initrd(int fd, void **archive, size_t *length)
+{
+	struct stat st;
+	uint64_t size, base, original;
+	ext2_filsys fs = NULL;
+	ext2_file_t file = NULL;
+	ext2_ino_t ino;
+	struct ext2_inode inode;
+	char path[64], options[64];
+	unsigned int got;
+	int result = -1;
+
+	if (fstat(fd, &st)) return -1;
+	size = st.st_size;
+	if (image_offset(fd, &size, &base)) return -1;
+	if (!base || size < 1024) return 0;
+	original = base;
+	if (partition(fd, &size, &base, false, true)) return -1;
+	if (base == original) return 0;
+	snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
+	snprintf(options, sizeof(options), "offset=%llu", (unsigned long long)base);
+	if (ext2fs_open2(path, options, EXT2_FLAG_64BITS, 0, 0, unix_io_manager, &fs))
+		return -1;
+	if (ext2fs_blocks_count(fs->super) > size / fs->blocksize ||
+	    ext2fs_namei_follow(fs, EXT2_ROOT_INO, EXT2_ROOT_INO, "/initrd.img", &ino) ||
+	    ext2fs_read_inode(fs, ino, &inode) || !LINUX_S_ISREG(inode.i_mode) ||
+	    !EXT2_I_SIZE(&inode) || EXT2_I_SIZE(&inode) > HKVM_INITRD_MAX ||
+	    ext2fs_file_open(fs, ino, 0, &file))
+		goto out;
+	size_t len = EXT2_I_SIZE(&inode);
+	void *buf = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (buf == MAP_FAILED) goto out;
+	if (ext2fs_file_read(file, buf, len, &got) || got != len) {
+		munmap(buf, len);
+		goto out;
+	}
+	*archive = buf;
+	*length = len;
+	result = 1;
+out:
+	if (file) ext2fs_file_close(file);
+	ext2fs_close(fs);
+	return result;
 }

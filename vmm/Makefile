@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-only
 CFLAGS ?= -O2
-LDLIBS += -lz
+LDLIBS += -lext2fs -lcom_err -lz
 ifeq ($(SLIRP),1)
 CFLAGS += -DHOSTED_SLIRP
 LDLIBS += -lslirp -lglib-2.0 -lpcre2-8 -pthread -lm

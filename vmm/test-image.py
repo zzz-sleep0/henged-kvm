@@ -65,6 +65,30 @@ with tempfile.TemporaryDirectory() as root:
     disk('use', 'ubuntu')
     if len(sys.argv) == 2:
         subprocess.run([sys.argv[1], root / 'disks/ubuntu'], check=True)
+        # A separate XBOOTLDR with an Ubuntu-style relative symlink.
+        tree = root / 'boot'
+        tree.mkdir()
+        (tree / 'initrd.img-1').write_bytes(b'original-initrd')
+        (tree / 'initrd.img').symlink_to('initrd.img-1')
+        part = root / 'boot.ext4'
+        subprocess.run(['mke2fs', '-q', '-t', 'ext4', '-d', tree, str(part), '8M'], check=True)
+        full = bytearray(10 * 1024 * 1024)
+        full[:c] = payload
+        full[1152:1168] = bytes.fromhex('ffc213bce6596242a352b275fd6f7172')
+        struct.pack_into('<QQ', full, 1184, 2048, 18431)
+        struct.pack_into('<Q', full, 544, 20479)
+        struct.pack_into('<Q', full, 560, 20446)
+        struct.pack_into('<I', full, 600, zlib.crc32(full[1024:17408]))
+        struct.pack_into('<I', full, 528, 0)
+        struct.pack_into('<I', full, 528, zlib.crc32(full[512:604]))
+        full[16*c:144*c] = part.read_bytes()
+        fixture = img[:3*c] + full
+        struct.pack_into('>Q', fixture, 24, len(full))
+        for i in range(len(full)//c):
+            struct.pack_into('>Q', fixture, 2*c+i*8, (i+3)*c)
+        src.write_bytes(fixture)
+        disk('import', 'cloud', src)
+        subprocess.run([sys.argv[1], root / 'disks/cloud', 'original-initrd'], check=True)
     with (machine / 'pid').open('r') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         disk('default', ok=False)

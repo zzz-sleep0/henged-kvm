@@ -1,5 +1,21 @@
 # 使用外部 initramfs
 
+### 直接从 Ubuntu 磁盘启动
+
+在 machine 目录手动加载配套 KO 后，首次导入磁盘。以后运行第二条命令即可，菜单选盘启动也会使用相同的检测逻辑。
+
+```sh
+./hosted disk import noble /sdcard/Download/noble-server-cloudimg-arm64.img
+./hosted start-loaded --disk ../disks/noble --writable --memory 1536 --cpus 4 --dns 1.1.1.1
+./hosted console
+```
+
+VMM 对可写磁盘自动查找 GPT XBOOTLDR 分区，通过静态链接的 libext2fs 只读解析该分区根目录的 /initrd.img，支持相对符号链接。适用于已导入的 Ubuntu Noble ARM64 QCOW2，要求第 1 分区是根文件系统。宿主无需挂载镜像。每次新启动重新读取，VMM 内部 reset 复用已上传的副本。没有该分区时使用内置 /init。存在该分区但读取失败时停止启动，避免悄悄切换启动方式。
+
+`--initrd auto` 要求找到磁盘上的 initramfs，`--initrd none` 强制使用内置 /init。自动模式默认追加 `root=/dev/vda1 rw`，指定 `--append` 时请一并提供根设备。当前使用配套 Hosted 内核直接引导，不执行 UEFI 或 GRUB。构建 VMM 需要 libext2fs-dev 和 comerr-dev。
+
+### 显式指定外部文件
+
 在可信 Linux 构建机上，从同一份 Noble ARM64 官方镜像的第 16 分区（BOOT）取出 `initrd.img-*`。例如使用 libguestfs 的 guestfish 只读提取，文件名以实际版本为准。
 
 ```sh

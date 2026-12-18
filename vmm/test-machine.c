@@ -17,6 +17,15 @@
 
 int main(int argc, char **argv)
 {
+	if (argc == 3) {
+		int fd = open(argv[1], O_RDONLY);
+		void *buf = NULL;
+		size_t len = 0;
+		assert(fd >= 0 && disk_initrd(fd, &buf, &len) == 1);
+		assert(len == strlen(argv[2]) && !memcmp(buf, argv[2], len));
+		close(fd);
+		return 0;
+	}
 	if (argc == 2) {
 		struct stat st;
 		int fd = open(argv[1], O_RDONLY);
@@ -24,6 +33,9 @@ int main(int argc, char **argv)
 		uint64_t bytes = st.st_size, base;
 		assert(!image_offset(fd, &bytes, &base));
 		assert(bytes == 131072 && base + bytes == (uint64_t)st.st_size);
+		void *buf = NULL;
+		size_t len = 0;
+		assert(!disk_initrd(fd, &buf, &len) && !buf);
 		char magic[8];
 		assert(pread(fd, magic, 8, base + 512) == 8 && !memcmp(magic, "EFI PART", 8));
 		close(fd);
