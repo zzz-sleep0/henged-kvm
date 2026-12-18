@@ -35,7 +35,7 @@ jobs:
       - name: Build and test the standalone ARM64 VMM
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential libssl-dev libslirp-dev libglib2.0-dev libpcre2-dev \
+          sudo apt-get install -y build-essential libssl-dev zlib1g-dev libslirp-dev libglib2.0-dev libpcre2-dev \
             e2fsprogs squashfs-tools
           make -C vmm SLIRP=0 LDFLAGS=-static check
           make -C vmm SLIRP=1 LDFLAGS=-static check

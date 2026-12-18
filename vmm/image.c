@@ -13,6 +13,7 @@
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <zlib.h>
 #include "image.h"
 
 #define C 65536ULL
@@ -75,6 +76,64 @@ static int layout(int fd, uint64_t size, uint64_t *base, bool create)
 	return 0;
 }
 
+/* The guest mounts /dev/vda directly. Keep GPT intact in the private QCOW2
+ * and expose only the unique Linux filesystem partition to VirtIO. */
+static uint64_t le64(const void *p) { uint64_t n; memcpy(&n,p,8); return le64toh(n); }
+static uint32_t le32(const void *p) { uint32_t n; memcpy(&n,p,4); return le32toh(n); }
+
+static int partition(int fd, uint64_t *bytes, uint64_t *base)
+{
+	static const unsigned char linux_fs[16] = {
+		0xaf,0x3d,0xc6,0x0f,0x83,0x84,0x72,0x47,0x8e,0x79,0x3d,0x69,0xd8,0x47,0x7d,0xe4
+	};
+	unsigned char hdr[512], entries[128*128];
+	if (*bytes<1024 || io(fd,hdr,512,*base+512,false)) return -1;
+	if (memcmp(hdr,"EFI PART",8)) return 0;
+	uint32_t len=le32(hdr+12), crc=le32(hdr+16), count=le32(hdr+80);
+	memset(hdr+16,0,4);
+	if (len<92 || len>512 || crc32(0,hdr,len)!=crc || le64(hdr+24)!=1 ||
+	    le64(hdr+72)!=2 || !count || count>128 || le32(hdr+84)!=128 ||
+	    io(fd,entries,count*128,*base+1024,false) ||
+	    crc32(0,entries,count*128)!=le32(hdr+88)) return -1;
+	uint64_t start=0, end=0;
+	for (unsigned i=0;i<count;i++) {
+		unsigned char *entry=entries+128*i;
+		if (memcmp(entry,linux_fs,16)) continue;
+		if (start) return -1;
+		start=le64(entry+32);
+		end=le64(entry+40);
+		if (start<34 || start<le64(hdr+40) || end>le64(hdr+48) ||
+		    start>end || end>=*bytes/512-33) return -1;
+	}
+	if (!start) return -1;
+	*base+=start*512;
+	*bytes=(end-start+1)*512;
+	return 0;
+}
+
+/* A compressed L2 descriptor counts sectors including the leading offset.
+ * The final sector can contain the beginning of the next stream. */
+static int inflate_cluster(int src, int dst, uint64_t desc, unsigned bits,
+			   uint64_t where, uint64_t remaining)
+{
+	unsigned shift=62-(bits-8);
+	uint64_t offset=desc&((1ULL<<shift)-1);
+	size_t len=(((desc&~(1ULL<<62))>>shift)+1)*512-(offset&511);
+	size_t cluster=1U<<bits;
+	unsigned char *buf=malloc(len+cluster);
+	if (!buf) return -1;
+	z_stream z={.next_in=buf,.avail_in=len,.next_out=buf+len,.avail_out=cluster};
+	int rc=-1;
+	if (!io(src,buf,len,offset,false) && inflateInit2(&z,-12)==Z_OK) {
+		int result=inflate(&z,Z_FINISH);
+		if (result==Z_STREAM_END && z.total_out==cluster)
+			rc=io(dst,buf+len,remaining<cluster ? remaining : cluster,where,true);
+		inflateEnd(&z);
+	}
+	free(buf);
+	return rc;
+}
+
 int image_offset(int fd, uint64_t *bytes, uint64_t *base)
 {
 	unsigned char h[32];
@@ -90,7 +149,7 @@ int image_offset(int fd, uint64_t *bytes, uint64_t *base)
 		return -1;
 	}
 	*bytes=size;
-	return 0;
+	return partition(fd,bytes,base);
 }
 
 static int extract(int src,int dst,uint64_t length)
@@ -123,7 +182,10 @@ static int extract(int src,int dst,uint64_t length)
 			if (!table) continue;
 			if (io(src,entry,8,table+slot*8,false)) return -1;
 			pos=get64(entry)&~COPY;
-			if (pos&(1ULL<<62)) return -1;
+			if (pos&(1ULL<<62)) {
+				if (inflate_cluster(src,dst,pos,get32(h+20),base+off,size-off)) return -1;
+				continue;
+			}
 			if (!pos || (pos&1)) continue;
 			if (pos%cluster || pos>=length) return -1;
 		}
@@ -134,6 +196,7 @@ static int extract(int src,int dst,uint64_t length)
 			    (memcmp(buf,zeros,n) && io(dst,buf,n,base+off+j,true))) return -1;
 		}
 	}
+	if (qc && partition(dst,&size,&base)) return -1;
 	if (size<2048 || io(dst,buf,2,base+1080,false) || buf[0]!=0x53 || buf[1]!=0xef)
 		return -1;
 	return 0;
@@ -166,7 +229,7 @@ static int import_disk(const char *src,const char *path)
 	if (extract(in,out,st.st_size) || fsync(out) || fstat(in,&after) ||
 	    after.st_size!=st.st_size || after.st_mtim.tv_sec!=st.st_mtim.tv_sec ||
 	    after.st_mtim.tv_nsec!=st.st_mtim.tv_nsec) {
-		fprintf(stderr,"导入失败，请检查空间及源盘。仅支持整盘 ext4 或独立、未压缩的 QCOW2 v2/v3 ext4。\n");
+		fprintf(stderr,"导入失败，请检查空间及源盘。仅支持整盘 ext4 或独立的 QCOW2 v2/v3 ext4。\n");
 		goto done;
 	}
 	if (link(temp,path)) goto done;

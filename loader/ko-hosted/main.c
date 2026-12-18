@@ -84,6 +84,7 @@ static const char * const exit_names[] = {
 	[GUEST_EXIT_REJECTED] = "rejected",
 	[GUEST_EXIT_FAILED] = "failed",
 	[GUEST_EXIT_RESET] = "guest-reset",
+	[GUEST_EXIT_REBOOT] = "guest-reboot",
 	[GUEST_EXIT_STOPPED] = "stopped",
 	[GUEST_EXIT_CHECKPOINT] = "checkpoint",
 	[GUEST_EXIT_PREEMPTED] = "preempted",
@@ -464,7 +465,8 @@ static void preflight(struct work_struct *work)
 						op == OP_LINUX_DRY || op == OP_LINUX_BOOT_DRY,
 						op == OP_LINUX_BOOT_DRY || boot);
 			if (!boot || rc != -EINTR ||
-			    vm.vcpus[0].exit_reason != GUEST_EXIT_FORCED_RESET) {
+			    (vm.vcpus[0].exit_reason != GUEST_EXIT_FORCED_RESET &&
+			     vm.vcpus[0].exit_reason != GUEST_EXIT_REBOOT)) {
 				probe_report = rc != 0;
 				break;
 			}

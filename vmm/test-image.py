@@ -40,6 +40,28 @@ with tempfile.TemporaryDirectory() as root:
     copy = root / 'disks/arch'
     assert copy.read_bytes()[-2*c:] == data + bytes(c)
     assert src.read_bytes() == img
+    # Single Linux filesystem in a GPT disk with a compressed first cluster.
+    import zlib
+    payload = bytearray(c)
+    payload[1024:1040] = bytes.fromhex('af3dc60f838472478e793d69d8477de4')
+    struct.pack_into('<QQ', payload, 1056, 40, 210)
+    struct.pack_into('<8sIIIIQQQQ16sQIII', payload, 512, b'EFI PART', 65536,
+                     92, 0, 0, 1, 255, 34, 222, bytes(16), 2, 128, 128,
+                     zlib.crc32(payload[1024:17408]))
+    struct.pack_into('<I', payload, 528, zlib.crc32(payload[512:604]))
+    payload[40*512+1080:40*512+1082] = b'\x53\xef'
+    for valid in (True, False):
+        if not valid:
+            payload[528] ^= 1
+        encoder = zlib.compressobj(wbits=-12)
+        stream = encoder.compress(payload) + encoder.flush()
+        assert len(stream) < 512
+        fixture = img.copy()
+        struct.pack_into('>Q', fixture, 2*c, (1 << 62) | (3*c+7))
+        fixture[3*c+7:3*c+7+len(stream)] = stream
+        src.write_bytes(fixture)
+        disk('import', 'ubuntu' if valid else 'invalid', src, ok=valid)
+    disk('use', 'ubuntu')
     with (machine / 'pid').open('r') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         disk('default', ok=False)

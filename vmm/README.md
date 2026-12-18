@@ -123,4 +123,16 @@ Guest 使用 virtio-net 的 RX 和 TX 队列。VMM 直接在队列和 libslirp �
 
 使用主菜单 1 启动。磁盘库选择跨终端会话保存，WebUI 继续使用原配置。关机后运行 `./hosted disk default` 恢复默认盘，`./hosted disk delete arch confirm` 永久删除未选中的私有副本。默认盘的扩容和备份不作用于磁盘库。
 
-源文件须为可信、离线的 ARM64 Linux 整盘 ext4，支持 raw 和独立、未压缩、无加密、无内部快照的普通 QCOW2 v2/v3，虚拟容量上限 128 GiB。不支持分区表、后备链或扩展 L2。导入至 `../disks/`，同名拒绝覆盖。QCOW2 副本重排为 64 KiB 簇的 v3 镜像，映射固定，宿主稀疏文件按写入分配空间。外部工具重排过的副本需重新导入。原始镜像和默认盘保持独立。
+源文件须为可信、离线的 ARM64 Linux 整盘 ext4，支持 raw 和独立、无加密、无内部快照的普通 QCOW2 v2/v3，虚拟容量上限 128 GiB。支持 zlib 压缩簇。QCOW2 可带标准 512 字节扇区 GPT，要求仅有一个 Linux filesystem 类型的 ext4 分区。仅将该分区呈现为 vda。其他分区不会挂入客体，需提前处理 fstab。暂不支持后备链或扩展 L2。导入至 `../disks/`，同名拒绝覆盖。QCOW2 副本重排为 64 KiB 簇的 v3 镜像，映射固定，宿主稀疏文件按写入分配空间。外部工具重排过的副本需重新导入。原始镜像和默认盘保持独立。
+
+### Ubuntu 重启回归
+
+用 Ubuntu Noble ARM64 官方 cloud image 测试。先按 Ubuntu 发布的 SHA256SUMS 校验源文件。Linux 构建机需有 qemu-img、Python 3 和 e2fsprogs。从仓库根目录运行：
+
+```sh
+sh scripts/prepare-ubuntu-test.sh noble-server-cloudimg-arm64.img ubuntu-test
+```
+
+脚本只生成一次性测试盘。它提取根分区，移除独立启动分区挂载，禁用 cloud-init、multipath、Snap 和等待网络的服务，加入自动回归服务。不要将此镜像作为日常系统。导入 ubuntu-test/reboot-test.qcow2 后启动，预期串口依次出现 UBUNTU-FIRST-BOOT、重启、UBUNTU-REBOOT-PASS，随后自动关机。再次测试请重新导入干净副本。
+
+Guest 发起 HOSTED_STOP_REBOOT 时，KO 在同一 VMM 会话内重置设备、重建内存并重新进入客体。HOSTED_STOP_POWEROFF 不触发重启。

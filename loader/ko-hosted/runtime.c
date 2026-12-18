@@ -897,7 +897,8 @@ static void host_handler(struct sdata *sd, struct hosted_vcpu *vcpu)
 		break;
 	case HOSTED_CALL_RESET:
 		hosted_vhw_reset(&vcpu->vm->vhw);
-		sd->exit_reason = GUEST_EXIT_RESET;
+		sd->exit_reason = a0 == HOSTED_STOP_REBOOT ?
+			GUEST_EXIT_REBOOT : GUEST_EXIT_RESET;
 		break;
 	case HOSTED_CALL_FAIL:
 		sd->exit_reason = GUEST_EXIT_FAILED;
@@ -1483,6 +1484,10 @@ static int probe_flush_and_enter(struct hosted_vcpu *vcpu, struct probe_alloc *a
 		if (vcpu->exit_reason == GUEST_EXIT_STOPPED) {
 			set_probe_detail(vcpu, "stopped");
 			return -ECANCELED;
+		}
+		if (vcpu->exit_reason == GUEST_EXIT_REBOOT) {
+			set_probe_detail(vcpu, "guest-reboot");
+			return -EINTR;
 		}
 		if (vcpu->exit_reason == GUEST_EXIT_FORCED_RESET) {
 			set_probe_detail(vcpu, "forced-reset");
