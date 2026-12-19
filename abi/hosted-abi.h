@@ -88,7 +88,12 @@
 #define HOSTED_CALL_CONSOLE_RX		38	/* no args, 0 empty or byte + 1 */
 #define HOSTED_CALL_VIRTIO		40	/* op, slot, argument */
 #define HOSTED_CALL_IPI		41	/* target vCPU, ARM64 IPI number */
-#define HOSTED_CALL_LAST		42
+#define HOSTED_CALL_GPU_MODEL		42
+#define HOSTED_CALL_LAST		43
+#define HOSTED_MODEL_PROBE		0
+#define HOSTED_MODEL_START		1
+#define HOSTED_MODEL_BYTE		2
+#define HOSTED_MODEL_MAX		64
 
 /* Fixed split queues, 16-byte alignment, one 4 KiB page per queue. */
 #define HOSTED_VIO_SLOTS		2

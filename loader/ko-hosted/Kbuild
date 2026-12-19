@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-only
 obj-m := hosted_guest.o
-hosted_guest-y := main.o symbols.o runtime.o ledger.o switch.o vectors.o \
+hosted_guest-y := main.o model.o symbols.o runtime.o ledger.o switch.o vectors.o \
 	vhw.o io.o virtio.o \
 	kallrecon/access.o kallrecon/anchor.o kallrecon/core.o \
 	kallrecon/discover.o kallrecon/fastboot.o kallrecon/hint.o \

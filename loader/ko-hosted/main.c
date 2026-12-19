@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
+#include "model.h"
 /* Validate a paired guest build without mapping or executing guest code. */
 #include <crypto/hash.h>
 #include <crypto/sha2.h>
@@ -889,7 +890,12 @@ static int __init hosted_init(void)
 	worker = alloc_workqueue(KBUILD_MODNAME, 0, 1);
 	if (!worker)
 		return -ENOMEM;
-	rc = hosted_io_register(&vm);
+	rc = hosted_model_init();
+	if (!rc) {
+		rc = hosted_io_register(&vm);
+		if (rc)
+			hosted_model_exit();
+	}
 	if (rc)
 		destroy_workqueue(worker);
 	return rc;
@@ -905,6 +911,7 @@ static void __exit hosted_exit(void)
 	mutex_unlock(&lock);
 	destroy_workqueue(worker);
 	hosted_io_unregister();
+	hosted_model_exit();
 	discard_upload(state.incoming);
 	drop_files(&vm.files);
 }

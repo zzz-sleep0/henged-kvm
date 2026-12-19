@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
+#include "model.h"
 /* ARM64 execution and hostcall dispatch for probes and the Linux vCPU. */
 #include <linux/compiler_types.h>
 #include <linux/hrtimer.h>
@@ -979,6 +980,9 @@ static void host_handler(struct sdata *sd, struct hosted_vcpu *vcpu)
 	}
 	case HOSTED_CALL_IPI:
 		sd->retval = a2 ? HOSTED_EINVAL : hosted_route_ipi(vcpu->vm, a0, a1);
+		break;
+	case HOSTED_CALL_GPU_MODEL:
+		sd->retval = hosted_model_call(a0, a1, a2);
 		break;
 	case HOSTED_CALL_VIRTIO:
 		if (hosted_vhw_is_revoked(&vcpu->vm->vhw,
