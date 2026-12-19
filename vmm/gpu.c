@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Opt-in for trusted guests. An address space belongs to a KGSL process,
- * not to a file descriptor. Keep one guest client per VMM process. No
+ * not to a file descriptor. Use a separate process per display client. No
  * guest pointer, arbitrary ioctl or guest fd is passed to Android. Only
  * pre-registered Android DMA-BUFs use tokens. Local Guest DMA-BUFs
  * use validated page lists and keep their own identity in the Guest.
  */
+#include <limits.h>
+#include <sys/socket.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdbool.h>
@@ -32,6 +36,14 @@ struct gpu_buffer {
 	uint64_t token, mapping;
 };
 
+enum { GPU_WORKERS = 4 };
+struct gpu_worker {
+	pid_t pid;
+	int sock;
+	uint32_t id;
+	uint64_t bytes;
+};
+
 struct gpu_batch {
 	uint64_t id;
 	uint32_t context, wait_context, timestamp, used, total;
@@ -40,11 +52,12 @@ struct gpu_batch {
 
 struct gpu_backend {
 	struct gpu_batch batch;
+	struct gpu_worker workers[GPU_WORKERS];
 	int transport, fd;
 	bool trace_scanout;
 	const struct buffer_table *buffers;
 	uint32_t epoch;
-	uint64_t external_imports, external_releases;
+	uint64_t next_mapping, external_imports, external_releases;
 	uint64_t guest_imports, guest_releases;
 	uint32_t serial, context[HGPU_MAX_CONTEXTS];
 	uint64_t bytes, peak, imports, submits, retired, waits;
@@ -119,8 +132,8 @@ static void trace_mapping(const struct gpu_backend *g, const char *event,
 			  const struct gpu_buffer *bo)
 {
 	if (g->trace_scanout)
-		fprintf(stderr, "scan-map %s token=%llu mapping=%llu\n", event,
-			(unsigned long long)bo->token, (unsigned long long)bo->mapping);
+		fprintf(stderr, "scan-map %s token=%llu mapping=%llu session=%u\n", event,
+			(unsigned long long)bo->token, (unsigned long long)bo->mapping, g->serial);
 }
 
 static void unmap_bo(struct gpu_backend *g, struct gpu_buffer *bo)
@@ -164,10 +177,182 @@ static void close_client(struct gpu_backend *g)
 		g->serial, contexts, buffers);
 }
 
+/* A KGSL address space belongs to a process. A compositor may open the
+ * device more than once (e.g. separate GBM and EGL devices). Keep one
+ * process per open description. Only the VMM resolves session lifetimes,
+ * checks scanout ownership and handles display/reset requests. */
+struct gpu_rpc {
+	struct hgpu_packet packet;
+	uint64_t serial, bytes, imports, submits, retired, waits;
+	uint64_t external_imports, external_releases, guest_imports, guest_releases;
+	int result;
+};
+
+static bool rpc_transfer(int sock, struct gpu_rpc *rpc, bool tx)
+{
+	ssize_t n;
+	do {
+		n = tx ? send(sock, rpc, sizeof(*rpc), MSG_NOSIGNAL) :
+			 recv(sock, rpc, sizeof(*rpc), MSG_TRUNC);
+	} while (n < 0 && errno == EINTR);
+	return n == sizeof(*rpc);
+}
+
+/* Fork from the single-threaded foreground device loop. Drop all unrelated
+ * fds, especially the observer socket, the disk and other RPC endpoints. */
+static int keep_worker_fds(const struct gpu_backend *g, int sock)
+{
+	unsigned first = 0;
+	for (;;) {
+		unsigned next = UINT_MAX;
+#define KEEP(fd) do { unsigned n = (fd); if (n >= first && n < next) next = n; } while (0)
+		KEEP(STDERR_FILENO);
+		KEEP(sock);
+		KEEP(g->transport);
+		for (unsigned i = 0; i < g->buffers->count; i++)
+			KEEP(g->buffers->slots[i].fd);
+#undef KEEP
+		if (first < next && syscall(SYS_close_range, first, next - 1, 0))
+			return -1;
+		if (next == UINT_MAX)
+			return 0;
+		first = next + 1;
+	}
+}
+
+static void worker_loop(struct gpu_backend *parent, int sock)
+{
+	if (keep_worker_fds(parent, sock))
+		_exit(1);
+	struct buffer_table local = *parent->buffers;
+	local.display = NULL;
+	local.app_uid = 0;
+	struct gpu_backend *g = gpu_backend_new(parent->transport, &local);
+	if (!g)
+		_exit(1);
+	g->epoch = parent->epoch;
+	g->serial = parent->serial;
+	struct gpu_rpc rpc;
+	while (rpc_transfer(sock, &rpc, false)) {
+		rpc.result = gpu_request(g, &rpc.packet, rpc.serial);
+		rpc.bytes = g->bytes;
+		/* Forward deltas. Object identities and mapping IDs stay monotonic. */
+#define TAKE(field) do { rpc.field = g->field; g->field = 0; } while (0)
+		TAKE(imports);
+		TAKE(submits);
+		TAKE(retired);
+		TAKE(waits);
+		TAKE(external_imports);
+		TAKE(external_releases);
+		TAKE(guest_imports);
+		TAKE(guest_releases);
+#undef TAKE
+		if (!rpc_transfer(sock, &rpc, true) || g->fd < 0)
+			break;
+	}
+	close_client(g);
+	_exit(0);
+}
+
+static int reap_worker(struct gpu_worker *w)
+{
+	int status;
+	pid_t pid;
+	close(w->sock);
+	do { pid = waitpid(w->pid, &status, 0); } while (pid < 0 && errno == EINTR);
+	*w = (struct gpu_worker){0};
+	return pid < 0 || !WIFEXITED(status) || WEXITSTATUS(status) ? -ESHUTDOWN : 0;
+}
+
+static int worker_call(struct gpu_backend *g, struct gpu_worker *w, struct hgpu_packet *p,
+		       uint64_t serial)
+{
+	struct gpu_rpc rpc = { .packet = *p, .serial = serial };
+	if (!rpc_transfer(w->sock, &rpc, true) || !rpc_transfer(w->sock, &rpc, false)) {
+		g->bytes -= w->bytes;
+		reap_worker(w);
+		return -ESHUTDOWN;
+	}
+	*p = rpc.packet;
+	g->bytes = g->bytes - w->bytes + rpc.bytes;
+	w->bytes = rpc.bytes;
+	if (g->bytes > g->peak)
+		g->peak = g->bytes;
+	g->imports += rpc.imports;
+	g->submits += rpc.submits;
+	g->retired += rpc.retired;
+	g->waits += rpc.waits;
+	g->external_imports += rpc.external_imports;
+	g->external_releases += rpc.external_releases;
+	g->guest_imports += rpc.guest_imports;
+	g->guest_releases += rpc.guest_releases;
+	if ((p->op == HGPU_CLOSE || (p->op == HGPU_OPEN && rpc.result) ||
+	     rpc.result == -ESHUTDOWN) && reap_worker(w))
+		return -ESHUTDOWN;
+	return rpc.result;
+}
+
+static int close_workers(struct gpu_backend *g)
+{
+	int rc = 0;
+	for (unsigned i = 0; i < GPU_WORKERS; i++) {
+		struct gpu_worker *w = &g->workers[i];
+		if (!w->pid)
+			continue;
+		struct hgpu_packet p = { .op = HGPU_CLOSE, .session = w->id };
+		if (worker_call(g, w, &p, 0))
+			rc = -ESHUTDOWN;
+	}
+	return rc;
+}
+
+static int route_client(struct gpu_backend *g, struct hgpu_packet *p, uint64_t serial)
+{
+	if (p->op == HGPU_OPEN) {
+		if (p->session)
+			return -EBUSY;
+		if (g->serial == UINT32_MAX)
+			return -EOVERFLOW;
+		for (unsigned i = 0; i < GPU_WORKERS; i++) {
+			struct gpu_worker *w = &g->workers[i];
+			if (w->pid)
+				continue;
+			int pair[2];
+			if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair))
+				return -errno;
+			pid_t pid = fork();
+			if (!pid)
+				worker_loop(g, pair[1]);
+			int err = errno;
+			close(pair[1]);
+			if (pid < 0) {
+				close(pair[0]);
+				return -err;
+			}
+			*w = (struct gpu_worker){ .pid = pid, .sock = pair[0], .id = ++g->serial };
+			return worker_call(g, w, p, serial);
+		}
+		return -EBUSY;
+	}
+	for (unsigned i = 0; i < GPU_WORKERS; i++) {
+		struct gpu_worker *w = &g->workers[i];
+		if (!w->pid || p->session != w->id)
+			continue;
+		if ((p->op == HGPU_ALLOC || p->op == HGPU_BUFFER_IMPORT) &&
+		    p->size > HGPU_MAX_BYTES - g->bytes)
+			return -EINVAL;
+		if (p->op == HGPU_BUFFER_IMPORT && display_held(g->buffers->display, p->value))
+			return -EBUSY;
+		return worker_call(g, w, p, serial);
+	}
+	return -ESTALE;
+}
+
 void gpu_backend_free(struct gpu_backend *g)
 {
 	if (!g)
 		return;
+	close_workers(g);
 	close_client(g);
 	fprintf(stderr, "kgsl: imports=%llu peak_bytes=%llu submits=%llu retired=%llu waits=%llu\n",
 		(unsigned long long)g->imports, (unsigned long long)g->peak,
@@ -279,7 +464,8 @@ static int import_external(struct gpu_backend *g, struct hgpu_packet *p)
 	else {
 		track_bo(g, bo, p, &info, NULL, ANDROID_DMABUF);
 		bo->token = p->value;
-		bo->mapping = ++g->external_imports;
+		bo->mapping = ++g->next_mapping;
+		g->external_imports++;
 		trace_mapping(g, "import", bo);
 		return 0;
 	}
@@ -461,6 +647,8 @@ int gpu_request(struct gpu_backend *g, struct hgpu_packet *p, __u64 serial)
 		return -ENODEV;
 	struct display *display = g->buffers ? g->buffers->display : NULL;
 	if (p->op == HGPU_RESET) {
+		if (close_workers(g))
+			return -ESHUTDOWN;
 		close_client(g);
 		if (display_drain(display))
 			return -ESHUTDOWN;
@@ -481,6 +669,8 @@ int gpu_request(struct gpu_backend *g, struct hgpu_packet *p, __u64 serial)
 	}
 	if (p->op >= HGPU_DISPLAY_INFO && p->op <= HGPU_DISPLAY_STATUS)
 		return display_request(display, g->epoch, p);
+	if (display && g->buffers->app_uid)
+		return route_client(g, p, serial);
 	if (p->op == HGPU_OPEN) {
 		if (p->session || g->fd >= 0)
 			return -EBUSY;

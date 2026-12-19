@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 #include "buffer.h"
@@ -34,10 +35,10 @@ struct frame {
 struct display {
 	int fd;
 #ifdef HOSTED_GRALLOC
-	struct hkvm_pool *pool;
-	unsigned uid;
-	int64_t retry;
-	bool hello;
+	pid_t child;
+#ifdef HOSTED_SCANOUT_TEST
+	const struct buffer_table *pool;
+#endif
 #endif
 	struct hd_message layout;
 	struct frame front, previous;
@@ -150,83 +151,36 @@ static int fail_display(struct display *d, int err)
 }
 
 #ifdef HOSTED_GRALLOC
-int display_pool(struct buffer_table *t, const struct hkvm_pool *pool)
+/* The Android owner outlives individual viewers. EOF on the private socket
+ * requests a clean exit. A crashed/blocked child must not outlive the VM. */
+void display_reap(pid_t child)
 {
-	struct display *d = calloc(1, sizeof(*d));
-	if (!d)
-		return -ENOMEM;
-	d->pool = malloc(sizeof(*pool));
-	if (!d->pool) {
-		free(d);
-		return -ENOMEM;
+	if (child <= 0)
+		return;
+	for (int i = 0; i < 100; i++) {
+		int status;
+		pid_t rc = waitpid(child, &status, WNOHANG);
+		if (rc == child || (rc < 0 && errno != EINTR))
+			return;
+		usleep(10000);
 	}
-	*d->pool = *pool;
-	for (unsigned i = 0; i < pool->count; i++)
-		d->pool->slot[i].fd[0] = t->slots[i].fd;
-	d->uid = t->app_uid;
-	d->fd = d->front.release.fd = d->previous.release.fd = d->latch.fd = -1;
-	d->layout = (struct hd_message){ .version = HD_VERSION, .type = HD_HELLO,
-		.count = pool->count, .width = pool->width, .height = pool->height,
-		.pitch = pool->pitch };
-	t->display = d;
+	kill(child, SIGKILL);
+	while (waitpid(child, NULL, 0) < 0 && errno == EINTR)
+		;
+}
+
+int display_pool(struct buffer_table *t, int fd, pid_t child)
+{
+	int rc = display_take(t, fd);
+	if (rc)
+		return rc;
+	t->display->child = child;
+#ifdef HOSTED_SCANOUT_TEST
+	t->display->pool = t;
+#endif
 	return 0;
 }
-
-/* Only attach between flips. Until the app has imported all the buffers
- * and returned HELLO, no Android consumer owns a frame. */
-static void connect_view(struct display *d)
-{
-	int64_t now = now_ms();
-	if (d->fd < 0 && now >= d->retry) {
-		d->retry = now + 500;
-		d->fd = pool_connect(d->pool, d->uid);
-		d->hello = d->fd >= 0;
-	}
-	if (d->hello) {
-		struct hd_message m;
-		int fence;
-		int rc = receive(d->fd, &m, &fence);
-		drop_fd(&fence);
-		if (rc == -EAGAIN && now < d->retry)
-			return;
-		d->hello = false;
-		if (rc || m.type != HD_HELLO || m.serial || m.token || m.flags ||
-		    m.width != d->layout.width || m.height != d->layout.height ||
-		    m.pitch != d->layout.pitch || m.count != d->layout.count)
-			drop_fd(&d->fd);
-		else
-			fprintf(stderr, "gralloc: attached with front=%llu\n",
-				(unsigned long long)d->front.serial);
-	}
-}
 #endif
-
-/* The event loop also runs while the Guest is idle. If there are no
- * new flips, a newly attached viewer still needs the current image. */
-int display_idle(struct display *d)
-{
-#ifdef HOSTED_GRALLOC
-	if (d && d->pool && !d->broken && !d->pending && d->front.token &&
-	    (d->fd < 0 || d->hello)) {
-		connect_view(d);
-		if (d->fd < 0)
-			return 500;
-		if (d->hello)
-			return 20;
-		struct hd_message m = { .version = HD_VERSION, .type = HD_REPLAY,
-			.serial = d->front.serial, .token = d->front.token };
-		if (send(d->fd, &m, sizeof(m), MSG_DONTWAIT | MSG_NOSIGNAL) != sizeof(m)) {
-			drop_fd(&d->fd);
-			return 500;
-		}
-		d->front.release.received = false;
-		fprintf(stderr, "gralloc: replay serial=%llu\n", (unsigned long long)m.serial);
-	}
-#else
-	(void)d;
-#endif
-	return -1;
-}
 
 static int present(struct display *d, uint64_t token)
 {
@@ -234,15 +188,6 @@ static int present(struct display *d, uint64_t token)
 		return fail_display(d, -EPROTO);
 	struct hd_message msg = { .version = HD_VERSION, .type = HD_PRESENT,
 		.serial = d->front.serial + 1, .token = token };
-#ifdef HOSTED_GRALLOC
-	if (d->pool && (d->fd < 0 || d->hello)) {
-
-		d->retired += d->front.token != 0;
-		d->latched += token != 0;
-		d->front = (struct frame){msg.serial, token, {true, -1}};
-		return 0;
-	}
-#endif
 	ssize_t n;
 	do {
 		n = send(d->fd, &msg, sizeof(msg), MSG_DONTWAIT | MSG_NOSIGNAL);
@@ -318,6 +263,10 @@ static int signaled(struct signal *s)
 	return 1;
 }
 
+#if defined(HOSTED_GRALLOC) && defined(HOSTED_SCANOUT_TEST)
+#include "../tests/gpu/dmabuf/check-scanout.h"
+#endif
+
 static int progress(struct display *d)
 {
 	if (!d->pending)
@@ -332,6 +281,10 @@ static int progress(struct display *d)
 	if (!latch || !release)
 		return now_ms() >= d->deadline ? fail_display(d, -ETIMEDOUT) : 0;
 	d->latched += d->front.token != 0;
+#if defined(HOSTED_GRALLOC) && defined(HOSTED_SCANOUT_TEST)
+	sample_frame(d, &d->previous, "release");
+	sample_frame(d, &d->front, "latch");
+#endif
 	d->retired += d->previous.token != 0;
 	d->previous = (struct frame){ .release.fd = -1 };
 	d->pending = false;
@@ -415,13 +368,9 @@ void display_close(struct display *d)
 	drop_fd(&d->latch.fd);
 	drop_fd(&d->previous.release.fd);
 	drop_fd(&d->front.release.fd);
-#ifdef HOSTED_GRALLOC
-	if (d->pool) {
-		for (unsigned i = 0; i < d->pool->count; i++)
-			close(d->pool->slot[i].fd[1]);
-		free(d->pool);
-	}
-#endif
 	drop_fd(&d->fd);
+#ifdef HOSTED_GRALLOC
+	display_reap(d->child);
+#endif
 	free(d);
 }

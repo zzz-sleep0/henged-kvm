@@ -10,7 +10,8 @@
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/socket.h>
-#include <sys/un.h>
+#include <sys/syscall.h>
+#include <limits.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include "buffer.h"
@@ -21,6 +22,8 @@
 #ifdef HOSTED_GRALLOC
 extern const unsigned char hk_gralloc[];
 extern const uint64_t hk_gralloc_size;
+extern const unsigned char hk_broker[], hk_broker_dex[];
+extern const uint64_t hk_broker_size, hk_broker_dex_size;
 #endif
 
 static int record(int fd, struct hkvm_slot *s, int transmit)
@@ -136,28 +139,92 @@ static int allocate(int dev, struct hkvm_pool *p)
 #endif
 }
 
-int pool_connect(struct hkvm_pool *p, unsigned uid)
+/* Android chooses linker namespaces by path. Load from a trusted machine
+ * directory and remove both private files once ART and JNI are ready. */
+static int stage(const char *dir, char *path, const char *suffix,
+		 const unsigned char *data, size_t bytes)
 {
-	struct sockaddr_un addr = { .sun_family = AF_UNIX, .sun_path = "\0hosted.vdrm.view" };
-	int sock = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
-	if (sock < 0)
+	if (snprintf(path, PATH_MAX, "%s/.hosted-XXXXXX%s", dir, suffix) >= PATH_MAX) {
+		errno = ENAMETOOLONG;
 		return -1;
-	struct ucred peer;
-	socklen_t len = sizeof(peer);
-	if (connect(sock, (void *)&addr, offsetof(struct sockaddr_un, sun_path) +
-		    sizeof("hosted.vdrm.view")) ||
-	    getsockopt(sock, SOL_SOCKET, SO_PEERCRED, &peer, &len) || peer.uid != uid)
-		goto fail;
-	for (unsigned i = 0; i < HKVM_POOL_COUNT; i++)
-		if (record(sock, &p->slot[i], 1))
-			goto fail;
-	return sock;
-fail:
-	close(sock);
-	return -1;
+	}
+	int fd = mkostemps(path, strlen(suffix), O_CLOEXEC);
+	if (fd < 0)
+		return -1;
+	if (write(fd, data, bytes) != (ssize_t)bytes || fchmod(fd, 0400)) {
+		int err = errno;
+		close(fd);
+		unlink(path);
+		errno = err;
+		return -1;
+	}
+	close(fd);
+	return 0;
 }
 
-int pool_prepare(int dev, uint64_t seq, struct buffer_table *t)
+static int start_broker(struct buffer_table *t, struct hkvm_pool *p)
+{
+	char dir[PATH_MAX], dex[PATH_MAX], lib[PATH_MAX], uid[16];
+	struct stat st;
+	int pair[2], rc;
+	if (!getcwd(dir, sizeof(dir)) || stat(".", &st))
+		return -errno;
+	if (st.st_uid != 0 || (st.st_mode & 0022) || geteuid() != 0)
+		return -EPERM;
+	if (stage(dir, dex, ".dex", hk_broker_dex, hk_broker_dex_size))
+		return -errno;
+	if (stage(dir, lib, ".so", hk_broker, hk_broker_size)) {
+		rc = -errno;
+		goto out_dex;
+	}
+	if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair)) {
+		rc = -errno;
+		goto out_files;
+	}
+	snprintf(uid, sizeof(uid), "%u", t->app_uid);
+	pid_t child = fork();
+	if (!child) {
+		if (dup2(pair[1], 3) < 0 || fcntl(3, F_SETFD, 0) ||
+		    syscall(SYS_close_range, 4, UINT_MAX, 0) || setenv("CLASSPATH", dex, 1))
+			_exit(126);
+		execl("/system/bin/app_process", "app_process", "/system/bin",
+		      "--nice-name=hosted-broker", "org.hosted.linux.Broker", uid, lib, NULL);
+		_exit(127);
+	}
+	rc = -errno;
+	close(pair[1]);
+	if (child < 0)
+		goto fail;
+	for (unsigned i = 0; i < p->count; i++) {
+		struct hkvm_slot slot = p->slot[i];
+		slot.fd[0] = t->slots[i].fd;
+		if (record(pair[0], &slot, 1)) {
+			rc = -EIO;
+			goto fail;
+		}
+	}
+	struct pollfd ready = { .fd = pair[0], .events = POLLIN };
+	rc = poll(&ready, 1, 5000);
+	if (rc <= 0) {
+		rc = rc < 0 ? -errno : -ETIMEDOUT;
+		goto fail;
+	}
+	rc = display_pool(t, pair[0], child);
+	if (!rc) {
+		fprintf(stderr, "gralloc: display owner pid=%d\n", child);
+		goto out_files;
+	}
+fail:
+	close(pair[0]);
+	display_reap(child);
+out_files:
+	unlink(lib);
+out_dex:
+	unlink(dex);
+	return rc;
+}
+
+int pool_prepare(int dev, uint64_t seq, struct buffer_table *t, bool run)
 {
 	struct hkvm_pool p = { .seq = seq };
 	if (ioctl(dev, HKVM_POOL_QUERY, &p))
@@ -173,6 +240,8 @@ int pool_prepare(int dev, uint64_t seq, struct buffer_table *t)
 		errno = EPROTO;
 		return -1;
 	}
+	if (!run)
+		return 0;
 	if (ioctl(dev, HKVM_POOL_EXPORT, &p))
 		return -1;
 	int rc = 0;
@@ -183,9 +252,9 @@ int pool_prepare(int dev, uint64_t seq, struct buffer_table *t)
 		p.slot[i].fd[0] = -1;
 	}
 	if (!rc)
-		rc = display_pool(t, &p);
+		rc = start_broker(t, &p);
+	drop(&p, p.count);
 	if (rc) {
-		drop(&p, p.count);
 		buffer_close(t);
 		errno = -rc;
 		return -1;

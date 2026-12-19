@@ -11,6 +11,11 @@ all: hosted
 
 ifneq ($(GRALLOC),)
 POOL_FLAGS = -DHOSTED_GRALLOC='"$(abspath $(GRALLOC))"'
+POOL_FLAGS += -DHOSTED_BROKER='"$(abspath $(dir $(GRALLOC)))/libhosted_broker.so"'
+POOL_FLAGS += -DHOSTED_BROKER_DEX='"$(abspath $(dir $(GRALLOC)))/broker.dex"'
+ifeq ($(SCANOUT_TEST),1)
+POOL_FLAGS += -DHOSTED_SCANOUT_TEST
+endif
 POOL_SRC = pool.c gralloc.S
 endif
 MANAGER = image.c profile.c account.c rootfs.c hosted.c menu.c lifecycle.c console.c machine.c gpu.c display.c buffer.c net.c virtio.c

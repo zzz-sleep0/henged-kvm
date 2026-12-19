@@ -140,9 +140,7 @@ static int run(struct vio_bus *bus, struct gpu_backend *gpu, int fd, int disk,
 	if (send_frame(fd, &msg))
 		return -1;
 	for (;;) {
-		int timeout = display_idle(buffers ? buffers->display : NULL);
-		if (input.h.len && (timeout < 0 || timeout > 20))
-			timeout = 20;
+		int timeout = input.h.len ? 20 : -1;
 		int rc = net_poll(bus->net, p, 2 + HVI_SLOTS, timeout);
 
 		if (rc < 0 && errno == EINTR)

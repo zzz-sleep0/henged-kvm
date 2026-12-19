@@ -574,7 +574,7 @@ int hosted_action(const struct launch *options, const char *action, const struct
 		}
 #ifdef HOSTED_GRALLOC
 		if (options->buffers && options->buffers->app_uid &&
-		    pool_prepare(device_fd, s.seq, options->buffers))
+		    pool_prepare(device_fd, s.seq, options->buffers, !prepare))
 			die("VM display pool");
 #endif
 		if (prepare) {

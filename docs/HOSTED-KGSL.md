@@ -69,7 +69,7 @@ DMA-BUF attachments to the existing Guest memory path.
   inspect GPU instructions or provide a GPU sandbox. All host control
   uses `/dev/hkvm`. The [VirtIO transport](HOSTED-VIRTIO.md) is unchanged.
 
-The VMM permits one active KGSL client at a time. It tracks BOs and contexts
+With --display-app, the VMM supports four independent KGSL client processes with a shared 128 MiB budget. Other modes use one client. The VMM tracks BOs and contexts
 by session. A failed copy back to Guest userspace rolls back the new BO.
 Close reclaims remaining objects. Reset closes the client before Guest RAM
 is repopulated and changes the token generation. The table remains owned

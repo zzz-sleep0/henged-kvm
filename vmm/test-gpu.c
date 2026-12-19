@@ -16,6 +16,7 @@
 #include "../abi/kgsl-info.h"
 #include "../abi/kgsl-native.h"
 
+enum { MOCK_GPU = 60000 };
 static int opens, maps, imports, destroys, commands, waits, flushes;
 static bool bad_info;
 static unsigned expect_ibs = 1;
@@ -27,12 +28,13 @@ static int mock_open(const char *path, int flags)
 	(void)path;
 	assert(flags == (O_RDWR | O_CLOEXEC | O_NOFOLLOW));
 	opens++;
-	return 7;
+	return MOCK_GPU;
 }
 
 static int mock_close(int fd)
 {
-	assert(fd == 7);
+	if (fd != MOCK_GPU)
+		return close(fd);
 	opens--;
 	return 0;
 }
@@ -54,7 +56,7 @@ static int mock_munmap(void *p, size_t n)
 
 static int mock_ioctl(int fd, unsigned long cmd, void *arg)
 {
-	assert(fd == 7);
+	assert(fd == MOCK_GPU);
 	switch (cmd) {
 	case HK_GETPROPERTY: {
 		struct hk_getproperty *p = arg;
@@ -139,33 +141,117 @@ static int mock_ioctl(int fd, unsigned long cmd, void *arg)
 #include "gpu.c"
 
 #ifdef HOSTED_GRALLOC
-#include "../abi/hosted-pool.h"
-int pool_connect(struct hkvm_pool *p, unsigned uid)
+#include "../abi/hosted-display.h"
+
+static int attach_test_display(struct buffer_table *t)
 {
-	(void)p;
-	(void)uid;
-	abort();
+	int pair[2];
+	struct hd_message hello = { .version = HD_VERSION, .type = HD_HELLO,
+		.count = 3, .width = 32, .height = 32, .pitch = 128 };
+	t->count = hello.count;
+	for (unsigned i = 0; i < t->count; i++) {
+		t->slots[i].fd = 51 + i;
+		t->slots[i].size = sizeof(mem);
+	}
+	assert(!socketpair(AF_UNIX, SOCK_SEQPACKET, 0, pair));
+	assert(send(pair[0], &hello, sizeof(hello), 0) == sizeof(hello));
+	assert(!display_pool(t, pair[1], 0));
+	return pair[0];
+}
+
+static void test_flip(struct gpu_backend *g, int peer, uint64_t prev, uint64_t next)
+{
+	struct hgpu_packet p = { .op = HGPU_DISPLAY_FLIP, .addr = prev, .value = next };
+	assert(!gpu_request(g, &p, 0));
+	struct hd_message m;
+	assert(recv(peer, &m, sizeof(m), 0) == sizeof(m));
+	assert(m.serial == p.value && m.token == next && m.type == HD_PRESENT);
+	m.type = HD_LATCH;
+	assert(send(peer, &m, sizeof(m), 0) == sizeof(m));
+	if (prev) {
+		m.type = HD_RELEASE;
+		m.serial--;
+		m.token = prev;
+		assert(send(peer, &m, sizeof(m), 0) == sizeof(m));
+	}
+	p.op = HGPU_DISPLAY_STATUS;
+	p.addr = 0;
+	assert(!gpu_request(g, &p, 0) && p.flags == HGPU_DISPLAY_READY);
 }
 
 static void reuse_test(struct gpu_backend *g, struct buffer_table *table)
 {
-	struct hkvm_pool pool = { .count = 3 };
 	unsigned count = table->count;
-	table->count = pool.count;
-	for (unsigned i = 0; i < pool.count; i++)
-		pool.slot[i].fd[1] = -1;
-	assert(!display_pool(table, &pool));
+	int peer = attach_test_display(table);
 	uint64_t a = slot_token(g, 0), b = slot_token(g, 1);
 	uint64_t order[] = {0, a, b, a, 0};
 	for (unsigned i = 1; i < 5; i++) {
-		struct hgpu_packet flip = { .op = HGPU_DISPLAY_FLIP,
-			.addr = order[i - 1], .value = order[i] };
-		assert(!gpu_request(g, &flip, i) && flip.value == i);
+		test_flip(g, peer, order[i - 1], order[i]);
 		assert(find_bo(g, 12)->token == a && find_bo(g, 12)->mapping == 1);
 	}
+	close(peer);
 	display_close(table->display);
 	table->display = NULL;
 	table->count = count;
+}
+
+static void worker_test(void)
+{
+	struct buffer_table table = { .app_uid = 10000 };
+	int peer = attach_test_display(&table);
+	struct gpu_backend *g = gpu_backend_new(6, &table);
+	struct hgpu_packet p;
+	unsigned ids[GPU_WORKERS];
+	for (unsigned i = 0; i < GPU_WORKERS; i++) {
+		p = (struct hgpu_packet){ .op = HGPU_OPEN };
+		assert(!gpu_request(g, &p, 1));
+		ids[i] = p.session;
+		assert(ids[i] && (!i || ids[i] > ids[i - 1]));
+		/* The mock KGSL driver gives every process overlapping BO and
+		 * context IDs. Each client must retain its own namespace. */
+		p = (struct hgpu_packet){ .op = HGPU_ALLOC, .session = ids[i], .size = sizeof(mem) };
+		assert(!gpu_request(g, &p, 15) && p.id == 9);
+		p = (struct hgpu_packet){ .op = HGPU_CREATE, .session = ids[i], .flags = HK_NORMAL_CONTEXT };
+		assert(!gpu_request(g, &p, 2) && p.context == 17);
+	}
+	assert(g->bytes == GPU_WORKERS * sizeof(mem) && g->imports == GPU_WORKERS);
+	p = (struct hgpu_packet){ .op = HGPU_OPEN };
+	assert(gpu_request(g, &p, 1) == -EBUSY);
+	p = (struct hgpu_packet){ .op = HGPU_ALLOC, .session = ids[1],
+				 .size = HGPU_MAX_BYTES - g->bytes + 1 };
+	assert(gpu_request(g, &p, 15) == -EINVAL);
+	uint64_t a = slot_token(g, 0);
+	test_flip(g, peer, 0, a);
+	p = (struct hgpu_packet){ .op = HGPU_BUFFER_IMPORT, .session = ids[0], .value = a,
+				  .flags = 16u << 16, .size = sizeof(mem) };
+	assert(gpu_request(g, &p, 3) == -EBUSY);
+	test_flip(g, peer, a, 0);
+	assert(!gpu_request(g, &p, 4) && p.id == 12);
+	p = (struct hgpu_packet){ .op = HGPU_CLOSE, .session = ids[0] };
+	assert(!gpu_request(g, &p, 0) && g->bytes == (GPU_WORKERS - 1) * sizeof(mem));
+	assert(gpu_request(g, &p, 0) == -ESTALE);
+	p = (struct hgpu_packet){ .op = HGPU_OPEN };
+	assert(!gpu_request(g, &p, 0) && p.session > ids[GPU_WORKERS - 1]);
+	p = (struct hgpu_packet){ .op = HGPU_FREE, .session = p.session, .id = 9 };
+	assert(gpu_request(g, &p, 0) == -ENOENT);
+	p.session = ids[1];
+	assert(!gpu_request(g, &p, 0));
+	p = (struct hgpu_packet){ .op = HGPU_RESET };
+	assert(!gpu_request(g, &p, 0) && !g->bytes && g->external_imports == 1 && g->external_releases == 1);
+	assert(slot_token(g, 0) != a);
+	p = (struct hgpu_packet){ .op = HGPU_CLOSE, .session = ids[1] };
+	assert(gpu_request(g, &p, 0) == -ESTALE);
+	p = (struct hgpu_packet){ .op = HGPU_OPEN };
+	assert(!gpu_request(g, &p, 0));
+	assert(!shutdown(g->workers[0].sock, SHUT_RDWR));
+	p.op = HGPU_CLOSE;
+	assert(gpu_request(g, &p, 0) == -ESHUTDOWN);
+	for (unsigned i = 0; i < GPU_WORKERS; i++)
+		assert(!g->workers[i].pid);
+	gpu_backend_free(g);
+	close(peer);
+	display_close(table.display);
+	puts("PASS isolated KGSL sessions, held buffers, limits, stale IDs, reset and worker failure");
 }
 #endif
 
@@ -397,5 +483,8 @@ int main(void)
 	assert(!opens);
 	external_test();
 	guest_dmabuf_test();
+#ifdef HOSTED_GRALLOC
+	worker_test();
+#endif
 	puts("PASS GPU imports, context ownership, bounds, completion and VM reset");
 }
