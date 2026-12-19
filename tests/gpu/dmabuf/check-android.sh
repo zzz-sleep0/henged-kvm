@@ -82,8 +82,8 @@ test_run() {
 		fail "$label driver or Guest failure"
 	fi
 	if [ "$label" != off ]; then check_retired "$label"; fi
-	grep -E '^(HBUF|AHB-CROSS|AHB-EGL|AHB Android)' "$label.console" || true
-	grep -E '^(dmabuf:|guest-dmabuf:|kgsl: imports=)' "$label.log" || true
+	grep -E '^(HBUF|AHB-CROSS|AHB-EGL|AHB-DISPLAY|AHB Android)' "$label.console" || true
+	grep -E '^(dmabuf:|guest-dmabuf:|kgsl: imports=|scanout:)' "$label.log" || true
 	if ! ./hosted status | grep -qw vm=empty; then
 		./hosted release
 		./hosted status | grep -qw vm=empty || fail "VM still held"
@@ -138,3 +138,10 @@ test_run pool ./owner reset
 		ok = i[2] >= 18 && i[2] == r[2] && $5 == "boots=2"
 	} END {exit !ok}' pool.log || fail "incomplete DMA-BUF run"
 echo "PASS Guest DMA-BUF and Android pixel verification"
+test_run display ./owner display
+grep -Eq '^HBUF-DISPLAY-PASS frames=12 slots=3 atomic=11 overlaps=[1-9][0-9]* identity=preserved' display.console &&
+	grep -q '^HBUF DISPLAY' display.console &&
+	grep -q '^AHB-DISPLAY-PASS frames=12 held_ms=80 fences=12 checked=22118400' display.console &&
+	grep -q '^scanout: latched=12 retired=12 fences=12 ignored=0 broken=0$' display.log ||
+	fail "incomplete fixed-pool scanout"
+echo "PASS three-buffer scanout, delayed release and overlap"

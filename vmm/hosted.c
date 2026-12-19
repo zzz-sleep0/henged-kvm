@@ -19,6 +19,7 @@
 #include "../abi/hosted-io.h"
 #include "machine.h"
 #include "gpu.h"
+#include "display.h"
 #include "buffer.h"
 #include "image.h"
 #include "profile.h"
@@ -256,6 +257,7 @@ void hosted_usage(void)
 	     "Boot options: [--kernel PAIRED_IMAGE] [--initrd auto|none|FILE] [--append ARGS]\n"
 	     "Experimental: --gpu off|kgsl (trusted ARM64 Guest, real Android GPU)\n"
 	     "Experimental: --dmabuf-fd N (repeatable, foreground run --gpu kgsl only)\n"
+	     "Experimental: --display-fd N (connected Android owner socket and >=2 DMA-BUFs)\n"
 	     "Managed disk override: --disk FILE [--writable]\n"
 	     "hosted start-loaded [start options]  Use an already loaded backend\n"
 	     "hosted disk list | import NAME PATH | use NAME | default | delete NAME confirm\n"
@@ -295,7 +297,7 @@ int main(int argc, char **argv)
 		{"disk", 1, NULL, 'd'}, {"writable", 0, NULL, 'w'},
 		{"cpus", 1, NULL, 'c'}, {"pin", 1, NULL, 'p'},
 		{"memory", 1, NULL, 'm'}, {"dns", 1, NULL, 'n'},
-		{"dmabuf-fd", 1, NULL, 'B'}, {"gpu", 1, NULL, 'G'}, {"help", 0, NULL, 'h'}, {0}
+		{"display-fd", 1, NULL, 'P'}, {"dmabuf-fd", 1, NULL, 'B'}, {"gpu", 1, NULL, 'G'}, {"help", 0, NULL, 'h'}, {0}
 	};
 	struct hkvm_config cfg = { .ram_mib = HOSTED_DEFAULT_MIB };
 	const char *device = HIO_DEVICE, *input = NULL, *path = NULL, *dns = NULL;
@@ -305,6 +307,7 @@ int main(int argc, char **argv)
 	int c;
 	char server[HOSTED_DNS_SIZE];
 	struct buffer_table buffers = {0};
+	int display_fd = -1;
 
 	/* A KernelSU app shortcut can launch us with cwd=/ . */
 	char executable[256];
@@ -358,6 +361,14 @@ int main(int argc, char **argv)
 	while ((c = getopt_long(argc, argv, "D:f:d:wc:p:m:n:h", opts, NULL)) != -1) {
 		switch (c) {
 		case 'h': hosted_usage(); return 0;
+		case 'P': {
+			unsigned fd = number(optarg);
+			if (display_fd >= 0 || fd < 3 || fd > INT32_MAX)
+				fail("Invalid --display-fd", NULL);
+			display_fd = fd;
+			configured = true;
+			break;
+		}
 		case 'B': {
 			unsigned fd = number(optarg);
 			if (fd > INT32_MAX)
@@ -411,6 +422,15 @@ int main(int argc, char **argv)
 	 * start would return while the child still owns the buffers. */
 	if (buffers.count && (!run || !kgsl))
 		fail("--dmabuf-fd requires foreground run with --gpu kgsl", NULL);
+	if (display_fd >= 0) {
+		if (!run || !kgsl || buffers.count < 2)
+			fail("--display-fd requires run --gpu kgsl and at least two --dmabuf-fd", NULL);
+		int err = display_take(&buffers, display_fd);
+		if (err) {
+			errno = -err;
+			die("--display-fd");
+		}
+	}
 	if (!strcmp(action, "menu")) {
 		if (input || path || dns || writable || configured)
 			fail("Set launch options in the menu or use start", NULL);
@@ -440,6 +460,7 @@ int main(int argc, char **argv)
 		fail("Expected 1-8 vCPUs and a distinct host CPU per vCPU", NULL);
 	struct launch opts_run = { cfg, device, input, path, dns, writable, kernel, initrd, append, kgsl, &buffers };
 	int rc = hosted_action(&opts_run, action, NULL);
+	display_close(buffers.display);
 	buffer_close(&buffers);
 	return rc;
 }

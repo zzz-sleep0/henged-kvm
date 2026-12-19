@@ -28,6 +28,7 @@
 #include "../../../abi/hosted-dmabuf.h"
 #include "../../../abi/kgsl-native.h"
 #include "pattern.h"
+#include "frames.h"
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "HBUF fail line %d %s errno=%d\n", \
 	__LINE__, #x, errno); exit(1); } } while (0)
@@ -261,7 +262,8 @@ static void active_frame(int reader, uint32_t crtc, uint32_t id, int fd,
 	drmModeFreeFB2(fb);
 	drmModeFreeCrtc(active);
 	CHECK(!fstat(fd, &a) && !fstat(out, &b) && a.st_dev == b.st_dev && a.st_ino == b.st_ino);
-	access_local(out, i, 0, bands);
+	if (i < SLOTS)
+		access_local(out, i, 0, bands);
 	close(out);
 }
 
@@ -363,13 +365,139 @@ static void scanout(int master, const int *fds, int zink, int ready)
 	       zink ? "zink" : "fd", SLOTS, SLOTS - 1);
 }
 
-static void render(int pool, int zink)
+static int drm_card(const char *name)
 {
+	for (unsigned i = 0; i < 16; i++) {
+		char path[32];
+		snprintf(path, sizeof(path), "/dev/dri/card%u", i);
+		int fd = open(path, O_RDWR | O_CLOEXEC);
+		if (fd < 0)
+			continue;
+		drmVersion *v = drmGetVersion(fd);
+		int found = v && !strcmp(v->name, name);
+		drmFreeVersion(v);
+		if (found)
+			return fd;
+		close(fd);
+	}
+	return -1;
+}
+
+static int render_fence(EGLDisplay d)
+{
+	PFNEGLCREATESYNCKHRPROC create_sync = (void *)eglGetProcAddress("eglCreateSyncKHR");
+	PFNEGLDESTROYSYNCKHRPROC destroy_sync = (void *)eglGetProcAddress("eglDestroySyncKHR");
+	PFNEGLDUPNATIVEFENCEFDANDROIDPROC dup_fence = (void *)eglGetProcAddress("eglDupNativeFenceFDANDROID");
+	CHECK(create_sync && destroy_sync && dup_fence);
+	EGLSyncKHR output = create_sync(d, EGL_SYNC_NATIVE_FENCE_ANDROID, NULL);
+	CHECK(output);
+	glFlush();
+	int ready = dup_fence(d, output);
+	CHECK(ready >= 0 && destroy_sync(d, output));
+	return ready;
+}
+
+static int draw_frame(EGLDisplay d, unsigned n, GLuint *fb, GLint paint)
+{
+	glBindFramebuffer(GL_FRAMEBUFFER, fb[sequence[n]]);
+	for (unsigned j = 0; j < 4; j++) {
+		unsigned char rgba[4];
+		color(n, j, rgba);
+		glScissor(j * WIDTH/4, 0, WIDTH/4, HEIGHT);
+		glUniform4f(paint, rgba[0]/255.f, rgba[1]/255.f, rgba[2]/255.f, 1.f);
+		glDrawArrays(GL_TRIANGLES, 0, 3);
+	}
+	CHECK(glGetError() == GL_NO_ERROR);
+	return render_fence(d);
+}
+
+/* Regular KMS user. No presentation, frame number or release side channel. */
+static void flips(int master, const int *fds, EGLDisplay d, GLuint *fb, GLint paint)
+{
+	int reader = drm_card("hosted");
+	CHECK(reader >= 0 && !drmSetClientCap(master, DRM_CLIENT_CAP_ATOMIC, 1));
+	drmModeRes *res = drmModeGetResources(master);
+	CHECK(res && res->count_crtcs == 1 && res->count_connectors == 1);
+	uint32_t crtc = res->crtcs[0], fbs[POOL];
+	drmModeConnector *conn = drmModeGetConnector(master, res->connectors[0]);
+	CHECK(conn && conn->connection == DRM_MODE_CONNECTED && conn->count_modes == 1);
+	drmModeModeInfo *mode = &conn->modes[0];
+	CHECK(mode->hdisplay == WIDTH && mode->vdisplay == HEIGHT);
+	int foreign = allocate();
+	uint32_t rejected;
+	CHECK(drmPrimeFDToHandle(master, foreign, &rejected) < 0 && errno == EXDEV);
+	close(foreign);
+	for (unsigned i = 0; i < POOL; i++) {
+		uint32_t handles[4] = {0}, pitches[4] = {STRIDE}, offsets[4] = {0};
+		CHECK(!drmPrimeFDToHandle(master, fds[i], &handles[0]));
+		CHECK(!drmModeAddFB2(master, WIDTH, HEIGHT, GBM_FORMAT_ARGB8888,
+				    handles, pitches, offsets, &fbs[i], 0));
+		pitches[0] += 4;
+		CHECK(drmModeAddFB2(master, WIDTH, HEIGHT, GBM_FORMAT_ARGB8888,
+				   handles, pitches, offsets, &rejected, 0) < 0);
+		CHECK(!drmCloseBufferHandle(master, handles[0]));
+	}
+	completed(draw_frame(d, 0, fb, paint));
+	CHECK(!drmModeSetCrtc(master, crtc, fbs[sequence[0]], 0, 0, &conn->connector_id, 1, mode));
+	active_frame(reader, crtc, fbs[sequence[0]], fds[sequence[0]], SLOTS, 0);
+	uint32_t plane_id = active_plane(master, crtc, fbs[sequence[0]]);
+	uint32_t fb_id = property(master, plane_id, DRM_MODE_OBJECT_PLANE, "FB_ID");
+	uint32_t in = property(master, plane_id, DRM_MODE_OBJECT_PLANE, "IN_FENCE_FD");
+	uint32_t out = property(master, crtc, DRM_MODE_OBJECT_CRTC, "OUT_FENCE_PTR");
+	int ready = -1;
+	unsigned overlaps = 0;
+	for (unsigned n = 1; n < FRAMES; n++) {
+		unsigned i = sequence[n];
+		if (ready < 0)
+			ready = draw_frame(d, n, fb, paint);
+		int fence = -1;
+		drmModeAtomicReq *req = drmModeAtomicAlloc();
+		CHECK(req && drmModeAtomicAddProperty(req, plane_id, fb_id, fbs[i]) >= 0);
+		CHECK(!drmModeAtomicCommit(master, req, DRM_MODE_ATOMIC_TEST_ONLY, NULL));
+		CHECK(drmModeAtomicAddProperty(req, plane_id, in, ready) >= 0);
+		CHECK(drmModeAtomicAddProperty(req, crtc, out, (uintptr_t)&fence) >= 0);
+		CHECK(!drmModeAtomicCommit(master, req, DRM_MODE_ATOMIC_NONBLOCK |
+				DRM_MODE_PAGE_FLIP_EVENT, (void *)(uintptr_t)n));
+		drmModeAtomicFree(req);
+		close(ready);
+		ready = -1;
+		/* The owner holds the old buffer for multiple refresh periods.
+		 * The event and OUT_FENCE must stay pending, but another draw on
+		 * the free third target must be able to retire concurrently. */
+		struct pollfd wait[] = {{master, POLLIN, 0}, {fence, POLLIN, 0}};
+		CHECK(fence >= 0 && !poll(wait, 2, 10));
+		if (n+1 < FRAMES && sequence[n+1] != sequence[n-1]) {
+			ready = draw_frame(d, n+1, fb, paint);
+			completed(dup(ready));
+			if (!poll(wait, 2, 0))
+				overlaps++;
+		}
+		completed(fence);
+		CHECK(poll(wait, 1, 3000) == 1 && (wait[0].revents & POLLIN));
+		struct drm_event_vblank event;
+		CHECK(read(master, &event, sizeof(event)) == sizeof(event));
+		CHECK(event.base.type == DRM_EVENT_FLIP_COMPLETE && event.user_data == n);
+		active_frame(reader, crtc, fbs[i], fds[i], SLOTS, 0);
+	}
+	CHECK(overlaps);
+	CHECK(!drmModeSetCrtc(master, crtc, 0, 0, 0, NULL, 0, NULL));
+	for (unsigned i = 0; i < POOL; i++)
+		CHECK(!drmModeRmFB(master, fbs[i]));
+	drmModeFreeConnector(conn);
+	drmModeFreeResources(res);
+	close(reader);
+	printf("HBUF-DISPLAY-PASS frames=%d slots=%d atomic=%d overlaps=%u identity=preserved\n",
+	       FRAMES, POOL, FRAMES - 1, overlaps);
+}
+
+static void render(int pool, int zink, int display)
+{
+	unsigned count = display ? POOL : SLOTS;
 	int local[SLOTS];
 	/* Reserve a separate DRM master before GBM opens its own handle table. */
-	int master = pool < 0 ? open("/dev/dri/card0", O_RDWR | O_CLOEXEC) : -1;
-	CHECK(pool >= 0 || master >= 0);
-	int card = open("/dev/dri/card0", O_RDWR | O_CLOEXEC);
+	int master = display ? drm_card("hosted") : pool < 0 ? drm_card("vkms") : -1;
+	CHECK((!display && pool >= 0) || master >= 0);
+	int card = drm_card(display ? "hosted" : "vkms");
 	CHECK(card >= 0);
 	struct gbm_device *device = gbm_create_device(card);
 	struct gbm_bo *bo[SLOTS];
@@ -394,10 +522,12 @@ static void render(int pool, int zink)
 	GLuint tex[TARGETS], fb[TARGETS];
 	glGenTextures(TARGETS, tex);
 	glGenFramebuffers(TARGETS, fb);
-	for (unsigned i = 0; i < SLOTS; i++) {
+	for (unsigned i = 0; i < count; i++) {
 		int fd;
 
-		if (pool >= 0) {
+		if (display) {
+			fd = slot(pool, i);
+		} else if (pool >= 0) {
 			uint32_t handle;
 			fd = slot(pool, i);
 			/* Android slots have no page list in this kernel. */
@@ -420,12 +550,15 @@ static void render(int pool, int zink)
 		if (!image[i])
 			fprintf(stderr, "HBUF image=%u EGL error=%#x\n", i, eglGetError());
 		CHECK(image[i]);
-		close(fd);
+		if (display)
+			local[i] = fd;
+		else
+			close(fd);
 	}
-	if (pool >= 0)
+	if (pool >= 0 && !display)
 		printf("HBUF-PRIME-PASS engine=%s slots=%d proxy-attach=rejected\n",
-		       zink ? "zink" : "fd", SLOTS);
-	printf("HBUF-GBM-PASS engine=%s slots=%d identity=preserved\n", zink ? "zink" : "fd", SLOTS);
+		       zink ? "zink" : "fd", count);
+	printf("HBUF-GBM-PASS engine=%s slots=%d identity=preserved\n", zink ? "zink" : "fd", count);
 	GLuint vs = shader(GL_VERTEX_SHADER, "#version 300 es\nvoid main(){gl_Position="
 		"vec4(gl_VertexID==1?3.:-1.,gl_VertexID==2?3.:-1.,0.,1.);}");
 	GLuint fs = shader(GL_FRAGMENT_SHADER, "#version 300 es\nprecision highp float; "
@@ -443,51 +576,57 @@ static void render(int pool, int zink)
 	glDisable(GL_DITHER);
 	glEnable(GL_SCISSOR_TEST);
 	glViewport(0, 0, WIDTH, HEIGHT);
-	for (unsigned pass = zink ? 2 : 0; pass < (zink ? 3u : 2u); pass++) {
-		for (unsigned n = 0; n < SLOTS; n++) {
-			unsigned i = order[pass][n];
-			/* Keep three fixed texture/FBO pairs while changing the actual
-			 * target on every draw. The other bands must stay with the
-			 * underlying slot across rebinds and across GPU clients. */
-			unsigned k = n % TARGETS;
-			glBindTexture(GL_TEXTURE_2D, tex[k]);
+	if (display) {
+		for (unsigned i = 0; i < POOL; i++) {
+			glBindTexture(GL_TEXTURE_2D, tex[i]);
 			bind(GL_TEXTURE_2D, image[i]);
-			glBindFramebuffer(GL_FRAMEBUFFER, fb[k]);
-			if (n < TARGETS && pass == (zink ? 2u : 0u))
-				glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
-						       GL_TEXTURE_2D, tex[k], 0);
-			CHECK(glGetError() == GL_NO_ERROR &&
-			      glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
-			glScissor(pass * WIDTH/4, 0, WIDTH/4, HEIGHT);
-			glUniform4f(paint, (32 + n)/255.f, (80 + i)/255.f, (112 + pass)/255.f, 1.f);
-			glDrawArrays(GL_TRIANGLES, 0, 3);
-			CHECK(glGetError() == GL_NO_ERROR);
+			glBindFramebuffer(GL_FRAMEBUFFER, fb[i]);
+			glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex[i], 0);
+			CHECK(glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
 		}
-	}
-	PFNEGLCREATESYNCKHRPROC create_sync = (void *)eglGetProcAddress("eglCreateSyncKHR");
-	PFNEGLDESTROYSYNCKHRPROC destroy_sync = (void *)eglGetProcAddress("eglDestroySyncKHR");
-	PFNEGLDUPNATIVEFENCEFDANDROIDPROC dup_fence = (void *)eglGetProcAddress("eglDupNativeFenceFDANDROID");
-	CHECK(create_sync && destroy_sync && dup_fence);
-	EGLSyncKHR output = create_sync(d, EGL_SYNC_NATIVE_FENCE_ANDROID, NULL);
-	CHECK(output);
-	glFlush();
-	int ready = dup_fence(d, output);
-	CHECK(destroy_sync(d, output));
-	completed(dup(ready));
-	if (pool < 0) {
-		scanout(master, local, zink, ready);
+		flips(master, local, d, fb, paint);
 		close(master);
-		for (unsigned i = 0; i < SLOTS; i++)
+		for (unsigned i = 0; i < POOL; i++)
 			close(local[i]);
-		printf("HBUF-LOCAL-PASS engine=%s slots=%d checked=%d\n", zink ? "zink" : "fd",
-		       SLOTS, SLOTS * WIDTH * HEIGHT);
+	} else {
+		for (unsigned pass = zink ? 2 : 0; pass < (zink ? 3u : 2u); pass++) {
+			for (unsigned n = 0; n < SLOTS; n++) {
+				unsigned i = order[pass][n];
+				/* Keep three fixed texture/FBO pairs while changing the actual
+				 * target on every draw. The other bands must stay with the
+				 * underlying slot across rebinds and across GPU clients. */
+				unsigned k = n % TARGETS;
+				glBindTexture(GL_TEXTURE_2D, tex[k]);
+				bind(GL_TEXTURE_2D, image[i]);
+				glBindFramebuffer(GL_FRAMEBUFFER, fb[k]);
+				if (n < TARGETS && pass == (zink ? 2u : 0u))
+					glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+							       GL_TEXTURE_2D, tex[k], 0);
+				CHECK(glGetError() == GL_NO_ERROR &&
+				      glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
+				glScissor(pass * WIDTH/4, 0, WIDTH/4, HEIGHT);
+				glUniform4f(paint, (32 + n)/255.f, (80 + i)/255.f, (112 + pass)/255.f, 1.f);
+				glDrawArrays(GL_TRIANGLES, 0, 3);
+				CHECK(glGetError() == GL_NO_ERROR);
+			}
+		}
+		int ready = render_fence(d);
+		completed(dup(ready));
+		if (pool < 0) {
+			scanout(master, local, zink, ready);
+			close(master);
+			for (unsigned i = 0; i < count; i++)
+				close(local[i]);
+			printf("HBUF-LOCAL-PASS engine=%s slots=%d checked=%d\n", zink ? "zink" : "fd",
+			       SLOTS, SLOTS * WIDTH * HEIGHT);
+		}
+		close(ready);
 	}
-	close(ready);
 	glFinish();
 	CHECK(glGetError() == GL_NO_ERROR);
 	glDeleteFramebuffers(TARGETS, fb);
 	glDeleteTextures(TARGETS, tex);
-	for (unsigned i = 0; i < SLOTS; i++)
+	for (unsigned i = 0; i < count; i++)
 		CHECK(destroy(d, image[i]));
 	glDeleteProgram(prog);
 	glDeleteShader(vs);
@@ -495,12 +634,12 @@ static void render(int pool, int zink)
 	eglMakeCurrent(d, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
 	eglDestroyContext(d, ctx);
 	eglTerminate(d);
-	for (unsigned i = 0; i < SLOTS; i++)
+	for (unsigned i = 0; i < count; i++)
 		gbm_bo_destroy(bo[i]);
 	gbm_device_destroy(device);
 	close(card);
 	printf("HBUF-DRAW-COMPLETE engine=%s slots=%d targets=%d draws=%u fence=signaled\n", zink ? "zink" : "fd",
-	       SLOTS, TARGETS, zink ? SLOTS : 2 * SLOTS);
+	       count, TARGETS, display ? FRAMES * 4 : zink ? SLOTS : 2 * SLOTS);
 }
 
 int main(int argc, char **argv)
@@ -516,16 +655,22 @@ int main(int argc, char **argv)
 		return 0;
 	}
 	if (!strcmp(argv[1], "local-fd") || !strcmp(argv[1], "local-zink")) {
-		render(-1, !strcmp(argv[1], "local-zink"));
+		render(-1, !strcmp(argv[1], "local-zink"), 0);
 		return 0;
 	}
 	int pool = open(HBUF_DEVICE, O_RDONLY | O_CLOEXEC);
+	if (!strcmp(argv[1], "display")) {
+		CHECK(pool >= 0 && ioctl(pool, HBUF_COUNT) == POOL);
+		render(pool, 0, 1);
+		close(pool);
+		return 0;
+	}
 	CHECK(pool >= 0 && ioctl(pool, HBUF_COUNT) == SLOTS);
 	if (!strcmp(argv[1], "lifetime"))
 		lifetime(pool);
 	else {
 		CHECK(!strcmp(argv[1], "fd") || !strcmp(argv[1], "zink"));
-		render(pool, !strcmp(argv[1], "zink"));
+		render(pool, !strcmp(argv[1], "zink"), 0);
 	}
 	close(pool);
 	return 0;

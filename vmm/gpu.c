@@ -16,6 +16,7 @@
 #include <unistd.h>
 
 #include "gpu.h"
+#include "display.h"
 #include "buffer.h"
 #include "../abi/kgsl-info.h"
 #include "../abi/kgsl-native.h"
@@ -145,6 +146,8 @@ void gpu_backend_free(struct gpu_backend *g)
 	if (!g)
 		return;
 	close_client(g);
+	if (g->buffers)
+		display_drain(g->buffers->display);
 	fprintf(stderr, "kgsl: imports=%llu peak_bytes=%llu submits=%llu retired=%llu waits=%llu\n",
 		(unsigned long long)g->imports, (unsigned long long)g->peak,
 		(unsigned long long)g->submits, (unsigned long long)g->retired,
@@ -218,6 +221,7 @@ static int query_buffer(const struct gpu_backend *g, struct hgpu_packet *p)
 		return -ENODEV;
 	if (p->session || p->id >= g->buffers->count)
 		return -EINVAL;
+	p->flags = g->buffers->display ? HGPU_HAS_DISPLAY : 0;
 	p->count = g->buffers->count;
 	p->size = g->buffers->slots[p->id].size;
 	p->value = slot_token(g, p->id);
@@ -231,6 +235,8 @@ static int import_external(struct gpu_backend *g, struct hgpu_packet *p)
 
 	if (!g->buffers || index >= g->buffers->count || p->value != slot_token(g, index))
 		return -ESTALE;
+	if (display_held(g->buffers->display, p->value))
+		return -EBUSY;
 	const struct host_buffer *slot = &g->buffers->slots[index];
 	if (!bo || !slot->size || p->size != slot->size || slot->size > HGPU_MAX_BO ||
 	    slot->size > HGPU_MAX_BYTES - g->bytes)
@@ -398,8 +404,11 @@ int gpu_request(struct gpu_backend *g, struct hgpu_packet *p, __u64 serial)
 {
 	if (!g)
 		return -ENODEV;
+	struct display *display = g->buffers ? g->buffers->display : NULL;
 	if (p->op == HGPU_RESET) {
 		close_client(g);
+		if (display_drain(display))
+			return -ESHUTDOWN;
 		if (g->epoch == UINT32_MAX)
 			return -EOVERFLOW;
 		g->epoch++;
@@ -407,6 +416,8 @@ int gpu_request(struct gpu_backend *g, struct hgpu_packet *p, __u64 serial)
 	}
 	if (p->op == HGPU_BUFFER_QUERY)
 		return query_buffer(g, p);
+	if (p->op >= HGPU_DISPLAY_INFO && p->op <= HGPU_DISPLAY_STATUS)
+		return display_request(display, g->epoch, p);
 	if (p->op == HGPU_OPEN) {
 		if (p->session || g->fd >= 0)
 			return -EBUSY;

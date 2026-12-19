@@ -1,0 +1,239 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Real seqpacket and SCM_RIGHTS. Only the kernel fence status is simulated. */
+#define _GNU_SOURCE
+#include <assert.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/sync_file.h>
+#include <poll.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/eventfd.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include "buffer.h"
+#include "display.h"
+#include "../abi/hosted-display.h"
+#include "../abi/hosted-gpu.h"
+
+static int failed;
+int __wrap_ioctl(int fd, unsigned long cmd, ...)
+{
+	va_list ap;
+	va_start(ap, cmd);
+	struct sync_file_info *info = va_arg(ap, struct sync_file_info *);
+	va_end(ap);
+	assert(cmd == SYNC_IOC_FILE_INFO && (fcntl(fd, F_GETFD) & FD_CLOEXEC));
+	struct pollfd p = { .fd = fd, .events = POLLIN };
+	info->status = failed ? -EIO : poll(&p, 1, 0);
+	return 0;
+}
+
+static unsigned fdcount(void)
+{
+	DIR *d = opendir("/proc/self/fd");
+	assert(d);
+	unsigned count = 0;
+	while (readdir(d))
+		count++;
+	closedir(d);
+	return count;
+}
+
+static int peer;
+static const uint64_t a = (1ULL << 32) + 1, b = (1ULL << 32) + 2, c = (1ULL << 32) + 3;
+static const struct hd_message hello = { .version = HD_VERSION, .type = HD_HELLO,
+	.width = 32, .height = 32, .pitch = 128, .count = 3 };
+static struct buffer_table table = { .count = 3, .slots = {
+	{.size = 4096}, {.size = 4096}, {.size = 4096} } };
+
+static void send_msg(struct hd_message m, int fd, unsigned count)
+{
+	int fds[4] = {fd, fd, fd, fd};
+	union { struct cmsghdr hdr; char buf[CMSG_SPACE(sizeof(fds))]; } u = {0};
+	struct iovec iov = { &m, sizeof(m) };
+	struct msghdr h = { .msg_iov = &iov, .msg_iovlen = 1 };
+	if (count) {
+		m.flags = HD_FENCE;
+		h.msg_control = u.buf;
+		h.msg_controllen = CMSG_SPACE(count * sizeof(int));
+		struct cmsghdr *hdr = CMSG_FIRSTHDR(&h);
+		hdr->cmsg_level = SOL_SOCKET;
+		hdr->cmsg_type = SCM_RIGHTS;
+		hdr->cmsg_len = CMSG_LEN(count * sizeof(int));
+		memcpy(CMSG_DATA(hdr), fds, count * sizeof(int));
+	}
+	assert(sendmsg(peer, &h, MSG_NOSIGNAL) == sizeof(m));
+}
+
+static void reply(struct hd_message m, unsigned type, int fd)
+{
+	m.type = type;
+	send_msg(m, fd, fd >= 0);
+}
+
+static int connect_owner(struct hd_message layout, int type)
+{
+	int pair[2];
+	assert(!socketpair(AF_UNIX, type, 0, pair));
+	peer = pair[0];
+	send_msg(layout, -1, 0);
+	int rc = display_take(&table, pair[1]);
+	if (rc) {
+		close(pair[0]);
+		close(pair[1]);
+	} else {
+		assert(fcntl(pair[1], F_GETFD) & FD_CLOEXEC);
+	}
+	return rc;
+}
+
+static struct hd_message take(uint64_t token)
+{
+	struct hd_message msg;
+	assert(recv(peer, &msg, sizeof(msg), 0) == sizeof(msg));
+	assert(msg.type == HD_PRESENT && msg.version == HD_VERSION && msg.token == token);
+	return msg;
+}
+
+static struct hd_message flip(uint64_t previous, uint64_t next)
+{
+	struct hgpu_packet p = { .op = HGPU_DISPLAY_FLIP, .addr = previous, .value = next };
+	assert(!display_request(table.display, next >> 32, &p));
+	struct hd_message msg = take(next);
+	assert(msg.serial == p.value);
+	return msg;
+}
+
+static int ready(struct hd_message m)
+{
+	struct hgpu_packet p = { .op = HGPU_DISPLAY_STATUS, .value = m.serial };
+	int rc = display_request(table.display, m.token >> 32, &p);
+	return rc ? rc : (int)p.flags;
+}
+
+static void finish(void)
+{
+	display_close(table.display);
+	table.display = NULL;
+	if (peer >= 0)
+		close(peer);
+}
+
+static void rotation(void)
+{
+	assert(!connect_owner(hello, SOCK_SEQPACKET));
+	struct hgpu_packet info = { .op = HGPU_DISPLAY_INFO };
+	struct display *d = table.display;
+	assert(!display_request(d, 1, &info));
+	assert(info.id == 32 && info.context == 32 && info.size == 128);
+	struct hd_message first = flip(0, c);
+	assert(!ready(first) && display_held(d, c) && !display_held(d, b));
+	reply(first, HD_LATCH, -1);
+	assert(ready(first) == 1 && display_held(d, c));
+	struct hd_message second = flip(c, a);
+	assert(display_held(d, a) && display_held(d, c) && !display_held(d, b));
+	reply(second, HD_LATCH, -1);
+	struct hd_message wrong = first;
+	wrong.token += 1ULL << 32;
+	reply(wrong, HD_RELEASE, -1);
+	assert(!ready(second));
+	int sync = eventfd(0, EFD_CLOEXEC);
+	assert(sync >= 0);
+	reply(first, HD_RELEASE, sync);
+	reply(first, HD_RELEASE, -1); /* cannot cancel the queued fence */
+	assert(!ready(second) && display_held(d, c));
+	assert(!eventfd_write(sync, 1));
+	assert(ready(second) == 1 && !display_held(d, c));
+	struct hd_message third = flip(a, b);
+	reply(second, HD_RELEASE, -1);
+	assert(!ready(third));
+	reply(third, HD_LATCH, sync);
+	assert(ready(third) == 1);
+	struct hd_message fourth = flip(b, c);
+	reply(fourth, HD_LATCH, -1);
+	reply(third, HD_RELEASE, -1);
+	assert(ready(fourth) == 1);
+	struct hd_message blank = flip(c, 0);
+	reply(blank, HD_LATCH, -1);
+	reply(first, HD_RELEASE, sync); /* same token, different presentation */
+	assert(!ready(blank));
+	reply(fourth, HD_RELEASE, -1);
+	assert(ready(blank) == 1 && !display_held(d, c));
+	assert(!display_drain(d));
+	close(sync);
+	finish();
+}
+
+static void reboot(void)
+{
+	assert(!connect_owner(hello, SOCK_SEQPACKET));
+	struct hd_message yes = flip(0, b);
+	pid_t child = fork();
+	assert(child >= 0);
+	if (!child) {
+		reply(yes, HD_LATCH, -1);
+		struct hd_message off = take(0);
+		reply(off, HD_LATCH, -1);
+		usleep(20000);
+		reply(yes, HD_RELEASE, -1);
+		_exit(0);
+	}
+	assert(!display_drain(table.display) && !display_held(table.display, b));
+	int status;
+	assert(waitpid(child, &status, 0) == child && status == 0);
+	struct hd_message again = flip(0, b + (1ULL << 32));
+	assert(again.serial == yes.serial + 2);
+	reply(yes, HD_LATCH, -1);
+	assert(!ready(again));
+	reply(again, HD_LATCH, -1);
+	assert(ready(again) == 1);
+	struct hgpu_packet stale = { .op = HGPU_DISPLAY_FLIP, .addr = again.token, .value = a };
+	assert(display_request(table.display, 2, &stale) == -ESHUTDOWN);
+	assert(display_drain(table.display) == -ESHUTDOWN);
+	finish();
+}
+
+static void faults(void)
+{
+	struct hd_message layout = hello;
+	layout.pitch++;
+	assert(connect_owner(layout, SOCK_SEQPACKET) == -EINVAL);
+	layout = hello;
+	layout.height++;
+	assert(connect_owner(layout, SOCK_SEQPACKET) == -EINVAL);
+	assert(connect_owner(hello, SOCK_STREAM) == -EPROTOTYPE);
+	for (unsigned i = 0; i < 5; i++) {
+		assert(!connect_owner(hello, SOCK_SEQPACKET));
+		struct hd_message m = flip(0, c);
+		int fd = eventfd(0, EFD_CLOEXEC);
+		assert(fd >= 0);
+		m.type = HD_LATCH;
+		switch (i) {
+		case 0: close(peer); peer = -1; break;
+		case 1: send_msg(m, fd, 2); break;
+		case 2: send_msg(m, fd, 4); break;
+		case 3: m.flags = HD_FENCE; send_msg(m, -1, 0); break;
+		case 4: failed = 1; send_msg(m, fd, 1); break;
+		}
+		assert(ready(m) == -ESHUTDOWN && display_held(table.display, c));
+		close(fd);
+		finish();
+	}
+}
+
+int main(void)
+{
+	alarm(8);
+	unsigned n = fdcount();
+	rotation();
+	reboot();
+	faults();
+	assert(n == fdcount());
+	puts("PASS scanout: triple buffer, latch/release order, fences, reboot, fault and fd lifetime");
+	return 0;
+}

@@ -66,6 +66,7 @@ with tempfile.NamedTemporaryFile() as disk:
         assert result.returncode and "Disk image is busy" in result.stderr, result
     for args in (["--append", "x" * 1024], ["--append", "x\ny"], ["--cpus", "0"], ["--cpus", "9"], ["--pin", "1,1"],
                  ["--pin", "1,"], ["--cpus", "2", "--pin", "1"], ["--dns", "bad"],
+                 ["--display-fd", "2"], ["--display-fd", "3"], ["--display-fd", "4", "--display-fd", "4"],
                  ["--gpu", "other"], ["--gpu", "kgsl", "--gpu", "off"]):
         result = subprocess.run(run + args, capture_output=True, text=True, timeout=3)
         assert result.returncode and "Disk image is busy" not in result.stderr, result

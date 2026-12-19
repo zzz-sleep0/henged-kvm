@@ -11,10 +11,10 @@ index 2697487d4..8e7a6e45e 100644
 +endif
 diff --git a/arch/arm64/machine/display.c b/arch/arm64/machine/display.c
 new file mode 100644
-index 000000000..dbfc7ef84
+index 000000000..df5a9c05b
 --- /dev/null
 +++ b/arch/arm64/machine/display.c
-@@ -0,0 +1,318 @@
+@@ -0,0 +1,323 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * One fixed-mode scanout engine. The owner supplies the storage and consumes
@@ -29,6 +29,7 @@ index 000000000..dbfc7ef84
 +
 +#include <drm/drm_atomic.h>
 +#include <drm/drm_atomic_helper.h>
++#include <drm/drm_blend.h>
 +#include <drm/drm_drv.h>
 +#include <drm/drm_file.h>
 +#include <drm/drm_fourcc.h>
@@ -280,6 +281,10 @@ index 000000000..dbfc7ef84
 +	if (ret)
 +		return ret;
 +	drm_plane_helper_add(&d->primary, &hosted_plane_helpers);
++	/* The single fullscreen primary is opaque, including ARGB framebuffers. */
++	ret = drm_plane_create_blend_mode_property(&d->primary, BIT(DRM_MODE_BLEND_PIXEL_NONE));
++	if (ret)
++		return ret;
 +
 +	ret = drm_crtc_init_with_planes(dev, &d->crtc, &d->primary, NULL, &hosted_crtc_funcs, NULL);
 +	if (ret)

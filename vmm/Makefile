@@ -9,16 +9,19 @@ endif
 .PHONY: all check hosted
 all: hosted
 
-MANAGER = image.c profile.c account.c rootfs.c hosted.c menu.c lifecycle.c console.c machine.c gpu.c buffer.c net.c virtio.c
-hosted: $(MANAGER) import.h navigation.h terminal.h profile.h image.h manager.h lifecycle.h machine.h gpu.h buffer.h ../abi/hosted-dmabuf.h ../abi/hosted-gpu.h ../abi/kgsl-native.h ../abi/kgsl-info.h net.h virtio.h ../abi/hosted-virtio.h ../abi/hosted-io.h ../abi/hosted-uapi.h
+MANAGER = image.c profile.c account.c rootfs.c hosted.c menu.c lifecycle.c console.c machine.c gpu.c display.c buffer.c net.c virtio.c
+hosted: $(MANAGER) import.h navigation.h terminal.h profile.h image.h manager.h lifecycle.h machine.h gpu.h display.h ../abi/hosted-display.h buffer.h ../abi/hosted-dmabuf.h ../abi/hosted-gpu.h ../abi/kgsl-native.h ../abi/kgsl-info.h net.h virtio.h ../abi/hosted-virtio.h ../abi/hosted-io.h ../abi/hosted-uapi.h
 	$(CC) $(CFLAGS) -std=gnu11 -Wall -Wextra -Werror $(MANAGER) $(LDFLAGS) $(LDLIBS) -o $@ -lcrypto
 
 check: hosted
 	@set -e; t=$$(mktemp); trap 'rm -f "$$t"' EXIT; \
+		$(CC) $(CFLAGS) -std=gnu11 -Wall -Wextra -Werror test-display.c display.c -Wl,--wrap=ioctl $(LDFLAGS) -o "$$t"; \
+		"$$t"
+	@set -e; t=$$(mktemp); trap 'rm -f "$$t"' EXIT; \
 		$(CC) $(CFLAGS) -std=gnu11 -Wall -Wextra -Werror test-buffer.c buffer.c -Wl,--wrap=fstatfs,--wrap=ioctl $(LDFLAGS) -o "$$t"; \
 		"$$t"
 	@set -e; t=$$(mktemp); trap 'rm -f "$$t"' EXIT; \
-		$(CC) $(CFLAGS) -std=gnu11 -Wall -Wextra -Werror test-gpu.c $(LDFLAGS) -o "$$t"; \
+		$(CC) $(CFLAGS) -std=gnu11 -Wall -Wextra -Werror test-gpu.c display.c $(LDFLAGS) -o "$$t"; \
 		"$$t"
 	@set -e; t=$$(mktemp); trap 'rm -f "$$t"' EXIT; \
 		$(CC) $(CFLAGS) -std=gnu11 -Wall -Wextra -Werror test-virtio.c net.c -Wl,--wrap=ioctl,--wrap=fdatasync,--wrap=fallocate $(LDFLAGS) $(LDLIBS) -o "$$t"; \
@@ -31,7 +34,7 @@ check: hosted
 	python3 test-account.py
 	python3 test-navigation.py
 	@set -e; t=$$(mktemp); trap 'rm -f "$$t"' EXIT; \
-		$(CC) $(CFLAGS) -std=gnu11 -Wall -Wextra -Werror test-machine.c image.c profile.c account.c rootfs.c machine.c gpu.c buffer.c net.c virtio.c $(LDFLAGS) $(LDLIBS) -o "$$t"; \
+		$(CC) $(CFLAGS) -std=gnu11 -Wall -Wextra -Werror test-machine.c image.c profile.c account.c rootfs.c machine.c gpu.c display.c buffer.c net.c virtio.c $(LDFLAGS) $(LDLIBS) -o "$$t"; \
 		python3 test-image.py "$$t"; \
 		"$$t"
 ifeq ($(SLIRP),1)

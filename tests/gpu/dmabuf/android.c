@@ -18,6 +18,10 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include "../../../abi/hosted-display.h"
+#include "frames.h"
 #include "pattern.h"
 
 struct native_handle_layout { int version, nfds, nints, data[]; };
@@ -63,10 +67,103 @@ static void verify_cpu(unsigned i, unsigned bands)
 	CHECK(!errors);
 }
 
+static void respond(int sock, struct hd_message msg, unsigned type, int fd)
+{
+	union { struct cmsghdr align; char bytes[CMSG_SPACE(sizeof(fd))]; } u = {0};
+	struct iovec iov = { &msg, sizeof(msg) };
+	struct msghdr h = { .msg_iov = &iov, .msg_iovlen = 1 };
+
+	msg.type = type;
+	if (fd >= 0) {
+		msg.flags = HD_FENCE;
+		h.msg_control = u.bytes;
+		h.msg_controllen = sizeof(u.bytes);
+		struct cmsghdr *c = CMSG_FIRSTHDR(&h);
+		c->cmsg_level = SOL_SOCKET;
+		c->cmsg_type = SCM_RIGHTS;
+		c->cmsg_len = CMSG_LEN(sizeof(fd));
+		memcpy(CMSG_DATA(c), &fd, sizeof(fd));
+	}
+	CHECK(sendmsg(sock, &h, MSG_NOSIGNAL) == sizeof(msg));
+	if (fd >= 0)
+		close(fd);
+}
+
+static int native_fence(EGLDisplay d)
+{
+	PFNEGLCREATESYNCKHRPROC create_sync = (void *)eglGetProcAddress("eglCreateSyncKHR");
+	PFNEGLDESTROYSYNCKHRPROC destroy_sync = (void *)eglGetProcAddress("eglDestroySyncKHR");
+	PFNEGLDUPNATIVEFENCEFDANDROIDPROC dup_fence = (void *)eglGetProcAddress("eglDupNativeFenceFDANDROID");
+
+	CHECK(create_sync && destroy_sync && dup_fence);
+	EGLSyncKHR output = create_sync(d, EGL_SYNC_NATIVE_FENCE_ANDROID, NULL);
+	CHECK(output);
+	glFlush();
+	int fd = dup_fence(d, output);
+	CHECK(fd >= 0 && destroy_sync(d, output));
+	return fd;
+}
+
+/* Offscreen test oracle only. A normal display consumer passes the AHB
+ * directly to Android without reading pixels back. */
+static void verify_frame(GLuint fbo, unsigned n, unsigned char *pixels)
+{
+	unsigned char expected[4][4];
+	for (unsigned i = 0; i < 4; i++)
+		color(n, i, expected[i]);
+	glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+	glReadPixels(0, 0, WIDTH, HEIGHT, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+	CHECK(glGetError() == GL_NO_ERROR);
+	for (unsigned i = 0; i < WIDTH*HEIGHT; i++) {
+		unsigned band = (i % WIDTH) / (WIDTH / 4);
+		if (memcmp(pixels + i*4, expected[band], 4)) {
+			fprintf(stderr, "AHB frame mismatch n=%u slot=%u x=%u y=%u rgba=%u,%u,%u,%u\n",
+				n, sequence[n], i%WIDTH, i/WIDTH, pixels[i*4], pixels[i*4+1],
+				pixels[i*4+2], pixels[i*4+3]);
+			CHECK(0);
+		}
+	}
+}
+
+static void consume(int sock, EGLDisplay d, GLuint *targets, unsigned char *pixels)
+{
+	struct hd_message old = {0};
+	for (unsigned n = 0; n <= FRAMES; n++) {
+		struct hd_message msg;
+		struct pollfd p = { .fd = sock, .events = POLLIN };
+		CHECK(poll(&p, 1, 30000) == 1 && (p.revents & POLLIN));
+		CHECK(recv(sock, &msg, sizeof(msg), 0) == sizeof(msg));
+		CHECK(msg.version == HD_VERSION && msg.type == HD_PRESENT && msg.serial == n+1);
+		if (n == FRAMES)
+			CHECK(!msg.token);
+		else {
+			CHECK(msg.token == (1ULL << 32) + sequence[n] + 1);
+			verify_frame(targets[sequence[n]], n, pixels);
+		}
+		if (!(n & 1))
+			respond(sock, msg, HD_LATCH, -1);
+		if (old.token) {
+			/* An old release must not cause the first frame to be
+			 * recycled while Android is still reading its pixels. */
+			usleep(HOLD_MS*1000);
+			verify_frame(targets[sequence[n-1]], n-1, pixels);
+			respond(sock, old, HD_RELEASE, native_fence(d));
+		}
+		if (n & 1)
+			respond(sock, msg, HD_LATCH, -1);
+		old = msg;
+	}
+	printf("AHB-DISPLAY-PASS frames=%d held_ms=%d fences=%d checked=%d\n",
+	       FRAMES, HOLD_MS, FRAMES, FRAMES * 2 * WIDTH * HEIGHT);
+}
+
 /* The Android GPU imports the retained AHB native handles directly. Both
  * readbacks are test oracles. Neither is a transport for Guest pixels. */
-static void verify_egl(unsigned bands)
+static void verify_egl(unsigned bands, int sock)
 {
+	unsigned slots = sock >= 0 ? POOL : SLOTS;
+	GLuint textures[SLOTS], targets[SLOTS];
+	EGLImageKHR images[SLOTS];
 	EGLDisplay d = eglGetDisplay(EGL_DEFAULT_DISPLAY);
 	EGLint attrs[] = { EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE,
 		EGL_OPENGL_ES2_BIT, EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_NONE };
@@ -87,7 +184,7 @@ static void verify_egl(unsigned bands)
 	PFNGLEGLIMAGETARGETTEXTURE2DOESPROC bind = (void *)eglGetProcAddress("glEGLImageTargetTexture2DOES");
 	unsigned char *pixels = malloc(BYTES);
 	CHECK(native && create && destroy && bind && pixels);
-	for (unsigned i = 0; i < SLOTS; i++) {
+	for (unsigned i = 0; i < slots; i++) {
 		EGLint properties[] = { EGL_IMAGE_PRESERVED_KHR, EGL_TRUE, EGL_NONE };
 		EGLImageKHR img = create(d, EGL_NO_CONTEXT, EGL_NATIVE_BUFFER_ANDROID,
 					 native(buffers[i]), properties);
@@ -100,18 +197,27 @@ static void verify_egl(unsigned bands)
 		glBindFramebuffer(GL_FRAMEBUFFER, target);
 		glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
 		CHECK(glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
-		glReadPixels(0, 0, WIDTH, HEIGHT, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
-		CHECK(glGetError() == GL_NO_ERROR && !mismatches(i, bands, pixels, 1));
-		glDeleteFramebuffers(1, &target);
-		glDeleteTextures(1, &texture);
-		CHECK(destroy(d, img));
+		images[i] = img;
+		textures[i] = texture;
+		targets[i] = target;
+		if (sock < 0) {
+			glReadPixels(0, 0, WIDTH, HEIGHT, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+			CHECK(glGetError() == GL_NO_ERROR && !mismatches(i, bands, pixels, 1));
+		}
 	}
+	if (sock >= 0)
+		consume(sock, d, targets, pixels);
+	glDeleteFramebuffers(slots, targets);
+	glDeleteTextures(slots, textures);
+	for (unsigned i = 0; i < slots; i++)
+		CHECK(destroy(d, images[i]));
 	free(pixels);
 	eglMakeCurrent(d, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
 	eglDestroySurface(d, surface);
 	eglDestroyContext(d, ctx);
 	eglTerminate(d);
-	printf("AHB-EGL-PASS slots=%d checked=%d\n", SLOTS, SLOTS * WIDTH * HEIGHT);
+	if (sock < 0)
+		printf("AHB-EGL-PASS slots=%d checked=%d\n", SLOTS, SLOTS * WIDTH * HEIGHT);
 }
 
 /* Read only this foreground child's console. No stale marker in a log
@@ -152,18 +258,30 @@ int main(int argc, char **argv)
 	handle = (void *)dlsym(RTLD_DEFAULT, "AHardwareBuffer_getNativeHandle");
 	CHECK(handle);
 	int probe = !strcmp(argv[1], "probe"), reset = !strcmp(argv[1], "reset");
+	int display = !strcmp(argv[1], "display");
+	unsigned slots = display ? POOL : SLOTS;
+	int sock[2] = {-1, -1};
 	int out[2] = {-1, -1};
-	CHECK(probe || reset || !strcmp(argv[1], "run"));
+	CHECK(probe || reset || display || !strcmp(argv[1], "run"));
 	if (reset)
 		CHECK(!pipe2(out, O_CLOEXEC));
 	char *args[32] = {"./hosted", "--gpu", "kgsl"};
-	char names[SLOTS][16];
+	char names[SLOTS][16], connection[16];
 	int n = 3;
-	for (unsigned i = 0; i < SLOTS; i++) {
+	for (unsigned i = 0; i < slots; i++) {
 		prepare(i);
 		snprintf(names[i], sizeof(names[i]), "%d", pixel_fd[i]);
 		args[n++] = "--dmabuf-fd";
 		args[n++] = names[i];
+	}
+	if (display) {
+		CHECK(!socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sock));
+		struct hd_message hello = { .version = HD_VERSION, .type = HD_HELLO,
+			.width = WIDTH, .height = HEIGHT, .pitch = STRIDE, .count = slots };
+		CHECK(send(sock[0], &hello, sizeof(hello), MSG_NOSIGNAL) == sizeof(hello));
+		snprintf(connection, sizeof(connection), "%d", sock[1]);
+		args[n++] = "--display-fd";
+		args[n++] = connection;
 	}
 	if (probe) {
 		/* Validate real inherited fds, then require rejection of a
@@ -181,17 +299,23 @@ int main(int argc, char **argv)
 	pid_t pid = fork();
 	CHECK(pid >= 0);
 	if (!pid) {
+		if (display && fcntl(sock[1], F_SETFD, 0))
+			_exit(126);
 		if (reset && dup2(out[1], STDOUT_FILENO) < 0)
 			_exit(126);
-		for (unsigned i = 0; i < SLOTS; i++)
+		for (unsigned i = 0; i < slots; i++)
 			if (fcntl(pixel_fd[i], F_SETFD, 0))
 				_exit(126);
 		execv(args[0], args);
 		_exit(127);
 	}
-	for (unsigned i = 0; i < SLOTS; i++)
+	for (unsigned i = 0; i < slots; i++)
 		close(pixel_fd[i]);
 	int ok = 1;
+	if (display) {
+		close(sock[1]);
+		verify_egl(0, sock[0]);
+	}
 	if (reset) {
 		close(out[1]);
 		ok = reset_once(out[0]);
@@ -199,12 +323,17 @@ int main(int argc, char **argv)
 	int status;
 	CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == (probe ? EXIT_FAILURE : 0));
 	CHECK(ok);
-	verify_egl(probe ? 0 : 7);
-	for (unsigned i = 0; i < SLOTS; i++) {
-		verify_cpu(i, probe ? 0 : 7);
+	if (display)
+		close(sock[0]);
+	else
+		verify_egl(probe ? 0 : 7, -1);
+	for (unsigned i = 0; i < slots; i++) {
+		if (!display)
+			verify_cpu(i, probe ? 0 : 7);
 		AHardwareBuffer_release(buffers[i]);
 	}
-	printf("AHB-%s-PASS slots=%d checked=%d\n", probe ? "PROBE" : "CROSS-KERNEL",
+	if (!display)
+		printf("AHB-%s-PASS slots=%d checked=%d\n", probe ? "PROBE" : "CROSS-KERNEL",
 	       SLOTS, SLOTS * WIDTH * HEIGHT);
 	return 0;
 }

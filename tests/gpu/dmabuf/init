@@ -28,6 +28,11 @@ fi
 export VK_DRIVER_FILES=/hgpu/icd.json MESA_SHADER_CACHE_DISABLE=true XDG_RUNTIME_DIR=/tmp
 export __EGL_VENDOR_LIBRARY_FILENAMES=/hgpu/50_mesa.json LIBGL_DRIVERS_PATH=/hgpu
 export GBM_BACKENDS_PATH=/hgpu GBM_BACKEND=dri
+if [ -c /dev/dri/card1 ]; then
+	export MESA_LOADER_DRIVER_OVERRIDE=kgsl FD_KGSL_ENABLE_DMABUF=1
+	run display || finish FAIL
+	finish DISPLAY
+fi
 prefix=local-
 if [ -c /dev/hosted-dmabuf ]; then
 	run lifetime || finish FAIL
