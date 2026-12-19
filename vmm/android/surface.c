@@ -90,7 +90,7 @@ void hosted_hide(ASurfaceControl **layer)
 	}
 }
 
-int hosted_present(int socket, ASurfaceControl *parent, ASurfaceControl **layer,
+static int present(int replay, int socket, ASurfaceControl *parent, ASurfaceControl **layer,
 		   AHardwareBuffer *const *pool, unsigned count, const struct hd_message *m)
 {
 	unsigned index = (uint32_t)m->token - 1;
@@ -100,9 +100,9 @@ int hosted_present(int socket, ASurfaceControl *parent, ASurfaceControl **layer,
 	    (!m->token && !*layer))
 		return -EPROTO;
 
-	struct callback *latch = make_callback(socket, m, HD_LATCH);
+	struct callback *latch = replay ? NULL : make_callback(socket, m, HD_LATCH);
 	struct callback *release = m->token ? make_callback(socket, m, HD_RELEASE) : NULL;
-	if (!latch || (m->token && !release)) {
+	if ((!replay && !latch) || (m->token && !release)) {
 		discard(latch);
 		discard(release);
 		return -ENOMEM;
@@ -124,7 +124,8 @@ int hosted_present(int socket, ASurfaceControl *parent, ASurfaceControl **layer,
 	} else {
 		detach(t, *layer);
 	}
-	ASurfaceTransaction_setOnComplete(t, latch, presented);
+	if (latch)
+		ASurfaceTransaction_setOnComplete(t, latch, presented);
 	ASurfaceTransaction_apply(t);
 	ASurfaceTransaction_delete(t);
 	if (!m->token) {
@@ -132,4 +133,16 @@ int hosted_present(int socket, ASurfaceControl *parent, ASurfaceControl **layer,
 		*layer = NULL;
 	}
 	return 0;
+}
+
+int hosted_present(int socket, ASurfaceControl *parent, ASurfaceControl **layer,
+		   AHardwareBuffer *const *pool, unsigned count, const struct hd_message *m)
+{
+	return present(0, socket, parent, layer, pool, count, m);
+}
+
+int hosted_replay(int socket, ASurfaceControl *parent, ASurfaceControl **layer,
+		   AHardwareBuffer *const *pool, unsigned count, const struct hd_message *m)
+{
+	return present(1, socket, parent, layer, pool, count, m);
 }

@@ -2,6 +2,8 @@
 /* Temporary, non-interactive 320x180 SurfaceControl. No window manager,
  * input, CPU mapping, GL, screen capture or installation on the device. */
 #include <android/surface_control_jni.h>
+#include <errno.h>
+#include <stdlib.h>
 #include <poll.h>
 #include <stdio.h>
 #include <sys/socket.h>
@@ -15,7 +17,12 @@ JNIEXPORT jint JNICALL Java_HostedSurface_consume(JNIEnv *env, jclass cls, jobje
 	ASurfaceControl *parent = ASurfaceControl_fromJava(env, obj);
 	ASurfaceControl *layer = NULL;
 	AHardwareBuffer *pool[POOL] = {0};
-	unsigned n = 0;
+	unsigned long long n = 0;
+	int live = getenv("HOSTED_LIVE") != NULL;
+	if (!parent) {
+		close(fd);
+		return 1;
+	}
 	int result = 1;
 
 	for (unsigned i = 0; i < POOL; i++) {
@@ -29,13 +36,20 @@ JNIEXPORT jint JNICALL Java_HostedSurface_consume(JNIEnv *env, jclass cls, jobje
 	for (;;) {
 		struct hd_message msg;
 		struct pollfd p = { .fd = fd, .events = POLLIN };
-		if (poll(&p, 1, 30000) != 1)
+		int rc = poll(&p, 1, live && n ? -1 : 30000);
+		if (rc < 0 && errno == EINTR)
+			continue;
+		if (rc != 1)
 			goto out;
 		ssize_t size = recv(fd, &msg, sizeof(msg), MSG_TRUNC);
-		if (!size && n == FRAMES + 1 && !layer)
+		if (size < 0 && errno == EINTR)
+			continue;
+		if (!size && (live ? n > 0 : n == FRAMES + 1) && !layer)
 			break;
-		if (size != sizeof(msg) || n > FRAMES || msg.serial != n + 1 ||
-		    msg.token != (n == FRAMES ? 0 : (1ULL << 32) + sequence[n] + 1))
+		if (size != sizeof(msg) || msg.serial != n + 1)
+			goto out;
+		if (!live && (n > FRAMES ||
+		    msg.token != (n == FRAMES ? 0 : (1ULL << 32) + sequence[n] + 1)))
 			goto out;
 		if (!n) {
 			ASurfaceTransaction *t = ASurfaceTransaction_create();
@@ -45,7 +59,7 @@ JNIEXPORT jint JNICALL Java_HostedSurface_consume(JNIEnv *env, jclass cls, jobje
 			ASurfaceTransaction_setVisibility(t, parent, ASURFACE_TRANSACTION_VISIBILITY_SHOW);
 			ASurfaceTransaction_apply(t);
 			ASurfaceTransaction_delete(t);
-		} else {
+		} else if (!live) {
 			/* Pace only the test so each of the 12 patterns is visible. */
 			usleep(HOLD_MS * 1000);
 		}
@@ -65,6 +79,6 @@ out:
 		if (pool[i])
 			AHardwareBuffer_release(pool[i]);
 	close(fd);
-	fprintf(stderr, "SurfaceFlinger %s transactions=%u\n", result ? "FAIL" : "PASS", n);
+	fprintf(stderr, "SurfaceFlinger %s transactions=%llu\n", result ? "FAIL" : "PASS", n);
 	return result;
 }

@@ -153,3 +153,51 @@ The images still logged a Freedreno `invalid param id: 14` diagnostic, and
 the Ubuntu loader logged device information warnings. Check the actual
 renderer, retirement counts, pixels and host log together. Do not treat a
 matching image alone as evidence of a clean GPU run.
+
+### Live preview
+
+The API 36+ companion also supports `./owner live` in a verified machine
+directory with the matching module loaded and a trusted, disposable
+`../rootfs.squashfs`. This foreground command boots the VM. Use media which
+starts a DRM producer and shuts down on its own. The regular fixture uses
+deliberately delayed releases and is unsuitable for live preview.
+
+The owner still allocates three 1280×720 buffers. The 320×180 preview
+accepts the producer's frame order and stays idle between updates without
+a fixed frame count or artificial delay. A clean exit requires a final
+blank and socket closure. Check for `AHB-LIVE-PASS`, `SurfaceFlinger PASS`
+and balanced nonzero latched and retired counts. The companion uses
+app_process and has no touch input or installed APK dependency.
+
+### VDRM Consumer SurfaceView experiment
+
+For a disposable test installation of com.vdrm.consumer 0.6.0 on API 36+
+build the display-only JNI library from the repository root.
+
+```sh
+aarch64-linux-android36-clang -O2 -fPIC -shared -Wl,-z,defs,-z,max-page-size=16384 \
+  vmm/android/vdrm-view.c vmm/android/surface.c -landroid -o libvdrm_consumer.so
+```
+
+This replaces the original JNI implementation for the duration of a test.
+Keep the original library and restore it afterwards. Input and audio are
+inactive. Open the activity, wait for orientation to settle and run
+`./owner app UID` as root with the verified app UID from Android's package
+manager. Use the same trusted media and machine setup as live preview.
+The app checks the peer is root and the owner checks the peer UID before
+sharing handles. No app_process or overlay is needed. The app fits the
+1280×720 picture to the SurfaceView without stretching.
+
+The listener and stream belong to the Android process. Pausing or
+destroying the activity detaches its surface. While detached the receiver
+acknowledges new frames without posting them. A frame previously given to
+SurfaceFlinger still requires its actual release callback. The latest
+headless frame stays reserved until the next flip. On resume, the new
+surface can display it even if the producer has stopped drawing.
+
+To test, use a long-running Wayland client. Return to Home for three
+seconds and reopen the app, then repeat after finishing the activity.
+Check the VMM PID and boot count, the new visible Hosted primary layer,
+and the final latch and retirement counts. Headless latches do not imply
+physical presentation. Killing or freezing the process is outside this
+contract and may stop the VM. Use only disposable media.

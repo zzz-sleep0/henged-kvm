@@ -136,6 +136,37 @@ static int mock_ioctl(int fd, unsigned long cmd, void *arg)
 #define ioctl mock_ioctl
 #include "gpu.c"
 
+#ifdef HOSTED_GRALLOC
+#include "../abi/hosted-pool.h"
+int pool_connect(struct hkvm_pool *p, unsigned uid)
+{
+	(void)p;
+	(void)uid;
+	abort();
+}
+
+static void reuse_test(struct gpu_backend *g, struct buffer_table *table)
+{
+	struct hkvm_pool pool = { .count = 3 };
+	unsigned count = table->count;
+	table->count = pool.count;
+	for (unsigned i = 0; i < pool.count; i++)
+		pool.slot[i].fd[1] = -1;
+	assert(!display_pool(table, &pool));
+	uint64_t a = slot_token(g, 0), b = slot_token(g, 1);
+	uint64_t order[] = {0, a, b, a, 0};
+	for (unsigned i = 1; i < 5; i++) {
+		struct hgpu_packet flip = { .op = HGPU_DISPLAY_FLIP,
+			.addr = order[i - 1], .value = order[i] };
+		assert(!gpu_request(g, &flip, i) && flip.value == i);
+		assert(find_bo(g, 12)->token == a && find_bo(g, 12)->mapping == 1);
+	}
+	display_close(table->display);
+	table->display = NULL;
+	table->count = count;
+}
+#endif
+
 static void external_test(void)
 {
 	struct buffer_table table = { .count = 1, .bytes = sizeof(mem),
@@ -170,6 +201,9 @@ static void external_test(void)
 	bad_info = false;
 	assert(!gpu_request(g, &p, 9) && p.id == 12 && p.size == sizeof(mem));
 	assert(!maps && imports == 1 && g->bytes == sizeof(mem));
+#ifdef HOSTED_GRALLOC
+	reuse_test(g, &table);
+#endif
 	p = (struct hgpu_packet){ .op = HGPU_BUFFER_FLUSH, .session = session, .id = 12 };
 	assert(gpu_request(g, &p, 10) == -EINVAL);
 	p.size = sizeof(mem);

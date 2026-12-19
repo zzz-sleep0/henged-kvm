@@ -14,6 +14,7 @@ enum hd_type {
 	HD_HELLO = 1,   /* owner -> VMM, before exec: linear BGRA8888 layout */
 	HD_PRESENT = 2, /* VMM -> owner, token zero means detach */
 	HD_LATCH = 3,   /* owner -> VMM, new (serial, token) has taken effect */
+	HD_REPLAY = 5,  /* initial headless front, release only */
 	HD_RELEASE = 4, /* owner -> VMM, retired (serial, token) safe to write */
 };
 

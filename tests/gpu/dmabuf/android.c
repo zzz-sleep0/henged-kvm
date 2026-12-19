@@ -21,6 +21,8 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #include <poll.h>
+#include <sys/un.h>
+#include <stddef.h>
 #include <sys/socket.h>
 #include "../../../abi/hosted-display.h"
 #include "frames.h"
@@ -292,7 +294,7 @@ static int reset_once(int fd)
 
 /* The handles travel from the allocator to the Android consumer, before
  * handing the other endpoint to the VMM. The VMM only sees the HELLO. */
-static pid_t start_surface(int *sock)
+static pid_t start_surface(int *sock, int live)
 {
 	char library[PATH_MAX], dex[PATH_MAX], fd[16];
 	CHECK(realpath("./libhosted_surface.so", library) && realpath("./HostedSurface.dex", dex));
@@ -302,7 +304,8 @@ static pid_t start_surface(int *sock)
 	pid_t pid = fork();
 	CHECK(pid >= 0);
 	if (!pid) {
-		if (fcntl(sock[0], F_SETFD, 0) || setenv("CLASSPATH", dex, 1))
+		if (fcntl(sock[0], F_SETFD, 0) || setenv("CLASSPATH", dex, 1) ||
+		    (live ? setenv("HOSTED_LIVE", "1", 1) : unsetenv("HOSTED_LIVE")))
 			_exit(126);
 		execl("/system/bin/app_process", "app_process", "/system/bin", "HostedSurface",
 		      library, fd, (char *)NULL);
@@ -315,14 +318,16 @@ static pid_t start_surface(int *sock)
 int main(int argc, char **argv)
 {
 	setbuf(stdout, NULL);
-	CHECK(argc == 2);
+	int app = argc == 3 && !strcmp(argv[1], "app");
+	CHECK(app || argc == 2);
 	/* This vendor handle layout is only used for the Adreno fixture. */
 	handle = (void *)dlsym(RTLD_DEFAULT, "AHardwareBuffer_getNativeHandle");
 	CHECK(handle);
 	int probe = !strcmp(argv[1], "probe"), reset = !strcmp(argv[1], "reset");
-	int surface = !strcmp(argv[1], "surface");
+	int live = !strcmp(argv[1], "live");
+	int surface = live || !strcmp(argv[1], "surface");
 	int window = !strcmp(argv[1], "window");
-	int display = window || surface || !strcmp(argv[1], "display");
+	int display = app || window || surface || !strcmp(argv[1], "display");
 	pid_t consumer = -1;
 	unsigned slots = display ? POOL : SLOTS;
 	int sock[2] = {-1, -1};
@@ -340,10 +345,30 @@ int main(int argc, char **argv)
 		args[n++] = names[i];
 	}
 	if (display) {
-		CHECK(!socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sock));
-		struct hd_message hello = { .version = HD_VERSION, .type = HD_HELLO,
-			.width = WIDTH, .height = HEIGHT, .pitch = STRIDE, .count = slots };
-		CHECK(send(sock[0], &hello, sizeof(hello), MSG_NOSIGNAL) == sizeof(hello));
+		if (app) {
+			char *end;
+			unsigned long uid = strtoul(argv[2], &end, 10);
+			CHECK(!*end && uid >= 10000 && uid < UINT32_MAX);
+			struct sockaddr_un addr = { .sun_family = AF_UNIX, .sun_path = "\0hosted.vdrm.view" };
+			sock[1] = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+			CHECK(sock[1] >= 0 && !connect(sock[1], (void *)&addr,
+				offsetof(struct sockaddr_un, sun_path) + sizeof("hosted.vdrm.view")));
+			struct ucred peer;
+			socklen_t len = sizeof(peer);
+			CHECK(!getsockopt(sock[1], SOL_SOCKET, SO_PEERCRED, &peer, &len) && peer.uid == uid);
+			for (unsigned i = 0; i < slots; i++)
+				CHECK(!AHardwareBuffer_sendHandleToUnixSocket(buffers[i], sock[1]));
+			struct pollfd p = { .fd = sock[1], .events = POLLIN };
+			struct hd_message m;
+			CHECK(poll(&p, 1, 3000) == 1 &&
+			      recv(sock[1], &m, sizeof(m), MSG_PEEK | MSG_TRUNC) == sizeof(m) &&
+			      m.type == HD_HELLO);
+		} else {
+			CHECK(!socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sock));
+			struct hd_message hello = { .version = HD_VERSION, .type = HD_HELLO,
+				.width = WIDTH, .height = HEIGHT, .pitch = STRIDE, .count = slots };
+			CHECK(send(sock[0], &hello, sizeof(hello), MSG_NOSIGNAL) == sizeof(hello));
+		}
 		snprintf(connection, sizeof(connection), "%d", sock[1]);
 		args[n++] = "--display-fd";
 		args[n++] = connection;
@@ -352,7 +377,7 @@ int main(int argc, char **argv)
 		args[n++] = window ? "vkms.create_default_dev=0 hbuf.window=1" :
 				     "vkms.create_default_dev=0";
 		if (surface)
-			consumer = start_surface(sock);
+			consumer = start_surface(sock, live);
 	}
 	if (probe) {
 		/* Validate real inherited fds, then require rejection of a
@@ -385,7 +410,7 @@ int main(int argc, char **argv)
 	int ok = 1;
 	if (display) {
 		close(sock[1]);
-		if (!surface)
+		if (!surface && !app)
 			verify_egl(0, sock[0], window);
 	}
 	if (reset) {
@@ -397,7 +422,9 @@ int main(int argc, char **argv)
 	CHECK(ok);
 	if (surface) {
 		CHECK(waitpid(consumer, &status, 0) == consumer && WIFEXITED(status) && !WEXITSTATUS(status));
-		puts("AHB-SURFACE-PASS frames=12 slots=3");
+		puts(live ? "AHB-LIVE-PASS" : "AHB-SURFACE-PASS frames=12 slots=3");
+	} else if (app) {
+		puts("AHB-APP-PASS");
 	} else if (display) {
 		close(sock[0]);
 	} else

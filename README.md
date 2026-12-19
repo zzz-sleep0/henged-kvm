@@ -23,6 +23,8 @@ One guest supports 1–8 vCPUs, defaulting to host CPUs 0–7. Use `./hosted sta
 
 On an Android ARM64 test device, Arch Linux ARM booted to a systemd login on `hvc0`. Tests covered a cold boot with persistent files, DHCP, DNS and installing `fastfetch` with pacman.
 
+**Experimental Adreno acceleration** is off by default. Pair the Guest, KO and VMM from this branch, then enable KGSL in a VM’s hardware settings or pass `--gpu kgsl` to `hosted start`. A KGSL build of Mesa in the Guest can run Vulkan compute and offscreen OpenGL ES. Only use trusted workloads. The Android driver executes real GPU commands. See [setup, limitations and device tests](docs/HOSTED-KGSL.md).
+
 | Component | Responsibility |
 |---|---|
 | [Guest Linux](docs/PATCH-SERIES.md) | Boot adaptation and paravirtual operations through the Hosted ABI. The standard Linux `virtio-blk` and `virtio-net` drivers use the Hosted VirtIO transport. |

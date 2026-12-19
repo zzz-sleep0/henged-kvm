@@ -17,6 +17,7 @@ struct host_buffer {
 
 struct buffer_table {
 	struct display *display; /* optional, owned by the foreground launcher */
+	unsigned app_uid;
 	unsigned count;
 	uint64_t bytes;
 	struct host_buffer slots[HBUF_MAX_SLOTS];

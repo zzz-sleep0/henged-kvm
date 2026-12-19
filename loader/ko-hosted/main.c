@@ -104,6 +104,7 @@ static struct workqueue_struct *worker;
 static DEFINE_MUTEX(lock);
 static struct hosted_vm vm;
 static struct preflight_state state = { .vm = &vm };
+#include "pool.h"
 
 static const char * const vm_states[] = {
 	[HOSTED_VM_EMPTY] = "empty",
@@ -727,6 +728,8 @@ static int manage_command(const char *buf, size_t count, bool owner)
 		strscpy(state.file, "-", sizeof(state.file));
 		strscpy(state.detail, "upload-cancelled", sizeof(state.detail));
 	} else if (state.op == OP_RELEASE) {
+		pool_free(vm.pool);
+		vm.pool = NULL;
 		strscpy(state.stage, "release", sizeof(state.stage));
 		strscpy(state.file, "-", sizeof(state.file));
 		strscpy(state.detail, "complete", sizeof(state.detail));
@@ -857,6 +860,8 @@ long hosted_manage(struct file *file, unsigned int cmd, void __user *arg)
 	}
 	if (!file->private_data)
 		return -EBADF;
+	if (cmd == HKVM_POOL_QUERY || cmd == HKVM_POOL_REGISTER || cmd == HKVM_POOL_EXPORT)
+		return manage_pool(cmd, arg);
 	if (cmd == HKVM_IMAGE || cmd == HKVM_BOOT) {
 		boot = kzalloc(sizeof(*boot), GFP_KERNEL);
 		if (!boot)
@@ -916,6 +921,7 @@ static void __exit hosted_exit(void)
 	mutex_unlock(&lock);
 	destroy_workqueue(worker);
 	hosted_io_unregister();
+	pool_free(vm.pool);
 	hosted_model_exit();
 	discard_upload(state.incoming);
 	drop_files(&vm.files);

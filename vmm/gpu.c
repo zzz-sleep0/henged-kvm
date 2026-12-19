@@ -28,10 +28,12 @@ struct gpu_buffer {
 	uint64_t addr, size;
 	uint32_t id;
 	enum buffer_source source;
+	uint64_t token, mapping;
 };
 
 struct gpu_backend {
 	int transport, fd;
+	bool trace_scanout;
 	const struct buffer_table *buffers;
 	uint32_t epoch;
 	uint64_t external_imports, external_releases;
@@ -72,6 +74,8 @@ struct gpu_backend *gpu_backend_new(int transport, const struct buffer_table *bu
 	struct gpu_backend *g = calloc(1, sizeof(*g));
 
 	if (g) {
+		const char *trace = getenv("HOSTED_TRACE_SCANOUT");
+		g->trace_scanout = trace && trace[0] == '1' && !trace[1];
 		g->fd = -1;
 		g->transport = transport;
 		g->buffers = buffers;
@@ -102,9 +106,19 @@ static int drop_id(int fd, uint32_t id)
 	return ioctl(fd, HK_FREE, &req) ? -errno : 0;
 }
 
+/* A mapping lifetime is not a GPU write or a release fence. */
+static void trace_mapping(const struct gpu_backend *g, const char *event,
+			  const struct gpu_buffer *bo)
+{
+	if (g->trace_scanout)
+		fprintf(stderr, "scan-map %s token=%llu mapping=%llu\n", event,
+			(unsigned long long)bo->token, (unsigned long long)bo->mapping);
+}
+
 static void unmap_bo(struct gpu_backend *g, struct gpu_buffer *bo)
 {
 	if (bo->source == ANDROID_DMABUF) {
+		trace_mapping(g, "untrack", bo);
 		g->external_releases++;
 	} else {
 		munmap(bo->map, bo->size);
@@ -255,7 +269,9 @@ static int import_external(struct gpu_backend *g, struct hgpu_packet *p)
 		rc = -EPROTO;
 	else {
 		track_bo(g, bo, p, &info, NULL, ANDROID_DMABUF);
-		g->external_imports++;
+		bo->token = p->value;
+		bo->mapping = ++g->external_imports;
+		trace_mapping(g, "import", bo);
 		return 0;
 	}
 	drop_id(g->fd, req.id);
@@ -414,6 +430,14 @@ int gpu_request(struct gpu_backend *g, struct hgpu_packet *p, __u64 serial)
 	}
 	if (p->op == HGPU_BUFFER_QUERY)
 		return query_buffer(g, p);
+	if (g->trace_scanout && p->op == HGPU_DISPLAY_FLIP) {
+		uint64_t token = p->value;
+		int rc = display_request(display, g->epoch, p);
+		if (!rc)
+			fprintf(stderr, "scan-map flip token=%llu serial=%llu\n",
+				(unsigned long long)token, (unsigned long long)p->value);
+		return rc;
+	}
 	if (p->op >= HGPU_DISPLAY_INFO && p->op <= HGPU_DISPLAY_STATUS)
 		return display_request(display, g->epoch, p);
 	if (p->op == HGPU_OPEN) {

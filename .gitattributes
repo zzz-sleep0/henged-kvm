@@ -1,2 +1,3 @@
 # Embedded unified diffs retain exact upstream indentation and blank context.
 patches/*.patch -whitespace
+contrib/mesa/*.patch -whitespace

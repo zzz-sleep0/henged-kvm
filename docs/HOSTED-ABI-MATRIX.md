@@ -37,13 +37,15 @@ The control interface submits work separately under RCU.
 | 37 | SEV | None | Set the single-vCPU event latch |
 | 38 | CONSOLE_RX | None | Nonblocking read, 0 for empty, byte + 1 for input. The ledger redacts the byte. |
 | 40 | VIRTIO | op, slot, argument | [Hosted transport](HOSTED-VIRTIO.md) discovery, feature negotiation, queue setup and notification |
+| 41 | IPI | target vCPU, Linux IPI number, zero | Route an interrupt within this VM |
+| 42 | GPU_MODEL | operation, session, index | Optional read-only model string or KGSL information snapshot |
+| 43 | GPU | operation, request page GPA, allocation list GPA | [KGSL session](HOSTED-KGSL.md). PROBE returns the protocol version. Other operations return zero or a negative Linux errno. |
 | 0xffff | EXIT_OLD | Legacy reason | Terminal probe exit |
 
 ## Return values and timing
 
-IDs 29 and 39 are retired. IDs 0 through 6 and 0xffff are stable. The current highest assigned ID is 40.
-`HOSTED_CALL_LAST` is 41. Unknown calls return HOSTED_ENOSYS. The negative
-codes in the ABI are distinct from Linux errno.
+IDs 29 and 39 are retired. IDs 0 through 6 and 0xffff are stable. The current highest assigned ID is 43.
+`HOSTED_CALL_LAST` is 44. Unknown calls return HOSTED_ENOSYS. GPU operations use Linux errno to let the Guest driver report ordinary device errors. Other call families keep their own result contracts.
 IDLE and EVENT_POLL may return timer (bit 0), console RX (bit 3) and VirtIO (bit 5)
 together. RX wakes khvcd and does not require EOI. Only a timer claim
 sets active. The RX queue retains its bytes until the driver consumes them.

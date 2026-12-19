@@ -256,6 +256,8 @@ void hosted_usage(void)
 	     "hosted start [--cpus N] [--pin LIST] [--memory MiB] [--dns IPv4] (from machine/)\n"
 	     "Boot options: [--kernel PAIRED_IMAGE] [--initrd auto|none|FILE] [--append ARGS]\n"
 	     "Experimental: --gpu off|kgsl (trusted ARM64 Guest, real Android GPU)\n"
+	     "Experimental: --display-app UID (Android Gralloc build, run or prepare --gpu kgsl)\n"
+	     "              --prepared-seq N (reuse a prepared display VM)\n"
 	     "Experimental: --dmabuf-fd N (repeatable, foreground run --gpu kgsl only)\n"
 	     "Experimental: --display-fd N (connected Android owner socket and >=2 DMA-BUFs)\n"
 	     "Managed disk override: --disk FILE [--writable]\n"
@@ -297,7 +299,7 @@ int main(int argc, char **argv)
 		{"disk", 1, NULL, 'd'}, {"writable", 0, NULL, 'w'},
 		{"cpus", 1, NULL, 'c'}, {"pin", 1, NULL, 'p'},
 		{"memory", 1, NULL, 'm'}, {"dns", 1, NULL, 'n'},
-		{"display-fd", 1, NULL, 'P'}, {"dmabuf-fd", 1, NULL, 'B'}, {"gpu", 1, NULL, 'G'}, {"help", 0, NULL, 'h'}, {0}
+		{"prepared-seq", 1, NULL, 257}, {"display-app", 1, NULL, 256}, {"display-fd", 1, NULL, 'P'}, {"dmabuf-fd", 1, NULL, 'B'}, {"gpu", 1, NULL, 'G'}, {"help", 0, NULL, 'h'}, {0}
 	};
 	struct hkvm_config cfg = { .ram_mib = HOSTED_DEFAULT_MIB };
 	const char *device = HIO_DEVICE, *input = NULL, *path = NULL, *dns = NULL;
@@ -308,6 +310,8 @@ int main(int argc, char **argv)
 	char server[HOSTED_DNS_SIZE];
 	struct buffer_table buffers = {0};
 	int display_fd = -1;
+	struct snapshot prepared = {0};
+	bool ram_set = false;
 
 	/* A KernelSU app shortcut can launch us with cwd=/ . */
 	char executable[256];
@@ -381,6 +385,24 @@ int main(int argc, char **argv)
 			configured = true;
 			break;
 		}
+		case 257: {
+			char *end;
+			errno = 0;
+			unsigned long long seq = strtoull(optarg, &end, 10);
+			if (prepared.seq || errno || !seq || *end || *optarg < '0' || *optarg > '9')
+				fail("Invalid --prepared-seq", NULL);
+			prepared.seq = seq;
+			break;
+		}
+		case 256:
+#ifdef HOSTED_GRALLOC
+			if (buffers.app_uid || (buffers.app_uid = number(optarg)) < 10000)
+				fail("Expected one Android app UID", NULL);
+			configured = true;
+			break;
+#else
+			fail("Build hosted with the Android Gralloc component", NULL);
+#endif
 		case 'G':
 			if (gpu_set || (strcmp(optarg, "off") && strcmp(optarg, "kgsl")))
 				fail("Expected one --gpu off|kgsl", NULL);
@@ -407,7 +429,7 @@ int main(int argc, char **argv)
 			if (!cfg.count) fail("Expected at least one vCPU", NULL);
 			configured = true;
 			break;
-		case 'm': cfg.ram_mib = number(optarg); configured = true; break;
+		case 'm': ram_set = true; cfg.ram_mib = number(optarg); configured = true; break;
 		case 'n': dns = optarg; break;
 		default: return 2;
 		}
@@ -420,6 +442,11 @@ int main(int argc, char **argv)
 	bool start = preloaded || !strcmp(action, "start");
 	/* The owner uses VMM exit as its hand-back point. A daemonized
 	 * start would return while the child still owns the buffers. */
+	if (prepared.seq && (!run || !buffers.app_uid || input || pins || cfg.count ||
+			     ram_set || initrd || kernel || append))
+		fail("--prepared-seq requires run --display-app without boot configuration", NULL);
+	if (buffers.app_uid && ((!run && !prepare) || !kgsl || buffers.count || display_fd >= 0))
+		fail("--display-app requires run or prepare with --gpu kgsl without inherited buffers", NULL);
 	if (buffers.count && (!run || !kgsl))
 		fail("--dmabuf-fd requires foreground run with --gpu kgsl", NULL);
 	if (display_fd >= 0) {
@@ -447,7 +474,7 @@ int main(int argc, char **argv)
 			if (net) dns = server;
 		}
 	}
-	if ((!run && (path || writable || dns || gpu_set)) || (!run && !prepare && (input || configured)))
+	if ((!run && (path || writable || dns || (gpu_set && !buffers.app_uid))) || (!run && !prepare && (input || configured)))
 		fail("Invalid options for action. See hosted --help", NULL);
 	if (!strcmp(action, "console")) {
 		if (console_attach()) die("console");
@@ -459,7 +486,7 @@ int main(int argc, char **argv)
 	if (!topology(&cfg, pins))
 		fail("Expected 1-8 vCPUs and a distinct host CPU per vCPU", NULL);
 	struct launch opts_run = { cfg, device, input, path, dns, writable, kernel, initrd, append, kgsl, &buffers };
-	int rc = hosted_action(&opts_run, action, NULL);
+	int rc = hosted_action(&opts_run, action, prepared.seq ? &prepared : NULL);
 	display_close(buffers.display);
 	buffer_close(&buffers);
 	return rc;
@@ -489,7 +516,9 @@ int hosted_action(const struct launch *options, const char *action, const struct
 
 	if (start && strcmp(device, HIO_DEVICE))
 		fail("Managed start requires " HIO_DEVICE, NULL);
-	if ((run || prepare) && !input)
+	bool reuse = guard && !strcmp(action, "run") && options->buffers &&
+		     options->buffers->app_uid && !input;
+	if ((run || prepare) && !input && !reuse)
 		fail("Expected --firmware INPUT", NULL);
 	if (run && !path)
 		fail("Expected --disk IMAGE", NULL);
@@ -532,11 +561,22 @@ int hosted_action(const struct launch *options, const char *action, const struct
 		return 0;
 	}
 	if (run || prepare) {
-		if (!status_is(&s, "vm", "empty") || (!status_is(&s, "state", "idle") &&
-		    !status_is(&s, "state", "done")))
-			fail("Backend busy or staged. Release before reconfiguring", &s);
-		configure(&s, &cfg, input, options, disk, writable);
-		prepare_step(&s, "linux boot dry", "linux-boot-dry");
+		if (reuse) {
+			if (!status_is(&s, "state", "done") || !status_is(&s, "vm", "ready") ||
+			    !status_is(&s, "op", "linux-boot-dry") || !status_is(&s, "rc", "0"))
+				fail("Expected a prepared VM", &s);
+		} else {
+			if (!status_is(&s, "vm", "empty") || (!status_is(&s, "state", "idle") &&
+			    !status_is(&s, "state", "done")))
+				fail("Backend busy or staged. Release before reconfiguring", &s);
+			configure(&s, &cfg, input, options, disk, writable);
+			prepare_step(&s, "linux boot dry", "linux-boot-dry");
+		}
+#ifdef HOSTED_GRALLOC
+		if (options->buffers && options->buffers->app_uid &&
+		    pool_prepare(device_fd, s.seq, options->buffers))
+			die("VM display pool");
+#endif
 		if (prepare) {
 			fputs(s.line, stdout);
 			return 0;

@@ -28,9 +28,17 @@ static GLuint shader(GLenum type, const char *code)
 	return id;
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
 	setbuf(stdout, NULL);
+	unsigned frames = 1;
+	CHECK(argc == 1 || argc == 2);
+	if (argc == 2) {
+		char *end;
+		unsigned long value = strtoul(argv[1], &end, 10);
+		CHECK(!*end && value && value <= 256);
+		frames = value;
+	}
 	EGLDisplay display = eglGetPlatformDisplay(EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, NULL);
 	EGLConfig cfg;
 	EGLint n, attrs[] = {
@@ -48,11 +56,14 @@ int main(void)
 	CHECK(eglMakeCurrent(display, surface, surface, context));
 	const char *renderer = (const char *)glGetString(GL_RENDERER);
 	printf("GLES: %s / %s\n", renderer, glGetString(GL_VERSION));
-	CHECK(renderer && (strstr(renderer, "Adreno") || strstr(renderer, "FD750")));
+	CHECK(renderer && (strstr(renderer, "Adreno") ||
+			   (!strncmp(renderer, "FD", 2) && renderer[2] >= '0' && renderer[2] <= '9')));
+	if (getenv("GALLIUM_DRIVER") && !strcmp(getenv("GALLIUM_DRIVER"), "zink"))
+		CHECK(strstr(renderer, "zink"));
 	GLuint vs = shader(GL_VERTEX_SHADER, "#version 300 es\n"
 		"void main(){ gl_Position=vec4(gl_VertexID==1?1.0:-1.0,gl_VertexID==2?1.0:-1.0,0,1); }");
 	GLuint fs = shader(GL_FRAGMENT_SHADER, "#version 300 es\n"
-		"precision highp float; out vec4 c; void main(){c=vec4(1,0,0,1);}");
+		"precision highp float; uniform float green; out vec4 c; void main(){c=vec4(1,green,0,1);}");
 	GLuint prog = glCreateProgram();
 	glAttachShader(prog, vs);
 	glAttachShader(prog, fs);
@@ -62,20 +73,29 @@ int main(void)
 	CHECK(linked);
 	glUseProgram(prog);
 	glViewport(0, 0, SIDE, SIDE);
-	glClearColor(0, 0, 1, 1);
-	glClear(GL_COLOR_BUFFER_BIT);
-	glDrawArrays(GL_TRIANGLES, 0, 3);
-	glReadPixels(0, 0, SIDE, SIDE, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
-	CHECK(glGetError() == GL_NO_ERROR);
+	int green = glGetUniformLocation(prog, "green");
+	CHECK(green >= 0);
 	unsigned verified = 0;
-	for (unsigned y = 0; y < SIDE; y++) {
-		for (unsigned x = 0; x < SIDE; x++) {
-			const unsigned char *p = pixels[y][x];
-			if (x + y == SIDE - 1)
-				continue;
-			int red = x + y < SIDE - 1;
-			CHECK(p[0] == (red ? 255 : 0) && !p[1] && p[2] == (red ? 0 : 255) && p[3] == 255);
-			verified++;
+	for (unsigned frame = 0; frame < frames; frame++) {
+		/* Alternate the color to detect stale GPU writes or readback. */
+		unsigned char g = (frame & 1) ? 255 : 0;
+		glUniform1f(green, g ? 1.0f : 0.0f);
+		glClearColor(0, 0, 1, 1);
+		glClear(GL_COLOR_BUFFER_BIT);
+		glDrawArrays(GL_TRIANGLES, 0, 3);
+		memset(pixels, 0x5a, sizeof(pixels));
+		glReadPixels(0, 0, SIDE, SIDE, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+		CHECK(glGetError() == GL_NO_ERROR);
+		for (unsigned y = 0; y < SIDE; y++) {
+			for (unsigned x = 0; x < SIDE; x++) {
+				const unsigned char *p = pixels[y][x];
+				if (x + y == SIDE - 1)
+					continue;
+				int inside = x + y < SIDE - 1;
+				CHECK(p[0] == (inside ? 255 : 0) && p[1] == (inside ? g : 0) &&
+				      p[2] == (inside ? 0 : 255) && p[3] == 255);
+				verified++;
+			}
 		}
 	}
 	glDeleteProgram(prog);
@@ -85,6 +105,6 @@ int main(void)
 	eglDestroyContext(display, context);
 	eglDestroySurface(display, surface);
 	eglTerminate(display);
-	printf("GLES-DRAW-PASS pixels=%u\n", verified);
+	printf("GLES-DRAW-PASS frames=%u pixels=%u\n", frames, verified);
 	return 0;
 }

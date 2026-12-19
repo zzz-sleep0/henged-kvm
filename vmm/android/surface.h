@@ -13,5 +13,7 @@
  */
 int hosted_present(int socket, ASurfaceControl *parent, ASurfaceControl **layer,
 		   AHardwareBuffer *const *pool, unsigned count, const struct hd_message *frame);
+int hosted_replay(int socket, ASurfaceControl *parent, ASurfaceControl **layer,
+		   AHardwareBuffer *const *pool, unsigned count, const struct hd_message *frame);
 void hosted_hide(ASurfaceControl **layer);
 #endif

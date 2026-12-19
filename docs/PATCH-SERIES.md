@@ -56,6 +56,9 @@ the guest-side execution-trap and hardware-state layers are integrated into
 | `0042-hosted-text-sync.patch` | Synchronize patched instructions on the VM’s host CPUs through the ICACHE hostcall |
 | `0043-hosted-resched.patch` | Observe urgent remote reschedule requests at ARM64 preemption points even before IPI delivery |
 | `0044-hosted-boot-clock.patch` | Seed Linux wall time from the read-only Hosted realtime clock before mounting the root filesystem |
+| `0045-hosted-gpu-model.patch` | Optional per-open snapshot of the Android GPU model |
+| `0046-kgsl-info.patch` | Read-only KGSL device property probe |
+| `0047-kgsl-native.patch` | [Live KGSL](HOSTED-KGSL.md) operations, Guest-owned buffer pages, mmap and submission |
 
 Numbers 0026 and 0035 remain unused after retiring the private block and
 network drivers. Apply all remaining patches in filename order.

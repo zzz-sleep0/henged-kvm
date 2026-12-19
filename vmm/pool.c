@@ -1,0 +1,195 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/stat.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include "buffer.h"
+#include "display.h"
+#include "../abi/hosted-pool.h"
+#include "../abi/hosted-display.h"
+
+#ifdef HOSTED_GRALLOC
+extern const unsigned char hk_gralloc[];
+extern const uint64_t hk_gralloc_size;
+#endif
+
+static int record(int fd, struct hkvm_slot *s, int transmit)
+{
+	union { struct cmsghdr align; char buf[CMSG_SPACE(sizeof(s->fd))]; } u = {0};
+	struct iovec io = {s->data, transmit ? s->length : sizeof(s->data)};
+	struct msghdr m = { .msg_iov = &io, .msg_iovlen = 1,
+		.msg_control = u.buf, .msg_controllen = sizeof(u.buf) };
+	struct cmsghdr *c = CMSG_FIRSTHDR(&m);
+	if (transmit) {
+		c->cmsg_level = SOL_SOCKET;
+		c->cmsg_type = SCM_RIGHTS;
+		c->cmsg_len = CMSG_LEN(sizeof(s->fd));
+		memcpy(CMSG_DATA(c), s->fd, sizeof(s->fd));
+		return sendmsg(fd, &m, MSG_NOSIGNAL | MSG_DONTWAIT) == s->length ? 0 : -1;
+	}
+	ssize_t n = recvmsg(fd, &m, MSG_CMSG_CLOEXEC);
+	if (n < 0)
+		return -1;
+	c = CMSG_FIRSTHDR(&m);
+	if (!n || m.msg_flags & (MSG_CTRUNC | MSG_TRUNC) || !c ||
+	    c->cmsg_type != SCM_RIGHTS || c->cmsg_level != SOL_SOCKET ||
+	    c->cmsg_len != CMSG_LEN(sizeof(s->fd))) {
+		if (c && c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS)
+			for (size_t i = 0; i < (c->cmsg_len-CMSG_LEN(0))/sizeof(int); i++)
+				close(((int *)CMSG_DATA(c))[i]);
+		errno = EPROTO;
+		return -1;
+	}
+	memcpy(s->fd, CMSG_DATA(c), sizeof(s->fd));
+	s->length = n;
+	return 0;
+}
+
+static void drop(struct hkvm_pool *p, unsigned count)
+{
+	for (unsigned i = 0; i < count; i++)
+		for (int j = 0; j < 2; j++)
+			if (p->slot[i].fd[j] >= 0)
+				close(p->slot[i].fd[j]);
+}
+
+static int allocate(int dev, struct hkvm_pool *p)
+{
+#ifndef HOSTED_GRALLOC
+	errno = ENOTSUP;
+	return -1;
+#else
+	/* Android uses the executable's filesystem path to choose the
+	 * linker namespace. Use the trusted machine directory. */
+	struct stat dir;
+	if (stat(".", &dir) || dir.st_uid != geteuid() || (dir.st_mode & 0022)) {
+		errno = EPERM;
+		return -1;
+	}
+	char path[] = "./.hosted-gralloc.XXXXXX";
+	int elf = mkostemp(path, O_CLOEXEC);
+	if (elf < 0)
+		return -1;
+	size_t len = hk_gralloc_size;
+	fprintf(stderr, "gralloc: allocator bytes=%zu\n", len);
+	int pair[2];
+	if (!len || write(elf, hk_gralloc, len) != (ssize_t)len ||
+	    fchmod(elf, 0700) || socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair)) {
+		close(elf);
+		unlink(path);
+		return -1;
+	}
+	close(elf);
+	pid_t child = fork();
+	if (!child) {
+		char *argv[] = {"hosted-gralloc", NULL};
+		char *env[] = {"ANDROID_ROOT=/system", "ANDROID_DATA=/data", NULL};
+		if (dup2(pair[1], 3) < 0 || fcntl(3, F_SETFD, 0))
+			_exit(126);
+		execve(path, argv, env);
+		perror("hosted-gralloc");
+		_exit(127);
+	}
+	close(pair[1]);
+	if (child < 0) {
+		unlink(path);
+		close(pair[0]);
+		return -1;
+	}
+	unsigned i = 0;
+	for (; i < HKVM_POOL_COUNT; i++) {
+		struct pollfd ready = { .fd = pair[0], .events = POLLIN };
+		if (poll(&ready, 1, 5000) != 1 || record(pair[0], &p->slot[i], 0))
+			break;
+	}
+	close(pair[0]);
+	if (i != HKVM_POOL_COUNT)
+		kill(child, SIGKILL);
+	int status, rc = -1;
+	pid_t result;
+	do { result = waitpid(child, &status, 0); } while (result < 0 && errno == EINTR);
+	unlink(path);
+	if (result == child && !status && i == HKVM_POOL_COUNT) {
+		p->count = i;
+		p->width = 1280;
+		p->height = 720;
+		p->pitch = 5120;
+		rc = ioctl(dev, HKVM_POOL_REGISTER, p);
+		if (rc)
+			perror("HKVM_POOL_REGISTER");
+	} else {
+		fprintf(stderr, "Gralloc failed after %u buffers\n", i);
+		errno = EIO;
+	}
+	drop(p, i);
+	return rc;
+#endif
+}
+
+int pool_connect(struct hkvm_pool *p, unsigned uid)
+{
+	struct sockaddr_un addr = { .sun_family = AF_UNIX, .sun_path = "\0hosted.vdrm.view" };
+	int sock = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+	if (sock < 0)
+		return -1;
+	struct ucred peer;
+	socklen_t len = sizeof(peer);
+	if (connect(sock, (void *)&addr, offsetof(struct sockaddr_un, sun_path) +
+		    sizeof("hosted.vdrm.view")) ||
+	    getsockopt(sock, SOL_SOCKET, SO_PEERCRED, &peer, &len) || peer.uid != uid)
+		goto fail;
+	for (unsigned i = 0; i < HKVM_POOL_COUNT; i++)
+		if (record(sock, &p->slot[i], 1))
+			goto fail;
+	return sock;
+fail:
+	close(sock);
+	return -1;
+}
+
+int pool_prepare(int dev, uint64_t seq, struct buffer_table *t)
+{
+	struct hkvm_pool p = { .seq = seq };
+	if (ioctl(dev, HKVM_POOL_QUERY, &p))
+		return -1;
+	if (!p.count) {
+		if (allocate(dev, &p))
+			return -1;
+		fprintf(stderr, "gralloc: registered %u slots\n", p.count);
+		if (ioctl(dev, HKVM_POOL_QUERY, &p))
+			return -1;
+	}
+	if (p.count != HKVM_POOL_COUNT || p.width != 1280 || p.height != 720 || p.pitch != 5120) {
+		errno = EPROTO;
+		return -1;
+	}
+	if (ioctl(dev, HKVM_POOL_EXPORT, &p))
+		return -1;
+	int rc = 0;
+	for (unsigned i = 0; i < p.count; i++) {
+		rc = buffer_take(t, p.slot[i].fd[0]);
+		if (rc)
+			break;
+		p.slot[i].fd[0] = -1;
+	}
+	if (!rc)
+		rc = display_pool(t, &p);
+	if (rc) {
+		drop(&p, p.count);
+		buffer_close(t);
+		errno = -rc;
+		return -1;
+	}
+	fprintf(stderr, "gralloc: exported %u slots from VM\n", p.count);
+	return 0;
+}

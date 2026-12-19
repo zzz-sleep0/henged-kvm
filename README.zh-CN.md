@@ -23,6 +23,8 @@ Hosted Linux 可以在不依赖 EL2 的 Android ARM64 宿主上运行一个独�
 
 真机测试中，Arch Linux ARM 已在 Android ARM64 宿主上启动到 systemd 登录界面，可通过 `hvc0` 交互。已验证文件在冷启动后仍然存在，DHCP 和 DNS 可用，能用 pacman 安装 `fastfetch`。
 
+**Adreno 硬件加速（实验）**默认关闭。配套使用本分支的客体内核、KO 和 VMM，在「虚拟机 → 硬件与启动 → 启用 GPU 加速」中确认，或给 `hosted start` 加 `--gpu kgsl`。客体需要支持 KGSL 的 Mesa，已验证 Vulkan 计算和 OpenGL ES 离屏绘图。命令会交给 Android 的真实 GPU 执行，请只运行可信程序。详见[配置、限制与真机测试](docs/HOSTED-KGSL.md)。
+
 | 组件 | 职责 |
 |---|---|
 | [客体 Linux](docs/PATCH-SERIES.md) | 适配启动环境，通过 Hosted ABI 执行半虚拟化操作。Linux 标准的 `virtio-blk` 和 `virtio-net` 驱动共用 Hosted VirtIO 传输层。 |

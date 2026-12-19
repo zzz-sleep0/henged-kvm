@@ -102,7 +102,7 @@ invalid:
 }
 
 static int run(struct vio_bus *bus, struct gpu_backend *gpu, int fd, int disk,
-	       unsigned long long sequence, bool buffers)
+	       unsigned long long sequence, const struct buffer_table *buffers)
 {
 	struct stat st;
 	struct frame msg = { .h = { HIO_VERSION, HIO_RUN, 0, sequence, 0 } };
@@ -127,7 +127,7 @@ static int run(struct vio_bus *bus, struct gpu_backend *gpu, int fd, int disk,
 	if (image_offset(disk, &bus->bytes, &bus->data_offset)) return -1;
 	if (gpu) {
 		struct frame attach = { .h = { HIO_VERSION, HIO_GPU_ATTACH, 0, HGPU_VERSION,
-					   buffers ? HIO_GPU_DMABUF : 0 } };
+					   buffers && buffers->count ? HIO_GPU_DMABUF : 0 } };
 		if (send_frame(fd, &attach))
 			return -1;
 	} else if (attach_gpu_info(fd)) {
@@ -140,7 +140,10 @@ static int run(struct vio_bus *bus, struct gpu_backend *gpu, int fd, int disk,
 	if (send_frame(fd, &msg))
 		return -1;
 	for (;;) {
-		int rc = net_poll(bus->net, p, 2 + HVI_SLOTS, input.h.len ? 20 : -1);
+		int timeout = display_idle(buffers ? buffers->display : NULL);
+		if (input.h.len && (timeout < 0 || timeout > 20))
+			timeout = 20;
+		int rc = net_poll(bus->net, p, 2 + HVI_SLOTS, timeout);
 
 		if (rc < 0 && errno == EINTR)
 			continue;
@@ -221,7 +224,7 @@ int machine_run(int fd, int disk, unsigned long long sequence, bool kgsl,
 			return -1;
 		}
 	}
-	rc = run(&bus, gpu, fd, disk, sequence, buffers && buffers->count);
+	rc = run(&bus, gpu, fd, disk, sequence, buffers);
 	saved = errno;
 	gpu_backend_free(gpu);
 	/* A stopped vCPU does not prove that the consumer has let go of the
