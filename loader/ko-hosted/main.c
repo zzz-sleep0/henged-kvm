@@ -512,8 +512,12 @@ static void preflight(struct work_struct *work)
 				probe_report = rc != 0;
 				break;
 			}
-			if (vm.io)
-				hosted_io_reset(vm.io);
+			if (vm.io && hosted_io_reset(vm.io)) {
+				set_diagnostic("reset", NULL, "device-reset-failed");
+				rc = -EIO;
+				break;
+			}
+			hosted_model_reset();
 			hosted_force_clear();
 			if (stopping()) {
 				rc = -ECANCELED;

@@ -1,0 +1,11 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+#ifndef HOSTED_VMM_GPU_H
+#define HOSTED_VMM_GPU_H
+#include "../abi/hosted-gpu.h"
+
+struct gpu_backend;
+int gpu_probe_device(void);
+struct gpu_backend *gpu_backend_new(int transport);
+int gpu_request(struct gpu_backend *gpu, struct hgpu_packet *p, __u64 serial);
+void gpu_backend_free(struct gpu_backend *gpu);
+#endif

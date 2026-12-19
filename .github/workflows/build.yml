@@ -13,6 +13,8 @@ on:
       - 'tools/**'
       - 'loader/ko-hosted/**'
       - 'vmm/**'
+      - 'tests/gpu/**'
+      - 'tests/test-kgsl-info.c'
       - 'module/**'
       - '.github/workflows/build.yml'
   workflow_dispatch:
@@ -37,6 +39,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y build-essential libssl-dev libext2fs-dev comerr-dev zlib1g-dev libslirp-dev libglib2.0-dev libpcre2-dev \
             e2fsprogs squashfs-tools libcrypt-dev libarchive-dev libsquashfs-dev libacl1-dev libattr1-dev libbz2-dev liblzma-dev liblz4-dev libzstd-dev
+          sudo apt-get install -y libvulkan-dev glslang-tools spirv-tools libegl-dev libgles-dev
+          # Compile only. Real GPU tests require an opt-in KGSL machine.
+          make -C tests/gpu
           make -C vmm SLIRP=0 LDFLAGS=-static check
           make -C vmm SLIRP=1 LDFLAGS=-static check
           vmm/hosted --help

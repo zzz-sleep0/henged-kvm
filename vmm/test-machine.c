@@ -63,7 +63,7 @@ int main(int argc, char **argv)
 		close(input[1]);
 		close(output[0]);
 		assert(dup2(input[0], 0) == 0 && dup2(output[1], 1) == 1);
-		_exit(machine_run(s[1], fileno(disk), 7) != 0);
+		_exit(machine_run(s[1], fileno(disk), 7, false) != 0);
 	}
 	close(s[1]);
 	close(input[0]);

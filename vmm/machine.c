@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* Single-vCPU device loop. VirtIO configuration, eventfds and console frames. */
+/* One VM device loop for VirtIO, the console and optional KGSL exits. */
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
@@ -14,6 +14,7 @@
 
 #include "../abi/hosted-io.h"
 #include "machine.h"
+#include "gpu.h"
 #include "image.h"
 #include "net.h"
 #include "virtio.h"
@@ -64,11 +65,25 @@ static int attach_gpu_info(int fd)
 	return send_frame(fd, &f);
 }
 
-static int service(struct vio_bus *bus, struct frame *f, ssize_t n)
+static int service(struct vio_bus *bus, struct gpu_backend *gpu, struct frame *f, ssize_t n)
 {
 	if (n < (ssize_t)sizeof(f->h) || f->h.version != HIO_VERSION ||
 	    f->h.len != (size_t)n - sizeof(f->h))
 		goto invalid;
+	if (f->h.type == HIO_GPU_EXIT) {
+		struct hgpu_packet p;
+
+		_Static_assert(sizeof(p) <= HIO_CONSOLE_MAX, "GPU message exceeds frame");
+		if (!gpu || f->h.len != sizeof(p) || f->h.slot)
+			goto invalid;
+		memcpy(&p, f->bytes, sizeof(p));
+		p.status = gpu_request(gpu, &p, f->h.id);
+		if (p.status && p.status != -EOPNOTSUPP)
+			fprintf(stderr, "kgsl: op=%u failed (%d)\n", p.op, p.status);
+		memcpy(f->bytes, &p, sizeof(p));
+		f->h.type = HIO_GPU_REPLY;
+		return send_frame(bus->fd, f);
+	}
 	if (f->h.type == HIO_VIO_EXIT) {
 		if (!vio_service(bus, &f->h, f->bytes))
 			return 0;
@@ -84,7 +99,7 @@ invalid:
 	return -1;
 }
 
-static int run(struct vio_bus *bus, int fd, int disk, unsigned long long sequence)
+static int run(struct vio_bus *bus, struct gpu_backend *gpu, int fd, int disk, unsigned long long sequence)
 {
 	struct stat st;
 	struct frame msg = { .h = { HIO_VERSION, HIO_RUN, 0, sequence, 0 } };
@@ -107,7 +122,14 @@ static int run(struct vio_bus *bus, int fd, int disk, unsigned long long sequenc
 	}
 	bus->bytes = st.st_size;
 	if (image_offset(disk, &bus->bytes, &bus->data_offset)) return -1;
-	if (attach_gpu_info(fd) || vio_attach(bus))
+	if (gpu) {
+		struct frame attach = { .h = { HIO_VERSION, HIO_GPU_ATTACH, 0, HGPU_VERSION, 0 } };
+		if (send_frame(fd, &attach))
+			return -1;
+	} else if (attach_gpu_info(fd)) {
+		return -1;
+	}
+	if (vio_attach(bus))
 		return -1;
 	for (unsigned i = 0; i < HVI_SLOTS; i++)
 		p[2 + i] = (struct pollfd){ bus->kick[i], POLLIN, 0 };
@@ -125,7 +147,7 @@ static int run(struct vio_bus *bus, int fd, int disk, unsigned long long sequenc
 
 			if (n < 0 && (errno == EINTR || errno == EAGAIN))
 				continue;
-			if (n < 0 || (n && service(bus, &msg, n)))
+			if (n < 0 || (n && service(bus, gpu, &msg, n)))
 				return -1;
 			if (!n)
 				break;
@@ -173,15 +195,26 @@ static int run(struct vio_bus *bus, int fd, int disk, unsigned long long sequenc
 	return 0;
 }
 
-int machine_run(int fd, int disk, unsigned long long sequence)
+int machine_run(int fd, int disk, unsigned long long sequence, bool kgsl)
 {
 	struct vio_bus bus = { .kick = { -1, -1 }, .disk = disk, .fd = fd };
+	struct gpu_backend *gpu = NULL;
 	int rc, saved;
 
 	if (net_create(&bus.net, vio_receive, &bus))
 		return -1;
-	rc = run(&bus, fd, disk, sequence);
+	if (kgsl) {
+		gpu = gpu_backend_new(fd);
+		if (!gpu) {
+			saved = errno;
+			net_close(bus.net);
+			errno = saved;
+			return -1;
+		}
+	}
+	rc = run(&bus, gpu, fd, disk, sequence);
 	saved = errno;
+	gpu_backend_free(gpu);
 	if (bus.writable && fdatasync(disk)) {
 		saved = errno;
 		rc = -1;

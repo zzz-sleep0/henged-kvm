@@ -13,6 +13,9 @@ struct hosted_gpu_info {
 };
 enum hosted_io_type {
 	HIO_GPU_INFO = 15,   /* optional fixed snapshot before RUN */
+	HIO_GPU_ATTACH = 16, /* before RUN, id = HGPU_VERSION */
+	HIO_GPU_EXIT = 17,   /* bounded hgpu_packet with serial */
+	HIO_GPU_REPLY = 18,
 	HIO_RUN = 1,         /* VMM -> KO: id = control seq, slot = 0 */
 	HIO_TX = 5,          /* KO -> VMM: console output */
 	HIO_RX = 6,          /* VMM -> KO: console input */

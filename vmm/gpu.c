@@ -1,0 +1,363 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Opt-in for trusted guests. An address space belongs to a KGSL process,
+ * not to a file descriptor. Keep one guest client per VMM process. No
+ * guest pointer, arbitrary ioctl or external dma-buf is passed to Android.
+ */
+#include <errno.h>
+#include <fcntl.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+#include "gpu.h"
+#include "../abi/kgsl-info.h"
+#include "../abi/kgsl-native.h"
+
+struct gpu_buffer {
+	void *map;
+	uint64_t addr, size;
+	uint32_t id;
+};
+
+struct gpu_backend {
+	int transport, fd;
+	uint32_t serial, context[HGPU_MAX_CONTEXTS];
+	uint64_t bytes, peak, imports, submits, retired, waits;
+	struct gpu_buffer bo[HGPU_MAX_OBJECTS];
+};
+
+/* Fail before RUN when the host has no usable KGSL. Keep no probe fd:
+ * a live client owns its own file for exactly one Guest open description. */
+int gpu_probe_device(void)
+{
+	struct hk_devinfo d = {0};
+	struct hk_getproperty prop = { .type = HK_DEVICE_INFO,
+		.value = (uintptr_t)&d, .sizebytes = sizeof(d) };
+	if (sysconf(_SC_PAGESIZE) != HGPU_PAGE_SIZE) {
+		errno = EOPNOTSUPP;
+		return -1;
+	}
+	int fd = open("/dev/kgsl-3d0", O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+	if (fd < 0)
+		return -1;
+	int rc = ioctl(fd, HK_GETPROPERTY, &prop);
+	int err = errno;
+	close(fd);
+	if (rc || !d.mmu_enabled || !d.chip_id) {
+		errno = rc ? err : ENODEV;
+		return -1;
+	}
+	fprintf(stderr, "kgsl: host chip=%08x mmu=%u, trusted guest only\n",
+		d.chip_id, d.mmu_enabled);
+	return 0;
+}
+
+struct gpu_backend *gpu_backend_new(int transport)
+{
+	struct gpu_backend *g = calloc(1, sizeof(*g));
+
+	if (g) {
+		g->fd = -1;
+		g->transport = transport;
+	}
+	return g;
+}
+
+static struct gpu_buffer *find_bo(struct gpu_backend *g, uint32_t id)
+{
+	for (unsigned i = 0; i < HGPU_MAX_OBJECTS; i++)
+		if (g->bo[i].id == id)
+			return &g->bo[i];
+	return NULL;
+}
+
+static uint32_t *find_ctx(struct gpu_backend *g, uint32_t id)
+{
+	for (unsigned i = 0; i < HGPU_MAX_CONTEXTS; i++)
+		if (g->context[i] == id)
+			return g->context + i;
+	return NULL;
+}
+
+static int drop_id(int fd, uint32_t id)
+{
+	struct hk_free req = { .id = id };
+	return ioctl(fd, HK_FREE, &req) ? -errno : 0;
+}
+
+static void unmap_bo(struct gpu_backend *g, struct gpu_buffer *bo)
+{
+	munmap(bo->map, bo->size);
+	g->bytes -= bo->size;
+	*bo = (struct gpu_buffer){0};
+}
+
+static void close_client(struct gpu_backend *g)
+{
+	if (g->fd < 0)
+		return;
+	unsigned contexts = 0, buffers = 0;
+	for (unsigned i = 0; i < HGPU_MAX_CONTEXTS; i++) {
+		if (g->context[i]) {
+			struct hk_destroy req = { .context = g->context[i] };
+			ioctl(g->fd, HK_DESTROY, &req);
+			g->context[i] = 0;
+			contexts++;
+		}
+	}
+	for (unsigned i = 0; i < HGPU_MAX_OBJECTS; i++) {
+		if (g->bo[i].id) {
+			drop_id(g->fd, g->bo[i].id);
+			unmap_bo(g, &g->bo[i]);
+			buffers++;
+		}
+	}
+	close(g->fd);
+	g->fd = -1;
+	fprintf(stderr, "kgsl: session=%u reclaimed_contexts=%u reclaimed_bos=%u\n",
+		g->serial, contexts, buffers);
+}
+
+void gpu_backend_free(struct gpu_backend *g)
+{
+	if (!g)
+		return;
+	close_client(g);
+	fprintf(stderr, "kgsl: imports=%llu peak_bytes=%llu submits=%llu retired=%llu waits=%llu\n",
+		(unsigned long long)g->imports, (unsigned long long)g->peak,
+		(unsigned long long)g->submits, (unsigned long long)g->retired,
+		(unsigned long long)g->waits);
+	free(g);
+}
+
+static int get_property(struct gpu_backend *g, struct hgpu_packet *p)
+{
+	struct hk_devinfo d = {0};
+	uint64_t value = 0;
+	struct hk_getproperty prop = { .type = p->id, .value = (uintptr_t)&value,
+		.sizebytes = hk_scalar_width(p->id) };
+
+	if (p->id == HK_DEVICE_INFO) {
+		prop.value = (uintptr_t)&d;
+		prop.sizebytes = sizeof(d);
+	} else if (!prop.sizebytes) {
+		return -EOPNOTSUPP;
+	} else if (p->id == HK_RESET_STAT) {
+		if (!p->context || !find_ctx(g, p->context))
+			return -ENOENT;
+		value = p->context;
+	}
+	if (ioctl(g->fd, HK_GETPROPERTY, &prop))
+		return -errno;
+	if (p->id == HK_DEVICE_INFO) {
+		if (!d.mmu_enabled)
+			return -ENODEV;
+		p->id = d.device_id;
+		p->value = d.chip_id;
+		p->context = d.gpu_id;
+		p->size = d.gmem_sizebytes;
+		p->flags = d.mmu_enabled;
+	} else {
+		p->value = value;
+	}
+	return 0;
+}
+
+/* KGSL pins exactly the pages that mmap populated for this allocation.
+ * WB+IOCOHERENT is mandatory: the Guest maps the same RAM as normal WB. */
+static int import_bo(struct gpu_backend *g, struct hgpu_packet *p, uint64_t serial)
+{
+	struct gpu_buffer *bo = find_bo(g, 0);
+	uint64_t size = p->size, flags = p->flags;
+	uint64_t useraddr;
+	struct hk_import req = { .priv = (uintptr_t)&useraddr, .priv_len = size,
+		.flags = flags | HK_WRITEBACK | HK_COHERENT, .type = HK_USER_ADDR };
+	int rc;
+
+	if (!bo || !size || size > HGPU_MAX_BO || size % HGPU_PAGE_SIZE ||
+	    size > HGPU_MAX_BYTES - g->bytes || !serial || serial > INT64_MAX / HGPU_PAGE_SIZE)
+		return -EINVAL;
+	if (flags & ~HK_ALLOWED_FLAGS || ((flags & HK_ALIGN_MASK) >> 16) > 21)
+		return -EOPNOTSUPP;
+	void *map = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, g->transport,
+			 (off_t)(serial * HGPU_PAGE_SIZE));
+	if (map == MAP_FAILED)
+		return -errno;
+	useraddr = (uintptr_t)map;
+	if (ioctl(g->fd, HK_IMPORT, &req)) {
+		rc = -errno;
+		goto fail;
+	}
+	struct hk_info info = { .id = req.id };
+	if (ioctl(g->fd, HK_INFO, &info)) {
+		rc = -errno;
+		goto release;
+	}
+	if (!req.id || !info.gpuaddr || info.size != size ||
+	    info.gpuaddr > UINT64_MAX - size ||
+	    (info.flags & (HK_COHERENT | HK_WRITEBACK)) != (HK_COHERENT | HK_WRITEBACK) ||
+	    ((flags & HK_LOW_VA) && info.gpuaddr > (1ULL << 32) - size)) {
+		rc = -EOPNOTSUPP;
+		goto release;
+	}
+	*bo = (struct gpu_buffer){ .map = map, .addr = info.gpuaddr, .size = size, .id = req.id };
+	g->bytes += size;
+	if (g->bytes > g->peak)
+		g->peak = g->bytes;
+	g->imports++;
+	p->id = bo->id;
+	p->addr = bo->addr;
+	p->flags = info.flags & HK_ALLOWED_FLAGS;
+	return 0;
+release:
+	drop_id(g->fd, req.id);
+fail:
+	munmap(map, size);
+	return rc;
+}
+
+static int create_context(struct gpu_backend *g, struct hgpu_packet *p)
+{
+	uint32_t *slot = find_ctx(g, 0);
+	struct hk_create req = { .flags = HK_NORMAL_CONTEXT };
+
+	if (p->flags != HK_NORMAL_CONTEXT)
+		return -EOPNOTSUPP;
+	if (!slot)
+		return -ENOSPC;
+	if (ioctl(g->fd, HK_CREATE, &req))
+		return -errno;
+	if (!req.context)
+		return -EIO;
+	*slot = req.context;
+	p->context = req.context;
+	p->flags = req.flags;
+	return 0;
+}
+
+static int wait_timestamp(struct gpu_backend *g, uint32_t context,
+			  uint32_t timestamp, uint64_t timeout)
+{
+	struct hk_wait req = { context, timestamp, timeout > 1500 ? 1500 : timeout };
+	if (!context || !find_ctx(g, context))
+		return -ENOENT;
+	if (ioctl(g->fd, HK_WAIT, &req))
+		return -errno;
+	g->waits++;
+	return 0;
+}
+
+/* Synchronous first profile. No FREE, RESET or CLOSE can overtake the
+ * GPU's completion. The regular Android KGSL driver owns the hardware. */
+static int submit(struct gpu_backend *g, struct hgpu_packet *p)
+{
+	struct hk_command list[HGPU_MAX_IB];
+	struct hk_submit req = { .flags = HK_SUBMIT_IB, .context = p->context,
+		.cmdlist = (uintptr_t)list, .cmdsize = sizeof(list[0]), .numcmds = p->count };
+
+	if (!p->count || p->count > HGPU_MAX_IB || !p->context || !find_ctx(g, p->context))
+		return -EINVAL;
+	for (unsigned i = 0; i < p->count; i++) {
+		const struct hgpu_ib *ib = &p->ib[i];
+		const struct gpu_buffer *bo = find_bo(g, ib->id);
+
+		if (!bo || !ib->id || !ib->bytes || ((ib->addr | ib->bytes) & 3) ||
+		    ib->addr < bo->addr || ib->bytes > bo->size ||
+		    ib->addr - bo->addr > bo->size - ib->bytes)
+			return -EINVAL;
+		list[i] = (struct hk_command){ .gpuaddr = ib->addr, .size = ib->bytes,
+			.flags = HK_IB, .id = ib->id };
+	}
+	if (p->id) {
+		int rc = wait_timestamp(g, p->id, p->timestamp, 500);
+		if (rc)
+			return rc;
+	}
+	if (ioctl(g->fd, HK_SUBMIT, &req))
+		return -errno;
+	g->submits++;
+	p->timestamp = req.timestamp;
+	int rc = wait_timestamp(g, p->context, req.timestamp, 1500);
+	if (rc) {
+		/* Completion is unknown. Close the client and signal a fatal
+		 * transport error, distinct from a guest's ordinary WAIT. */
+		fprintf(stderr, "kgsl: completion failed (%d), stopping VM\n", rc);
+		close_client(g);
+		return -ESHUTDOWN;
+	}
+	g->retired++;
+	return 0;
+}
+
+int gpu_request(struct gpu_backend *g, struct hgpu_packet *p, __u64 serial)
+{
+	if (!g)
+		return -ENODEV;
+	if (p->op == HGPU_RESET) {
+		close_client(g);
+		return 0;
+	}
+	if (p->op == HGPU_OPEN) {
+		if (p->session || g->fd >= 0)
+			return -EBUSY;
+		if (g->serial == UINT32_MAX)
+			return -EOVERFLOW;
+		g->fd = open("/dev/kgsl-3d0", O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+		if (g->fd < 0)
+			return -errno;
+		p->session = ++g->serial;
+		return 0;
+	}
+	if (g->fd < 0 || p->session != g->serial)
+		return -ESTALE;
+
+	switch (p->op) {
+	case HGPU_CLOSE:
+		close_client(g);
+		return 0;
+	case HGPU_PROPERTY:
+		return get_property(g, p);
+	case HGPU_ALLOC:
+		return import_bo(g, p, serial);
+	case HGPU_FREE: {
+		struct gpu_buffer *bo = find_bo(g, p->id);
+		if (!bo || !p->id)
+			return -ENOENT;
+		int rc = drop_id(g->fd, bo->id);
+		if (!rc)
+			unmap_bo(g, bo);
+		return rc;
+	}
+	case HGPU_CREATE:
+		return create_context(g, p);
+	case HGPU_DESTROY: {
+		uint32_t *slot = find_ctx(g, p->context);
+		struct hk_destroy req = { .context = p->context };
+		if (!slot || !p->context)
+			return -ENOENT;
+		if (ioctl(g->fd, HK_DESTROY, &req))
+			return -errno;
+		*slot = 0;
+		return 0;
+	}
+	case HGPU_SUBMIT:
+		return submit(g, p);
+	case HGPU_WAIT:
+		return wait_timestamp(g, p->context, p->timestamp, p->value);
+	case HGPU_TIMESTAMP: {
+		struct hk_timestamp t = { .context = p->context, .type = p->value };
+		if (!p->context || !find_ctx(g, p->context) || p->value < 1 || p->value > 3)
+			return -EINVAL;
+		if (ioctl(g->fd, HK_TIMESTAMP, &t))
+			return -errno;
+		p->timestamp = t.timestamp;
+		return 0;
+	}
+	default:
+		return -EOPNOTSUPP;
+	}
+}

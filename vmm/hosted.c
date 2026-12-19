@@ -18,6 +18,7 @@
 #include "../abi/hosted-uapi.h"
 #include "../abi/hosted-io.h"
 #include "machine.h"
+#include "gpu.h"
 #include "image.h"
 #include "profile.h"
 #include "lifecycle.h"
@@ -252,6 +253,7 @@ void hosted_usage(void)
 	puts("hosted [menu]   Interactive manager / 中文菜单 (from machine/)\n"
 	     "hosted start [--cpus N] [--pin LIST] [--memory MiB] [--dns IPv4] (from machine/)\n"
 	     "Boot options: [--kernel PAIRED_IMAGE] [--initrd auto|none|FILE] [--append ARGS]\n"
+	     "Experimental: --gpu off|kgsl (trusted ARM64 Guest, real Android GPU)\n"
 	     "Managed disk override: --disk FILE [--writable]\n"
 	     "hosted start-loaded [start options]  Use an already loaded backend\n"
 	     "hosted disk list | import NAME PATH | use NAME | default | delete NAME confirm\n"
@@ -291,13 +293,13 @@ int main(int argc, char **argv)
 		{"disk", 1, NULL, 'd'}, {"writable", 0, NULL, 'w'},
 		{"cpus", 1, NULL, 'c'}, {"pin", 1, NULL, 'p'},
 		{"memory", 1, NULL, 'm'}, {"dns", 1, NULL, 'n'},
-		{"help", 0, NULL, 'h'}, {0}
+		{"gpu", 1, NULL, 'G'}, {"help", 0, NULL, 'h'}, {0}
 	};
 	struct hkvm_config cfg = { .ram_mib = HOSTED_DEFAULT_MIB };
 	const char *device = HIO_DEVICE, *input = NULL, *path = NULL, *dns = NULL;
 	const char *kernel = NULL, *initrd = NULL, *append = NULL;
 	char *pins = NULL;
-	bool writable = false, configured = false;
+	bool writable = false, configured = false, kgsl = false, gpu_set = false;
 	int c;
 	char server[HOSTED_DNS_SIZE];
 
@@ -353,6 +355,14 @@ int main(int argc, char **argv)
 	while ((c = getopt_long(argc, argv, "D:f:d:wc:p:m:n:h", opts, NULL)) != -1) {
 		switch (c) {
 		case 'h': hosted_usage(); return 0;
+		case 'G':
+			if (gpu_set || (strcmp(optarg, "off") && strcmp(optarg, "kgsl")))
+				fail("Expected one --gpu off|kgsl", NULL);
+			gpu_set = configured = true;
+			kgsl = !strcmp(optarg, "kgsl");
+			if (!kgsl)
+				unsetenv("HOSTED_KGSL_INFO");
+			break;
 		case 'K': kernel = optarg; configured = true; break;
 		case 'I': initrd = optarg; configured = true; break;
 		case 'A':
@@ -398,7 +408,7 @@ int main(int argc, char **argv)
 			if (net) dns = server;
 		}
 	}
-	if ((!run && (path || writable || dns)) || (!run && !prepare && (input || configured)))
+	if ((!run && (path || writable || dns || gpu_set)) || (!run && !prepare && (input || configured)))
 		fail("Invalid options for action. See hosted --help", NULL);
 	if (!strcmp(action, "console")) {
 		if (console_attach()) die("console");
@@ -409,7 +419,7 @@ int main(int argc, char **argv)
 		fail("Unknown action. See hosted --help", NULL);
 	if (!topology(&cfg, pins))
 		fail("Expected 1-8 vCPUs and a distinct host CPU per vCPU", NULL);
-	struct launch opts_run = { cfg, device, input, path, dns, writable, kernel, initrd, append };
+	struct launch opts_run = { cfg, device, input, path, dns, writable, kernel, initrd, append, kgsl };
 	return hosted_action(&opts_run, action, NULL);
 }
 
@@ -462,6 +472,8 @@ int hosted_action(const struct launch *options, const char *action, const struct
 		uint64_t size = info.st_size, base;
 		if (S_ISREG(info.st_mode) && image_offset(disk, &size, &base)) die(path);
 	}
+	if (run && options->kgsl && gpu_probe_device())
+		die("KGSL unavailable on this host");
 	if (start) background_start(&device_fd, preloaded, writable || options->disk || path == selected);
 	device_fd = open(device, ((run || prepare) ? O_RDWR : status ? O_RDONLY : O_WRONLY)
 			 | O_CLOEXEC | O_NONBLOCK);
@@ -487,7 +499,7 @@ int hosted_action(const struct launch *options, const char *action, const struct
 			fputs(s.line, stdout);
 			return 0;
 		}
-		if (machine_run(device_fd, disk, s.seq))
+		if (machine_run(device_fd, disk, s.seq, options->kgsl))
 			die("VMM device loop");
 		read_status(&s);
 		fprintf(stderr, "%s", s.line);

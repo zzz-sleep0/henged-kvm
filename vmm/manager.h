@@ -11,6 +11,7 @@ struct launch {
 	const char *device, *input, *disk, *dns;
 	bool writable;
 	const char *kernel, *initrd, *append;
+	bool kgsl;
 };
 
 struct snapshot {

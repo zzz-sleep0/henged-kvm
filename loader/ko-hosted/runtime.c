@@ -981,6 +981,13 @@ static void host_handler(struct sdata *sd, struct hosted_vcpu *vcpu)
 	case HOSTED_CALL_IPI:
 		sd->retval = a2 ? HOSTED_EINVAL : hosted_route_ipi(vcpu->vm, a0, a1);
 		break;
+	case HOSTED_CALL_GPU:
+		sd->retval = hosted_io_gpu(vcpu->vm->io, a0, a1, a2);
+		if ((long)sd->retval == -ESHUTDOWN) {
+			hosted_abort_group(vcpu);
+			sd->exit_reason = GUEST_EXIT_STOPPED;
+		}
+		break;
 	case HOSTED_CALL_GPU_MODEL:
 		if (a0 == HOSTED_MODEL_INFO && !a1 &&
 		    hosted_model_call(HOSTED_MODEL_PROBE, 0, 0) > 0)

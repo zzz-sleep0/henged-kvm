@@ -5,11 +5,13 @@
 #include <linux/atomic.h>
 #include <linux/fs.h>
 #include <linux/kfifo.h>
+#include <linux/mm.h>
 #include <linux/miscdevice.h>
 #include <linux/module.h>
 #include <linux/poll.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
+#include "hosted-gpu.h"
 #include "io.h"
 #include "virtio.h"
 
@@ -21,7 +23,9 @@ struct hosted_io {
 	struct hosted_vm *vm;
 	struct hosted_bus bus;
 	struct hosted_gpu_info gpu;
-	bool gpu_valid;
+	bool gpu_valid, gpu_enabled, gpu_exit, gpu_mapped, gpu_broken;
+	struct hgpu_packet gpu_msg;
+	u64 gpu_pages;
 	struct hvi_exit access;
 	u64 slot;
 	long result;
@@ -34,7 +38,9 @@ struct hosted_io {
 };
 
 static struct hosted_io backend;
-static DEFINE_MUTEX(virtio_access_lock);
+static DEFINE_MUTEX(exit_lock);
+static_assert(sizeof(struct hgpu_packet) <= HIO_CONSOLE_MAX);
+static_assert(sizeof(struct hgpu_pages) == PAGE_SIZE);
 static_assert(sizeof(struct hosted_io_header) == 24);
 static_assert(sizeof(struct hvi_exit) <= HIO_CONSOLE_MAX);
 static_assert(sizeof(struct hvi_reply) <= HIO_CONSOLE_MAX);
@@ -55,6 +61,8 @@ static int io_open(struct inode *inode, struct file *file)
 	} else {
 		memset(&io->bus, 0, sizeof(io->bus));
 		io->gpu_valid = false;
+		io->gpu_enabled = false;
+		io->gpu_broken = false;
 		io->opened = true;
 		io->started = false;
 		kfifo_reset(&io->tx);
@@ -74,7 +82,8 @@ static int io_release(struct inode *inode, struct file *file)
 		return 0;
 	hosted_io_detach(io);
 	mutex_lock(&io->lock);
-	io->opened = false;
+	WRITE_ONCE(io->opened, false);
+	wake_up(&io->vm->vcpus[0].wait);
 	if (!io->live)
 		hvi_release(&io->bus);
 	mutex_unlock(&io->lock);
@@ -111,15 +120,162 @@ void hosted_io_begin(struct hosted_io *io)
 	mutex_unlock(&io->lock);
 }
 
-void hosted_io_reset(struct hosted_io *io)
+/* The caller holds exit_lock and io->lock. No userspace memory is touched
+ * under io->lock. Do not abandon GPU imports on a concurrent stop: we must
+ * wait for the VMM to finish pinning or the entire VM must be stopped. */
+static long exchange_exit(struct hosted_io *io, bool gpu)
 {
+	struct hosted_vcpu *vcpu = &io->vm->vcpus[0];
+	long rc;
+
+	if (gpu && io->gpu_broken)
+		return -ESHUTDOWN;
+	io->gpu_exit = gpu;
+	io->serial++;
+	WRITE_ONCE(io->phase, IO_READY);
+	mutex_unlock(&io->lock);
+	wake_up(&io->poll);
+	wait_event_timeout(vcpu->wait, READ_ONCE(io->phase) == IO_DONE ||
+			   (!gpu && READ_ONCE(vcpu->request) != HOSTED_FORCE_NONE) ||
+			   !READ_ONCE(io->opened), 5 * HZ);
 	mutex_lock(&io->lock);
+	if (io->phase == IO_DONE)
+		rc = io->result;
+	else if (gpu)
+		rc = -ESHUTDOWN;
+	else
+		rc = HOSTED_EBUSY;
+	/* A userspace WAIT timeout is a normal guest errno. A lost reply or
+	 * an unretired submission must never allow an in-place RAM reset. */
+	if (gpu && rc == -ESHUTDOWN)
+		io->gpu_broken = true;
+	WRITE_ONCE(io->phase, IO_IDLE);
+	io->gpu_exit = false;
+	return rc;
+}
+
+static struct page *gpu_page(const struct hosted_map *map, u64 gpa)
+{
+	u64 phys;
+
+	if (!IS_ALIGNED(gpa, PAGE_SIZE) || hosted_gpa_to_hpa(map, gpa, &phys))
+		return NULL;
+	return phys_to_page(phys);
+}
+
+/* Only a single mapping of the exact page list, while ALLOC is outstanding.
+ * vm_insert_page takes references. No PFN, GPA or general RAM mapping is
+ * selected by the userspace offset: it is just this transaction's serial. */
+static int io_mmap(struct file *file, struct vm_area_struct *vma)
+{
+	struct hosted_io *io = file->private_data;
+	const struct hosted_map *map;
+	unsigned long addr = vma->vm_start;
+	u64 list;
+	int rc = -EINVAL;
+
+	if (!io || !(vma->vm_flags & VM_SHARED) || !(vma->vm_flags & VM_READ) ||
+	    !(vma->vm_flags & VM_WRITE) || (vma->vm_flags & VM_EXEC))
+		return -EACCES;
+	mutex_lock(&io->lock);
+	if (!io->live || !io->gpu_exit || io->phase != IO_SENT ||
+	    vma->vm_pgoff != io->serial || io->gpu_msg.op != HGPU_ALLOC ||
+	    io->gpu_mapped || vma->vm_end - addr != io->gpu_msg.size)
+		goto done;
+	map = &io->vm->files.ram;
+	list = io->gpu_pages;
+	vm_flags_set(vma, VM_DONTDUMP | VM_DONTCOPY | VM_DONTEXPAND);
+	vm_flags_clear(vma, VM_MAYEXEC);
+	while (addr < vma->vm_end) {
+		struct page *page = gpu_page(map, list);
+		const struct hgpu_pages *vec;
+		unsigned int i;
+
+		if (!page)
+			goto done;
+		vec = page_address(page);
+		for (i = 0; i < HGPU_PAGE_ENTRIES && addr < vma->vm_end; i++) {
+			int err;
+
+			page = gpu_page(map, READ_ONCE(vec->gpa[i]));
+			if (!page)
+				goto done;
+			err = vm_insert_page(vma, addr, page);
+			if (err) {
+				rc = err;
+				goto done;
+			}
+			addr += PAGE_SIZE;
+		}
+		list = READ_ONCE(vec->next);
+	}
+	if (list)
+		goto done;
+	io->gpu_mapped = true;
+	rc = 0;
+done:
+	mutex_unlock(&io->lock);
+	return rc;
+}
+
+long hosted_io_gpu(struct hosted_io *io, u64 op, u64 gpa, u64 pages)
+{
+	struct page *page;
+	long rc = -EINVAL;
+
+	if (!io || !io->gpu_enabled)
+		return -ENODEV;
+	if (op == HGPU_PROBE)
+		return !gpa && !pages ? HGPU_VERSION : -EINVAL;
+	if (op >= HGPU_RESET || irqs_disabled() || in_atomic())
+		return -EINVAL;
+	mutex_lock(&exit_lock);
+	mutex_lock(&io->lock);
+	page = gpu_page(&io->vm->files.ram, gpa);
+	if (!page || !io->live)
+		goto out;
+	memcpy(&io->gpu_msg, page_address(page), sizeof(io->gpu_msg));
+	if (io->gpu_msg.op != op || io->gpu_msg.reserved || io->gpu_msg.status)
+		goto out;
+	if (op == HGPU_ALLOC) {
+		if (!pages || !io->gpu_msg.size || io->gpu_msg.size > HGPU_MAX_BO ||
+		    !IS_ALIGNED(io->gpu_msg.size, PAGE_SIZE))
+			goto out;
+	} else if (pages) {
+		goto out;
+	}
+	io->gpu_pages = pages;
+	io->gpu_mapped = false;
+	io->slot = 0;
+	rc = exchange_exit(io, true);
+	if (!rc)
+		memcpy(page_address(page), &io->gpu_msg, sizeof(io->gpu_msg));
+	io->gpu_pages = 0;
+out:
+	mutex_unlock(&io->lock);
+	mutex_unlock(&exit_lock);
+	return rc;
+}
+
+int hosted_io_reset(struct hosted_io *io)
+{
+	long rc = 0;
+
+	mutex_lock(&exit_lock);
+	mutex_lock(&io->lock);
+	if (io->gpu_enabled) {
+		io->gpu_msg = (struct hgpu_packet){ .op = HGPU_RESET };
+		io->slot = 0;
+		rc = exchange_exit(io, true);
+	}
 	kfifo_reset(&io->rx);
 	atomic_set(&io->rx_kick, 0);
 	kfifo_reset(&io->tx);
 	hvi_reset(&io->bus);
 	wake_up(&io->poll);
 	mutex_unlock(&io->lock);
+	mutex_unlock(&exit_lock);
+	return rc;
 }
 
 void hosted_io_end(struct hosted_io *io)
@@ -196,9 +352,15 @@ static ssize_t io_read(struct file *file, char __user *buf, size_t count, loff_t
 		return -EMSGSIZE;
 	mutex_lock(&io->lock);
 	if (io->phase == IO_READY) {
-		msg.h.type = HIO_VIO_EXIT;
-		msg.h.len = sizeof(io->access);
-		memcpy(msg.data, &io->access, msg.h.len);
+		if (io->gpu_exit) {
+			msg.h.type = HIO_GPU_EXIT;
+			msg.h.len = sizeof(io->gpu_msg);
+			memcpy(msg.data, &io->gpu_msg, msg.h.len);
+		} else {
+			msg.h.type = HIO_VIO_EXIT;
+			msg.h.len = sizeof(io->access);
+			memcpy(msg.data, &io->access, msg.h.len);
+		}
 		msg.h.id = io->serial;
 		msg.h.slot = io->slot;
 		WRITE_ONCE(io->phase, IO_SENT);
@@ -215,7 +377,7 @@ static ssize_t io_read(struct file *file, char __user *buf, size_t count, loff_t
 	if (!copy_to_user(buf, &msg, rc))
 		return rc;
 	mutex_lock(&io->lock);
-	if (msg.h.type == HIO_VIO_EXIT &&
+	if ((msg.h.type == HIO_VIO_EXIT || msg.h.type == HIO_GPU_EXIT) &&
 	    msg.h.id == io->serial && io->phase == IO_SENT)
 		WRITE_ONCE(io->phase, IO_READY);
 	else if (msg.h.type == HIO_TX)
@@ -253,8 +415,14 @@ static ssize_t io_write(struct file *file, const char __user *buf, size_t count,
 			return PTR_ERR(payload);
 	}
 	mutex_lock(&io->lock);
-	if (h.type == HIO_GPU_INFO) {
-		if (io->started || io->gpu_valid || h.id || h.slot ||
+	if (h.type == HIO_GPU_ATTACH) {
+		if (io->started || io->gpu_enabled || io->gpu_valid ||
+		    h.slot || h.id != HGPU_VERSION || h.len)
+			rc = -EINVAL;
+		else
+			io->gpu_enabled = true;
+	} else if (h.type == HIO_GPU_INFO) {
+		if (io->started || io->gpu_enabled || io->gpu_valid || h.id || h.slot ||
 		    h.len != sizeof(io->gpu))
 			rc = -EINVAL;
 		else {
@@ -268,10 +436,26 @@ static ssize_t io_write(struct file *file, const char __user *buf, size_t count,
 			rc = hvi_attach(&io->bus, h.slot, h.id) ?: count;
 	} else if (!io->live) {
 		rc = -EPIPE;
+	} else if (h.type == HIO_GPU_REPLY) {
+		struct hgpu_packet *reply = payload;
+
+		if (io->phase != IO_SENT || !io->gpu_exit || h.slot || h.id != io->serial)
+			rc = -ESTALE;
+		else if (h.len != sizeof(*reply) || reply->op != io->gpu_msg.op ||
+			 reply->status > 0 || reply->status < -MAX_ERRNO ||
+			 (reply->op == HGPU_ALLOC && !reply->status &&
+			  (!io->gpu_mapped || reply->size != io->gpu_msg.size)))
+			rc = -EINVAL;
+		else {
+			io->gpu_msg = *reply;
+			io->result = reply->status;
+			WRITE_ONCE(io->phase, IO_DONE);
+			wake_up(&io->vm->vcpus[0].wait);
+		}
 	} else if (h.type == HIO_VIO_REPLY) {
 		struct hvi_reply *reply = payload;
 
-		if (io->phase != IO_SENT ||
+		if (io->phase != IO_SENT || io->gpu_exit ||
 		    h.slot != io->slot || h.id != io->serial)
 			rc = -ESTALE;
 		else if (h.len != sizeof(*reply) || reply->reserved ||
@@ -323,13 +507,11 @@ bool hosted_io_vio_claim(struct hosted_io *io)
 long hosted_io_virtio(struct hosted_io *io, u64 op, u64 slot, u64 arg)
 {
 	long rc = HOSTED_EINVAL;
-	struct hosted_vcpu *vcpu;
 
 	if (!io || slot >= HVI_SLOTS || !io->bus.kick[slot])
 		return op == HOSTED_VIO_ID ? 0 : HOSTED_ENOSYS;
-	vcpu = &io->vm->vcpus[0];
 	if (op != HOSTED_VIO_KICK)
-		mutex_lock(&virtio_access_lock);
+		mutex_lock(&exit_lock);
 	mutex_lock(&io->lock);
 	/* Queue doorbells are posted writes, like KVM ioeventfd. */
 	if (op == HOSTED_VIO_KICK) {
@@ -347,19 +529,11 @@ long hosted_io_virtio(struct hosted_io *io, u64 op, u64 slot, u64 arg)
 	 * Retain the worker stack until userspace supplies the return value. */
 	io->access = (struct hvi_exit){ io->bus.generation[slot], op, arg };
 	io->slot = slot;
-	io->serial++;
-	WRITE_ONCE(io->phase, IO_READY);
-	mutex_unlock(&io->lock);
-	wake_up(&io->poll);
-	wait_event_timeout(vcpu->wait, READ_ONCE(io->phase) == IO_DONE ||
-			   READ_ONCE(vcpu->request) != HOSTED_FORCE_NONE, 5 * HZ);
-	mutex_lock(&io->lock);
-	rc = io->phase == IO_DONE ? io->result : HOSTED_EBUSY;
-	WRITE_ONCE(io->phase, IO_IDLE);
+	rc = exchange_exit(io, false);
 out:
 	mutex_unlock(&io->lock);
 	if (op != HOSTED_VIO_KICK)
-		mutex_unlock(&virtio_access_lock);
+		mutex_unlock(&exit_lock);
 	return rc;
 }
 
@@ -407,6 +581,7 @@ static const struct file_operations io_ops = {
 	.release = io_release,
 	.poll = io_poll,
 	.read = io_read,
+	.mmap = io_mmap,
 	.write = io_write,
 	.llseek = no_llseek,
 };

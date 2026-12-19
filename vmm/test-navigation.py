@@ -53,6 +53,29 @@ with tempfile.TemporaryDirectory() as d:
     step(b'\x03', '保存配置更改')
     step(b'\x1b[C\r', '退出 Hosted')
     assert '768' in (root / 'vms/demo/config').read_text()
+    # A GPU-only edit must trigger the same save/discard flow. Cursor on
+    # memory persists, wrap from the top to avoid assuming a SLIRP build.
+    cfg = root / 'vms/demo/config'
+    old_profile = cfg.read_text()
+    assert old_profile.startswith('hosted-v1 ')
+    step(enter, '硬件与启动')
+    step(down * 2 + enter, '启用 GPU 加速')
+    step(b'\x1b[A' * 3 + enter, '允许可信客体')
+    step(enter, '启用 GPU 加速')  # default cancel
+    step(enter, '允许可信客体')
+    step(b'\x1b[D\r', '关闭 GPU 加速')
+    step(esc, '保存配置更改')
+    step(enter, '使用宿主 GPU')
+    assert cfg.read_text().startswith('hosted-v2 768 1 kgsl\n')
+    step(esc, '退出 Hosted')
+    step(enter, '使用宿主 GPU')
+    step(down * 2 + enter, '关闭 GPU 加速')
+    step(enter, '启用 GPU 加速')
+    step(esc, '保存配置更改')
+    step(enter, '硬件与启动')
+    assert cfg.read_text() == old_profile
+    step(esc, '退出 Hosted')
+    print('PASS per-VM KGSL opt-in, cancel, save, reload and disable')
     step(b'\x1b[A\r', '1049l')
     assert p.wait(timeout=3) == 0
     assert old == termios.tcgetattr(slave)

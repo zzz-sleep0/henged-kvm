@@ -208,6 +208,8 @@ static void config_summary(const struct menu *m, bool details)
 	if (o->disk) heading_print("\n磁盘  %s · %s\n", o->disk, m->direct_rw ? "原盘写入" : "只读");
 	else if (selected_disk(selected) == 1) heading_print("\n磁盘  %s · %s\n", selected, squash_disk(selected)?"只读":"持久写入");
 	else heading_print("\n磁盘  %s\n", o->writable ? "ext4 持久写入" : "SquashFS 临时写入");
+	if (o->kgsl)
+		heading_line("GPU   KGSL · 使用宿主 GPU");
 	if (details || o->kernel)
 		heading_print("内核  %s\n", o->kernel ? o->kernel : "配套 Hosted Image");
 	if (details || o->initrd)
@@ -236,6 +238,7 @@ static void defaults(struct menu *m)
 	o->disk = o->kernel = o->initrd = o->append = NULL;
 	o->cfg = (struct hkvm_config){ .ram_mib = HOSTED_DEFAULT_MIB };
 	topology(&o->cfg, NULL);
+	o->kgsl = false;
 	o->writable = access("persistent", F_OK) == 0;
 #ifdef HOSTED_SLIRP
 	int net = default_network(m->server);
@@ -299,16 +302,18 @@ static void settings(struct menu *m)
 	online(&cfg, true);
 	static int settings_cursor;
 	const char *settings_rows[] = {"处理器数量", "绑定宿主 CPU", "内存容量",
-				       "联网与 DNS", "关闭网络",     "启动固件与参数"};
+				       "联网与 DNS", "关闭网络",     "启动固件与参数",
+				       m->next.kgsl ? "关闭 GPU 加速" : "启用 GPU 加速（KGSL 实验）"};
 	int n;
 	if (screen) {
 #ifdef HOSTED_SLIRP
-		n = select_row(settings_rows, 6, &settings_cursor);
+		n = select_row(settings_rows, 7, &settings_cursor);
 #else
 		settings_rows[3] = settings_rows[5];
-		n = select_row(settings_rows, 4, &settings_cursor);
-		if (n == 4)
-			n = 6;
+		settings_rows[4] = settings_rows[6];
+		n = select_row(settings_rows, 5, &settings_cursor);
+		if (n >= 4)
+			n += 2;
 #endif
 		if (!n)
 			back = true;
@@ -317,12 +322,22 @@ static void settings(struct menu *m)
 #ifdef HOSTED_SLIRP
 	puts("4  联网与 DNS  5  关闭网络");
 #endif
-	puts("6  内核、initramfs 与启动参数\n0  返回");
+	puts("6  内核、initramfs 与启动参数");
+	printf("7  %s\n0  返回\n", settings_rows[6]);
 	n = choice("选择 › ");
 	}
 	switch (n) {
 	case 0: case -2: return;
 	case 6: linux_boot(m); return;
+	case 7:
+		if (!m->next.kgsl &&
+		    !confirm("允许可信客体向宿主 GPU 提交命令？\n实验功能，可能影响 Android。")) {
+			hold = false;
+			return;
+		}
+		m->next.kgsl = !m->next.kgsl;
+		feedback(m->next.kgsl ? "下次启动使用 KGSL。" : "下次启动关闭 GPU 加速。");
+		return;
 #ifdef HOSTED_SLIRP
 	case 4: {
 		struct in_addr addr;
@@ -1198,7 +1213,7 @@ static void advanced(struct menu *m, const struct view *v)
 static int snapshot_vm(struct menu *m, struct profile *out)
 {
 	struct launch *o = &m->next;
-	struct profile p = {.ram = o->cfg.ram_mib};
+	struct profile p = {.ram = o->cfg.ram_mib, .kgsl = o->kgsl};
 	char selected[128];
 	int library = o->disk ? 0 : selected_disk(selected);
 	if (library < 0 || m->bad_dns)
@@ -1245,6 +1260,7 @@ static int load_vm(struct menu *m, const char *name)
 	m->next.cfg = cfg;
 	m->next.disk = strcpy(m->disk, p.disk);
 	m->next.writable = m->direct_rw = p.rw;
+	m->next.kgsl = p.kgsl;
 	m->next.dns = *p.dns ? strcpy(m->server, p.dns) : NULL;
 	m->bad_dns = false;
 	m->next.kernel = NULL;
