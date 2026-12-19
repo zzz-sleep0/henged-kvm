@@ -180,7 +180,7 @@ static GLuint shader(GLenum type, const char *source)
 static int plane(struct gbm_device *device, struct gbm_bo **bo, int fd)
 {
 	struct gbm_import_fd_modifier_data import = {
-		.width = SIDE, .height = SIDE, .format = GBM_FORMAT_ARGB8888,
+		.width = WIDTH, .height = HEIGHT, .format = GBM_FORMAT_ARGB8888,
 		.num_fds = 1, .fds = {fd}, .strides = {STRIDE}, .modifier = 0,
 	};
 	struct stat a, b;
@@ -218,12 +218,12 @@ static void render(int pool, int zink)
 	PFNGLEGLIMAGETARGETTEXTURE2DOESPROC bind = (void *)eglGetProcAddress("glEGLImageTargetTexture2DOES");
 	CHECK(create && destroy && bind);
 	EGLImageKHR image[SLOTS];
-	GLuint tex[SLOTS], fb[SLOTS];
-	glGenTextures(SLOTS, tex);
-	glGenFramebuffers(SLOTS, fb);
+	GLuint tex[TARGETS], fb[TARGETS];
+	glGenTextures(TARGETS, tex);
+	glGenFramebuffers(TARGETS, fb);
 	for (unsigned i = 0; i < SLOTS; i++) {
 		int fd = plane(device, &bo[i], slot(pool, i));
-		EGLint props[] = { EGL_WIDTH, SIDE, EGL_HEIGHT, SIDE,
+		EGLint props[] = { EGL_WIDTH, WIDTH, EGL_HEIGHT, HEIGHT,
 			EGL_IMAGE_PRESERVED_KHR, EGL_TRUE,
 			EGL_LINUX_DRM_FOURCC_EXT, GBM_FORMAT_ARGB8888,
 			EGL_DMA_BUF_PLANE0_FD_EXT, fd, EGL_DMA_BUF_PLANE0_OFFSET_EXT, 0,
@@ -235,12 +235,6 @@ static void render(int pool, int zink)
 			fprintf(stderr, "HBUF image=%u EGL error=%#x\n", i, eglGetError());
 		CHECK(image[i]);
 		close(fd);
-		glBindTexture(GL_TEXTURE_2D, tex[i]);
-		bind(GL_TEXTURE_2D, image[i]);
-		glBindFramebuffer(GL_FRAMEBUFFER, fb[i]);
-		glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex[i], 0);
-		CHECK(glGetError() == GL_NO_ERROR &&
-		      glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
 	}
 	printf("HBUF-GBM-PASS engine=%s slots=%d identity=preserved\n", zink ? "zink" : "fd", SLOTS);
 	GLuint vs = shader(GL_VERTEX_SHADER, "#version 300 es\nvoid main(){gl_Position="
@@ -259,12 +253,23 @@ static void render(int pool, int zink)
 	CHECK(paint >= 0);
 	glDisable(GL_DITHER);
 	glEnable(GL_SCISSOR_TEST);
-	glViewport(0, 0, SIDE, SIDE);
+	glViewport(0, 0, WIDTH, HEIGHT);
 	for (unsigned pass = zink ? 2 : 0; pass < (zink ? 3u : 2u); pass++) {
 		for (unsigned n = 0; n < SLOTS; n++) {
 			unsigned i = order[pass][n];
-			glBindFramebuffer(GL_FRAMEBUFFER, fb[i]);
-			glScissor(pass * SIDE/4, 0, SIDE/4, SIDE);
+			/* Keep three fixed texture/FBO pairs while changing the actual
+			 * target on every draw. The other bands must stay with the
+			 * underlying slot across rebinds and across GPU clients. */
+			unsigned k = n % TARGETS;
+			glBindTexture(GL_TEXTURE_2D, tex[k]);
+			bind(GL_TEXTURE_2D, image[i]);
+			glBindFramebuffer(GL_FRAMEBUFFER, fb[k]);
+			if (n < TARGETS && pass == (zink ? 2u : 0u))
+				glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+						       GL_TEXTURE_2D, tex[k], 0);
+			CHECK(glGetError() == GL_NO_ERROR &&
+			      glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
+			glScissor(pass * WIDTH/4, 0, WIDTH/4, HEIGHT);
 			glUniform4f(paint, (32 + n)/255.f, (80 + i)/255.f, (112 + pass)/255.f, 1.f);
 			glDrawArrays(GL_TRIANGLES, 0, 3);
 			CHECK(glGetError() == GL_NO_ERROR);
@@ -282,8 +287,8 @@ static void render(int pool, int zink)
 	completed(ready);
 	glFinish();
 	CHECK(glGetError() == GL_NO_ERROR);
-	glDeleteFramebuffers(SLOTS, fb);
-	glDeleteTextures(SLOTS, tex);
+	glDeleteFramebuffers(TARGETS, fb);
+	glDeleteTextures(TARGETS, tex);
 	for (unsigned i = 0; i < SLOTS; i++)
 		CHECK(destroy(d, image[i]));
 	glDeleteProgram(prog);
@@ -296,8 +301,8 @@ static void render(int pool, int zink)
 		gbm_bo_destroy(bo[i]);
 	gbm_device_destroy(device);
 	close(card);
-	printf("HBUF-DRAW-COMPLETE engine=%s slots=%d draws=%u fence=signaled\n", zink ? "zink" : "fd",
-	       SLOTS, zink ? SLOTS : 2 * SLOTS);
+	printf("HBUF-DRAW-COMPLETE engine=%s slots=%d targets=%d draws=%u fence=signaled\n", zink ? "zink" : "fd",
+	       SLOTS, TARGETS, zink ? SLOTS : 2 * SLOTS);
 }
 
 int main(int argc, char **argv)

@@ -65,7 +65,7 @@ test_run() {
 		tail -16 "$label.log" | cut -c1-180
 		fail "$label failed"
 	fi
-	grep -E '^(HBUF|AHB-CROSS)' "$label.console" || true
+	grep -E '^(HBUF|AHB-CROSS|AHB-EGL|AHB Android)' "$label.console" || true
 	grep -E '^(dmabuf:|kgsl: imports=)' "$label.log" || true
 	if ! ./hosted status | grep -qw vm=empty; then
 		./hosted release
@@ -101,7 +101,8 @@ fi
 	grep -q '^HBUF-DRAW-COMPLETE engine=fd ' pool.console &&
 	grep -q '^HBUF-DRAW-COMPLETE engine=zink ' pool.console &&
 	grep -q '^HBUF COMPLETE' pool.console &&
-	grep -q '^AHB-CROSS-KERNEL-PASS slots=6 checked=393216' pool.console &&
+	grep -q '^AHB-EGL-PASS slots=6 checked=5529600' pool.console &&
+	grep -q '^AHB-CROSS-KERNEL-PASS slots=6 checked=5529600' pool.console &&
 	awk '/^kgsl: imports=/ {
 		split($4, s, "=")
 		split($5, r, "=")

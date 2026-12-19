@@ -4,6 +4,10 @@
  * be inherited by the static VMM. No Surface or compositor is involved. */
 #define _GNU_SOURCE
 #include <android/hardware_buffer.h>
+#include <EGL/egl.h>
+#include <EGL/eglext.h>
+#include <GLES2/gl2.h>
+#include <GLES2/gl2ext.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
@@ -28,7 +32,7 @@ static int pixel_fd[SLOTS];
 static void prepare(unsigned i)
 {
 	AHardwareBuffer_Desc cfg = {
-		.width = SIDE, .height = SIDE, .layers = 1, .format = 5, /* BGRA8888 */
+		.width = WIDTH, .height = HEIGHT, .layers = 1, .format = 5, /* BGRA8888 */
 		.usage = AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN | AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN |
 			AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT | AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE |
 			AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY,
@@ -46,7 +50,7 @@ static void prepare(unsigned i)
 	void *base;
 	CHECK(!AHardwareBuffer_lock(buffers[i], AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, -1, NULL, &base));
 	unsigned char *p = base;
-	for (unsigned n = 0; n < SIDE * SIDE; n++, p += 4) {
+	for (unsigned n = 0; n < WIDTH * HEIGHT; n++, p += 4) {
 		p[0] = 207;
 		p[1] = 140 + i;
 		p[2] = 7;
@@ -55,14 +59,11 @@ static void prepare(unsigned i)
 	CHECK(!AHardwareBuffer_unlock(buffers[i], NULL));
 }
 
-static void verify(unsigned i, unsigned passes)
+static unsigned mismatches(unsigned i, unsigned passes, const unsigned char *p, int rgba)
 {
-	void *base;
-	CHECK(!AHardwareBuffer_lock(buffers[i], AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN, -1, NULL, &base));
-	const unsigned char *p = base;
 	unsigned errors = 0;
-	for (unsigned n = 0; n < SIDE * SIDE; n++, p += 4) {
-		unsigned band = (n % SIDE) / (SIDE / 4);
+	for (unsigned n = 0; n < WIDTH * HEIGHT; n++, p += 4) {
+		unsigned band = (n % WIDTH) / (WIDTH / 4);
 		unsigned r = 7, g = 140 + i, b = 207;
 		if (band < passes) {
 			unsigned j = 0;
@@ -73,15 +74,74 @@ static void verify(unsigned i, unsigned passes)
 			g = 80 + i;
 			b = 112 + band;
 		}
-		if (p[0] != b || p[1] != g || p[2] != r || p[3] != 255) {
+		if (p[rgba ? 0 : 2] != r || p[1] != g || p[rgba ? 2 : 0] != b || p[3] != 255) {
 			if (!errors)
-				fprintf(stderr, "AHB mismatch slot=%u x=%u y=%u BGRA=%u,%u,%u,%u expected=%u,%u,%u,255\n",
-					i, n % SIDE, n / SIDE, p[0], p[1], p[2], p[3], b, g, r);
+				fprintf(stderr, "AHB mismatch slot=%u x=%u y=%u RGBA=%u,%u,%u,%u expected=%u,%u,%u,255\n",
+					i, n % WIDTH, n / WIDTH, p[rgba ? 0 : 2], p[1], p[rgba ? 2 : 0], p[3], r, g, b);
 			errors++;
 		}
 	}
+	return errors;
+}
+
+static void verify_cpu(unsigned i, unsigned passes)
+{
+	void *base;
+	CHECK(!AHardwareBuffer_lock(buffers[i], AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN, -1, NULL, &base));
+	unsigned errors = mismatches(i, passes, base, 0);
 	CHECK(!AHardwareBuffer_unlock(buffers[i], NULL));
 	CHECK(!errors);
+}
+
+/* The Android GPU imports the retained AHB native handles directly. Both
+ * readbacks are test oracles. Neither is a transport for Guest pixels. */
+static void verify_egl(unsigned passes)
+{
+	EGLDisplay d = eglGetDisplay(EGL_DEFAULT_DISPLAY);
+	EGLint attrs[] = { EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE,
+		EGL_OPENGL_ES2_BIT, EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_NONE };
+	EGLint pb[] = { EGL_WIDTH, 8, EGL_HEIGHT, 8, EGL_NONE };
+	EGLint ca[] = { EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE }, count;
+	EGLConfig cfg;
+	CHECK(d && eglInitialize(d, NULL, NULL) && eglBindAPI(EGL_OPENGL_ES_API));
+	CHECK(eglChooseConfig(d, attrs, &cfg, 1, &count) && count);
+	EGLSurface surface = eglCreatePbufferSurface(d, cfg, pb);
+	EGLContext ctx = eglCreateContext(d, cfg, EGL_NO_CONTEXT, ca);
+	CHECK(surface && ctx && eglMakeCurrent(d, surface, surface, ctx));
+	const char *renderer = (const char *)glGetString(GL_RENDERER);
+	CHECK(renderer && strstr(renderer, "Adreno"));
+	printf("AHB Android renderer=%s\n", renderer);
+	PFNEGLGETNATIVECLIENTBUFFERANDROIDPROC native = (void *)eglGetProcAddress("eglGetNativeClientBufferANDROID");
+	PFNEGLCREATEIMAGEKHRPROC create = (void *)eglGetProcAddress("eglCreateImageKHR");
+	PFNEGLDESTROYIMAGEKHRPROC destroy = (void *)eglGetProcAddress("eglDestroyImageKHR");
+	PFNGLEGLIMAGETARGETTEXTURE2DOESPROC bind = (void *)eglGetProcAddress("glEGLImageTargetTexture2DOES");
+	unsigned char *pixels = malloc(BYTES);
+	CHECK(native && create && destroy && bind && pixels);
+	for (unsigned i = 0; i < SLOTS; i++) {
+		EGLint properties[] = { EGL_IMAGE_PRESERVED_KHR, EGL_TRUE, EGL_NONE };
+		EGLImageKHR img = create(d, EGL_NO_CONTEXT, EGL_NATIVE_BUFFER_ANDROID,
+					 native(buffers[i]), properties);
+		CHECK(img);
+		GLuint texture, target;
+		glGenTextures(1, &texture);
+		glGenFramebuffers(1, &target);
+		glBindTexture(GL_TEXTURE_2D, texture);
+		bind(GL_TEXTURE_2D, img);
+		glBindFramebuffer(GL_FRAMEBUFFER, target);
+		glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
+		CHECK(glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
+		glReadPixels(0, 0, WIDTH, HEIGHT, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+		CHECK(glGetError() == GL_NO_ERROR && !mismatches(i, passes, pixels, 1));
+		glDeleteFramebuffers(1, &target);
+		glDeleteTextures(1, &texture);
+		CHECK(destroy(d, img));
+	}
+	free(pixels);
+	eglMakeCurrent(d, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+	eglDestroySurface(d, surface);
+	eglDestroyContext(d, ctx);
+	eglTerminate(d);
+	printf("AHB-EGL-PASS slots=%d checked=%d\n", SLOTS, SLOTS * WIDTH * HEIGHT);
 }
 
 /* Read only this foreground child's console. No stale marker in a log
@@ -162,11 +222,12 @@ int main(int argc, char **argv)
 	int status;
 	CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
 	CHECK(ok);
+	verify_egl(probe ? 0 : 3);
 	for (unsigned i = 0; i < SLOTS; i++) {
-		verify(i, probe ? 0 : 3);
+		verify_cpu(i, probe ? 0 : 3);
 		AHardwareBuffer_release(buffers[i]);
 	}
 	printf("AHB-%s-PASS slots=%d checked=%d\n", probe ? "PROBE" : "CROSS-KERNEL",
-	       SLOTS, SLOTS * SIDE * SIDE);
+	       SLOTS, SLOTS * WIDTH * HEIGHT);
 	return 0;
 }
