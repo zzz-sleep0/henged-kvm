@@ -141,6 +141,9 @@ jobs:
           grep -q 'OS lock is host debug state' arch/arm64/kernel/debug-monitors.c
           cmp ../abi/hosted-abi.h include/linux/hosted-abi.h
           cmp ../abi/hosted-memory.h include/linux/hosted-memory.h
+          cmp ../abi/hosted-gpu.h include/linux/hosted-gpu.h
+          cmp ../abi/kgsl-native.h include/linux/kgsl-native.h
+          cmp ../abi/kgsl-info.h include/linux/kgsl-info.h
           # Wave 1 (0029-hosted-emuel2-exec): execution-flow EL2 traps must be explicit emuel2_* calls.
           test -f arch/arm64/kernel/hosted-smccc.c
           grep -q 'emuel2_wfe' arch/arm64/include/asm/barrier.h

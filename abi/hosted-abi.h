@@ -89,7 +89,8 @@
 #define HOSTED_CALL_VIRTIO		40	/* op, slot, argument */
 #define HOSTED_CALL_IPI		41	/* target vCPU, ARM64 IPI number */
 #define HOSTED_CALL_GPU_MODEL		42
-#define HOSTED_CALL_LAST		43
+#define HOSTED_CALL_GPU			43	/* op, request GPA, page-list GPA */
+#define HOSTED_CALL_LAST		44
 #define HOSTED_MODEL_PROBE		0
 #define HOSTED_MODEL_START		1
 #define HOSTED_MODEL_BYTE		2
