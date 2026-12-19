@@ -21,9 +21,9 @@ use the following command.
 | `--gpu off` | Linux system DMA heap |
 | `--gpu kgsl` | System heap and `/dev/kgsl-3d0` |
 | `--gpu kgsl --dmabuf-fd N` | Both devices plus `/dev/hosted-dmabuf` for the supplied slots |
-| Add `--display-fd N` to the foreground pool launch | An additional DRM/KMS card named `hosted` |
+| Add `--display-fd N` to the foreground pool launch | The `hosted` DRM/KMS card manages the pool in place of the raw slot node |
 
-The proxy nodes are root-only. Processes with access to the standard
+The KGSL and raw slot nodes are root-only. Processes with access to the standard
 `/dev/dma_heap/system` node can allocate without an Android buffer owner.
 A launcher that owns Android buffers can also pass one inherited pixel fd per slot, in order. This option requires
 **foreground** `run`. The background launcher returns before the VM exits,
@@ -52,7 +52,7 @@ DMA-BUF attachments to the existing Guest memory path.
   bounds and a snapshot of reservation fences before boot. The limit is 16
   slots, 32 MiB per buffer, 128 MiB total, in multiples of 4 KiB. KGSL has
   its own active memory budget of 128 MiB, including repeated imports.
-* **Guest proxies.** The [Guest UAPI](../abi/hosted-dmabuf.h) supplies a
+* **Offscreen proxies.** The [Guest UAPI](../abi/hosted-dmabuf.h) supplies a
   slot count through `HBUF_COUNT`. `HBUF_GET_FD` accepts a zero-based index
   and zero flags. It returns a close-on-exec reference to the same local
   Linux DMA-BUF for the life of this boot. Reopening the pool, `dup` and
@@ -102,6 +102,20 @@ flip them with the same atomic KMS interfaces used on other DRM devices.
 The GEM object retains the original DMA-BUF and its Guest reservation
 object even after the importing handle is closed.
 
+[Patch 0051](../patches/0051-hosted-scanout-allocation.patch) puts the
+display pool behind a single allocation interface. In display mode the
+raw slot device is absent. An authenticated DRM client allocates a GEM
+handle using [DRM_IOCTL_HOSTED_CREATE](../abi/hosted-drm.h) or lets the
+[Guest GBM backend](../guest/gbm/) do this for standard scanout BOs and
+EGL window surfaces. Only the final DMA-BUF release makes that storage
+available for another allocation. A pending KMS flip retains the old
+framebuffer until retirement. Ordinary offscreen Guest allocations
+continue to use the existing DRI path.
+
+The test launcher passes `vkms.create_default_dev=0` in display mode so
+the Hosted card is the only KMS output. This is optional. Without the
+argument the Linux test driver may also provide a virtual card.
+
 The owner creates a connected `AF_UNIX` `SOCK_SEQPACKET` socket pair and
 queues an [HD_HELLO](../abi/hosted-display.h) before exec. Pass the VMM
 endpoint as `--display-fd N` with at least two `--dmabuf-fd` arguments.
@@ -127,9 +141,11 @@ with one pixel plane. File size alone cannot establish the layout.
 A nonblocking commit can overlap a draw to a free third buffer. If the
 producer runs out of free buffers it must wait. No slot order is assumed.
 The Guest polls completion in the commit worker. Each poll returns to
-the Guest, freeing the host exit path to serve other vCPUs. There is no
-fixed-rate hardware vblank source. Frame completion reflects both latch
-and retirement, so it can lag the physical present time. The VMM stops the
+the Guest, freeing the host exit path to serve other vCPUs. [Patch 0052](../patches/0052-hosted-vblank.patch)
+uses the DRM 60 Hz virtual vblank timer for wait requests, flip sequence
+numbers and timestamps. These are Guest times. If a tick elapsed while
+the commit waited for Android, the flip can complete on that tick.
+The timer alone cannot authorize buffer reuse. The VMM stops the
 VM on lost ownership, an invalid fence or an unconfirmed flip after four
 seconds. A reset has a separate two-second drain budget. On failure,
 discard the pool and allow Android to drop its references.
@@ -143,7 +159,8 @@ composition. The caller supplies a parent surface and controls placement.
 This is a cooperative interface. KMS clients must respect completion and
 preserve damage history per actual buffer. An existing writable GPU mapping
 cannot be revoked by a KMS event. The driver does not parse renderer
-command streams. The test producer explicitly selects pool buffers.
+command streams. Producers can choose any free buffer, including through
+the normal GBM window swapchain.
 Arbitrary GBM allocations on the Guest system heap cannot be scanned out
 by the Hosted card. The tests do not start a desktop compositor.
 

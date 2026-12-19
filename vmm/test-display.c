@@ -20,7 +20,7 @@
 #include "../abi/hosted-display.h"
 #include "../abi/hosted-gpu.h"
 
-static int failed;
+static int failed, interrupted;
 int __wrap_ioctl(int fd, unsigned long cmd, ...)
 {
 	va_list ap;
@@ -28,6 +28,11 @@ int __wrap_ioctl(int fd, unsigned long cmd, ...)
 	struct sync_file_info *info = va_arg(ap, struct sync_file_info *);
 	va_end(ap);
 	assert(cmd == SYNC_IOC_FILE_INFO && (fcntl(fd, F_GETFD) & FD_CLOEXEC));
+	if (interrupted) {
+		interrupted = 0;
+		errno = EINTR;
+		return -1;
+	}
 	struct pollfd p = { .fd = fd, .events = POLLIN };
 	info->status = failed ? -EIO : poll(&p, 1, 0);
 	return 0;
@@ -148,6 +153,8 @@ static void rotation(void)
 	reply(first, HD_RELEASE, -1); /* cannot cancel the queued fence */
 	assert(!ready(second) && display_held(d, c));
 	assert(!eventfd_write(sync, 1));
+	interrupted = 1;
+	assert(!ready(second) && !interrupted && display_held(d, c));
 	assert(ready(second) == 1 && !display_held(d, c));
 	struct hd_message third = flip(a, b);
 	reply(second, HD_RELEASE, -1);

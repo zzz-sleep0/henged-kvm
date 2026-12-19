@@ -146,8 +146,6 @@ void gpu_backend_free(struct gpu_backend *g)
 	if (!g)
 		return;
 	close_client(g);
-	if (g->buffers)
-		display_drain(g->buffers->display);
 	fprintf(stderr, "kgsl: imports=%llu peak_bytes=%llu submits=%llu retired=%llu waits=%llu\n",
 		(unsigned long long)g->imports, (unsigned long long)g->peak,
 		(unsigned long long)g->submits, (unsigned long long)g->retired,

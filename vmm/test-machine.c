@@ -10,6 +10,8 @@
 #include <unistd.h>
 #include "machine.h"
 #include "buffer.h"
+#include "display.h"
+#include "../abi/hosted-display.h"
 #include "../abi/hosted-gpu.h"
 #include "../abi/hosted-abi.h"
 #include <linux/virtio_blk.h>
@@ -28,8 +30,17 @@ static void test_buffer_frames(int disk, unsigned count)
 		struct hosted_io_header h;
 		struct hgpu_packet p;
 	} message;
-	int s[2], status;
+	int s[2], status, owner[2] = {-1, -1};
+	bool lost_display = count == 2;
 
+	if (lost_display) {
+		struct hd_message hello = { .type = HD_HELLO, .version = HD_VERSION,
+			.count = count, .width = 32, .height = 32, .pitch = 128 };
+		buffers.slots[1] = (struct host_buffer){ .fd = 52, .size = 4096 };
+		assert(!socketpair(AF_UNIX, SOCK_SEQPACKET, 0, owner));
+		assert(write(owner[0], &hello, sizeof(hello)) == sizeof(hello));
+		assert(!display_take(&buffers, owner[1]));
+	}
 	if (count)
 		assert(machine_run(-1, disk, 7, false, &buffers) < 0 && errno == EINVAL);
 	assert(!socketpair(AF_UNIX, SOCK_SEQPACKET, 0, s));
@@ -39,7 +50,12 @@ static void test_buffer_frames(int disk, unsigned count)
 		close(s[0]);
 		int null = open("/dev/null", O_RDONLY);
 		assert(null >= 0 && dup2(null, STDIN_FILENO) == STDIN_FILENO);
-		_exit(machine_run(s[1], disk, 7, true, &buffers) != 0);
+		if (lost_display)
+			close(owner[0]);
+		int rc = machine_run(s[1], disk, 7, true, &buffers);
+		if (lost_display)
+			_exit(rc != -1 || errno != ESHUTDOWN);
+		_exit(rc != 0);
 	}
 	close(s[1]);
 	assert(read(s[0], &h, sizeof(h)) == sizeof(h));
@@ -64,10 +80,26 @@ static void test_buffer_frames(int disk, unsigned count)
 		else if (!count)
 			assert(message.p.status == -ENODEV && !message.p.value && !message.p.count);
 		else {
-			assert(!message.p.status && message.p.count == 1 && message.p.size == 4096);
+			assert(!message.p.status && message.p.count == count && message.p.size == 4096);
+			assert(message.p.flags == (lost_display ? HGPU_HAS_DISPLAY : 0));
 			assert(message.p.value && message.p.value != token && message.p.value != 51);
 			token = message.p.value;
 		}
+	}
+	if (lost_display) {
+		/* Abort the Android connection before the first latch. A clean
+		 * end of the VM stream must not turn this into a successful run. */
+		struct hd_message frame;
+		message.h = (struct hosted_io_header){ HIO_VERSION, HIO_GPU_EXIT,
+			sizeof(message.p), 11, 0 };
+		message.p = (struct hgpu_packet){ .op = HGPU_DISPLAY_FLIP, .value = token };
+		assert(write(s[0], &message, sizeof(message)) == sizeof(message));
+		assert(read(s[0], &message, sizeof(message)) == sizeof(message));
+		assert(!message.p.status && message.p.value == 1);
+		assert(read(owner[0], &frame, sizeof(frame)) == sizeof(frame));
+		assert(frame.type == HD_PRESENT && frame.token == token && frame.serial == 1);
+		close(owner[0]);
+		display_close(buffers.display);
 	}
 	close(s[0]);
 	assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status));
@@ -116,6 +148,7 @@ int main(int argc, char **argv)
 	unsetenv("HOSTED_DNS");
 	test_buffer_frames(fileno(disk), 0);
 	test_buffer_frames(fileno(disk), 1);
+	test_buffer_frames(fileno(disk), 2);
 	pid = fork();
 	assert(pid >= 0);
 	if (!pid) {
@@ -152,6 +185,7 @@ int main(int argc, char **argv)
 	close(input[1]);
 	close(s[0]);
 	assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status));
+	puts("PASS foreground failure on lost display ownership at VM exit");
 	puts("PASS DMA-BUF opt-in, VirtIO coexistence and token rollover on the VM stream");
 	puts("PASS VMM framed run, VirtIO attach and configuration, binary TX/RX and EOF");
 	return 0;

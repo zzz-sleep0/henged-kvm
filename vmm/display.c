@@ -6,7 +6,6 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/sync_file.h>
-#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/ioctl.h>
@@ -63,7 +62,10 @@ static int receive(int sock, struct hd_message *msg, int *fd)
 	struct iovec iov = { msg, sizeof(*msg) };
 	struct msghdr h = { .msg_iov = &iov, .msg_iovlen = 1,
 		.msg_control = buf.bytes, .msg_controllen = sizeof(buf.bytes) };
-	ssize_t n = recvmsg(sock, &h, MSG_DONTWAIT | MSG_CMSG_CLOEXEC);
+	ssize_t n;
+	do {
+		n = recvmsg(sock, &h, MSG_DONTWAIT | MSG_CMSG_CLOEXEC);
+	} while (n < 0 && errno == EINTR);
 	*fd = -1;
 	if (n < 0)
 		return -errno;
@@ -146,7 +148,10 @@ static int present(struct display *d, uint64_t token)
 		return fail_display(d, -EPROTO);
 	struct hd_message msg = { .version = HD_VERSION, .type = HD_PRESENT,
 		.serial = d->front.serial + 1, .token = token };
-	ssize_t n = send(d->fd, &msg, sizeof(msg), MSG_DONTWAIT | MSG_NOSIGNAL);
+	ssize_t n;
+	do {
+		n = send(d->fd, &msg, sizeof(msg), MSG_DONTWAIT | MSG_NOSIGNAL);
+	} while (n < 0 && errno == EINTR);
 	if (n != sizeof(msg))
 		return fail_display(d, n < 0 ? -errno : -EIO);
 	d->previous = d->front;
@@ -170,7 +175,7 @@ static int collect(struct display *d)
 		struct signal *s = NULL;
 		int fd;
 		int rc = receive(d->fd, &m, &fd);
-		if (rc == -EAGAIN || rc == -EINTR)
+		if (rc == -EAGAIN)
 			break;
 		if (rc)
 			return rc;
@@ -208,7 +213,8 @@ static int signaled(struct signal *s)
 		return 1;
 	struct sync_file_info info = {0};
 	if (ioctl(s->fd, SYNC_IOC_FILE_INFO, &info))
-		return -errno;
+		/* Keep the descriptor pending and retry on the next poll. */
+		return errno == EINTR ? 0 : -errno;
 	if (info.status < 0)
 		return -EIO;
 	if (!info.status)

@@ -16,6 +16,7 @@ The Guest shuts down after each check. No installed rootfs is used.
 | KGSL only | Freedreno and Zink each create one linear GBM buffer and five direct heap allocations. Each set passes GBM re-export, EGL drawing, a VKMS modeset and five atomic flips. A second DRM client gets the actual active FB, exports it through PRIME and checks inode identity and every pixel. |
 | KGSL with six Android slots | A reset with a live import and a deliberate close test reclaim BOs. Both drivers render into the same six buffers. The Android owner verifies the original AHBs through EGL and CPU locks after VMM exit. |
 | Hosted KMS with three Android slots | The producer submits twelve frames in two rotation directions. Android holds each old frame for 80 ms and checks all its pixels again before returning an EGL native fence. The Guest checks the output fence, flip event, framebuffer identity and the ability to finish a draw on a free third buffer. |
+| Standard EGL window | Mesa picks the buffers. The Guest swaps 60 times, waits for 59 page-flip events with increasing DRM sequences and timestamps, then blanks the display. Android checks four color samples per frame. |
 | Optional SurfaceFlinger | The same Guest submits to a short-lived 320×180 Android layer. Native presentation and buffer-release callbacks return the actual fences. This run makes no pixel readback. |
 
 Each six-slot batch covers 5,529,600 pixels at 1280×720. Three fixed framebuffer
@@ -32,18 +33,22 @@ measure parallel execution of GPU commands.
 An Android proxy must reject direct VKMS attachment and Guest CPU mapping.
 The test also checks invalid descriptors and flags, failed copyout rollback,
 `dup`, `SCM_RIGHTS`, post-close references and reset. A proxy has no fake
-Guest physical pages. Streaming frames to a window and running KWin are
-outside this test.
+Guest physical pages. Display runs use GBM ABI v1 to allocate scanout
+BOs on the Hosted DRM card. A separate lifetime test holds a PRIME fd,
+then a framebuffer, across GEM handle closure. Neither may be reused until
+released. These are DRM and EGL tests. They do not launch a desktop
+compositor.
 
 ## Build on ARM64 Linux
 
 Use a glibc system with a C compiler, pkg-config, libdrm, EGL, GLES and GBM
 development headers, binutils and squashfs-tools. Use a signed or otherwise
 verified matching `hosted-machine-<KMI>` CI archive from this branch. The
-Guest kernel comes from CI. These commands build only test programs and
-the disposable disk.
+Guest kernel comes from CI. These commands build the [GBM backend](../../../guest/gbm/),
+test programs and the disposable disk.
 
 ```sh
+make -C guest/gbm check
 make -C tests/gpu dmabuf-test
 aarch64-linux-android35-clang -std=gnu11 -O2 -Wall -Wextra -Werror \
   tests/gpu/dmabuf/android.c -landroid -ldl -lEGL -lGLESv2 -o owner
@@ -52,7 +57,7 @@ HBUF_RUNTIME_LIBDIR=/path/to/runtime/usr/lib \
     /path/to/libvulkan_freedreno.so ./hbuf-disk
 ```
 
-Put the Android NDK toolchain on PATH for the second command. Use a KGSL
+Put the Android NDK toolchain on PATH for the Android owner build. Use a KGSL
 Mesa build with GBM, Freedreno, Zink and external-memory support. Supply
 the matching runtime directory containing the dynamic linker, libc, Vulkan
 loader and dependencies. Debian-based layouts commonly use
@@ -90,9 +95,14 @@ umask 077
 mkdir -m 700 hbuf-test hbuf-test/machine
 cp machine/hosted machine/input machine/kernel machine/hosted_guest.ko owner hbuf-test/machine/
 cp tests/gpu/dmabuf/check-android.sh hbuf-disk/rootfs.squashfs hbuf-test/
+# Set WITH_SURFACE=1 only for the optional visible check.
+if [ "${WITH_SURFACE:-0}" = 1 ]; then
+    cp HostedSurface.dex libhosted_surface.so hbuf-test/machine/
+    chmod 400 hbuf-test/machine/HostedSurface.dex hbuf-test/machine/libhosted_surface.so
+fi
 cd hbuf-test
 chmod 700 machine/hosted machine/owner
-(cd machine && sha256sum hosted input kernel hosted_guest.ko owner > SHA256SUMS)
+(cd machine && sha256sum * > ../manifest && mv ../manifest SHA256SUMS)
 sha256sum machine/SHA256SUMS check-android.sh rootfs.squashfs > SHA256SUMS
 tar -cf ../hbuf-test.tar machine check-android.sh rootfs.squashfs SHA256SUMS
 sha256sum ../hbuf-test.tar
@@ -114,7 +124,7 @@ restores it on normal exit or test failure. Check for `RESTORED original KO`
 in that case. It never forces unload of a busy module. A host crash or
 power loss would interrupt cleanup.
 
-Inspect `machine/{off,kgsl,pool,display}.console`, their matching `.log` files and
+Inspect `machine/{off,kgsl,pool,display,window}.console`, their matching `.log` files and
 `machine/pool.gpu.log`. Require the final PASS marker, equal nonzero
 submission and retirement counts, balanced import and release counts and
 no new GPU fault. The optional run also writes `machine/surface.console`

@@ -15,6 +15,7 @@
 #include "../abi/hosted-io.h"
 #include "machine.h"
 #include "gpu.h"
+#include "display.h"
 #include "buffer.h"
 #include "image.h"
 #include "net.h"
@@ -223,6 +224,12 @@ int machine_run(int fd, int disk, unsigned long long sequence, bool kgsl,
 	rc = run(&bus, gpu, fd, disk, sequence, buffers && buffers->count);
 	saved = errno;
 	gpu_backend_free(gpu);
+	/* A stopped vCPU does not prove that the consumer has let go of the
+	 * final framebuffer. Propagate lost ownership to the foreground owner. */
+	if (buffers && display_drain(buffers->display) && !rc) {
+		saved = ESHUTDOWN;
+		rc = -1;
+	}
 	if (bus.writable && fdatasync(disk)) {
 		saved = errno;
 		rc = -1;
