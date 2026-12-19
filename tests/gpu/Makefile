@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 CC ?= cc
 CFLAGS ?= -O2
+DRM_CFLAGS ?= $(shell pkg-config --cflags libdrm)
 WARN := -std=gnu11 -Wall -Wextra -Werror
 .PHONY: all clean
 all: compute vector.spv draw session info dmabuf-test
@@ -12,7 +13,7 @@ vector.spv: vector.comp
 draw: draw.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) $< $(LDFLAGS) -lEGL -lGLESv2 -o $@
 dmabuf-test: dmabuf/guest.c dmabuf/pattern.h ../../abi/hosted-dmabuf.h ../../abi/kgsl-native.h
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) $< $(LDFLAGS) -lEGL -lGLESv2 -lgbm -o $@
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) $(DRM_CFLAGS) $< $(LDFLAGS) -lEGL -lGLESv2 -lgbm -ldrm -o $@
 session: session.c ../../abi/hosted-gpu.h ../../abi/kgsl-native.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) $< $(LDFLAGS) -o $@
 info: ../test-kgsl-info.c ../../abi/kgsl-info.h

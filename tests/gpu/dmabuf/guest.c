@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* Guest-only test. Use the same dma-buf import path as Mesa. No host
- * native handle, ioctl pointer, CPU mapping or GPU command stream here. */
+/* Guest-only test. Exercise GBM, EGL, DMA-BUF and DRM. Only buffers
+ * allocated in this kernel permit Guest CPU access and VKMS scanout. */
 #define _GNU_SOURCE
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
@@ -9,7 +9,10 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <gbm.h>
+#include <xf86drm.h>
+#include <xf86drmMode.h>
 #include <linux/dma-buf.h>
+#include <linux/dma-heap.h>
 #include <linux/sync_file.h>
 #include <poll.h>
 #include <stdint.h>
@@ -194,8 +197,178 @@ static int plane(struct gbm_device *device, struct gbm_bo **bo, int fd)
 	return re;
 }
 
+/* Exercise the allocator a compositor uses as well as direct heap ioctls.
+ * Only the exported DMA-BUF survives the original GBM object's lifetime. */
+static int create_plane(struct gbm_device *device)
+{
+	const uint64_t linear = 0;
+	struct gbm_bo *bo = gbm_bo_create_with_modifiers2(device, WIDTH, HEIGHT,
+			GBM_FORMAT_ARGB8888, &linear, 1, GBM_BO_USE_RENDERING | GBM_BO_USE_SCANOUT);
+	struct stat st;
+
+	CHECK(bo && gbm_bo_get_stride(bo) == STRIDE && gbm_bo_get_plane_count(bo) == 1);
+	CHECK(gbm_bo_get_modifier(bo) == linear && !gbm_bo_get_offset(bo, 0));
+	int fd = gbm_bo_get_fd_for_plane(bo, 0);
+	CHECK(fd >= 0 && !fstat(fd, &st) && st.st_size >= BYTES);
+	gbm_bo_destroy(bo);
+	return fd;
+}
+
+static int allocate(void)
+{
+	int heap = open("/dev/dma_heap/system", O_RDONLY | O_CLOEXEC);
+	struct dma_heap_allocation_data req = { .len = BYTES, .fd_flags = O_RDWR | O_CLOEXEC };
+
+	CHECK(heap >= 0 && !ioctl(heap, DMA_HEAP_IOCTL_ALLOC, &req));
+	close(heap);
+	CHECK(fcntl(req.fd, F_GETFD) == FD_CLOEXEC);
+	return req.fd;
+}
+
+/* Only the Guest allocator permits CPU access. No CPU fallback exists
+ * for a Hosted proxy. */
+static void access_local(int fd, unsigned i, int write, unsigned bands)
+{
+	struct dma_buf_sync sync = { .flags = write ? DMA_BUF_SYNC_WRITE : DMA_BUF_SYNC_READ };
+	void *p = mmap(NULL, BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+
+	CHECK(p != MAP_FAILED && !ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync));
+	if (write)
+		seed(i, p);
+	else
+		CHECK(!mismatches(i, bands, p, 0));
+	sync.flags |= DMA_BUF_SYNC_END;
+	CHECK(!ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync));
+	CHECK(!munmap(p, BYTES));
+}
+
+/* Consume the active primary framebuffer on a separate DRM file. Do not
+ * request a host address, a dumb map, or any pixels via Hosted messages. */
+static void active_frame(int reader, uint32_t crtc, uint32_t id, int fd,
+			 unsigned i, unsigned bands)
+{
+	drmModeCrtc *active = drmModeGetCrtc(reader, crtc);
+	struct stat a, b;
+	int out;
+
+	CHECK(active && active->buffer_id == id);
+	drmModeFB2 *fb = drmModeGetFB2(reader, active->buffer_id);
+	CHECK(fb && fb->handles[0] && fb->pixel_format == GBM_FORMAT_ARGB8888);
+	CHECK(fb->width == WIDTH && fb->height == HEIGHT && fb->pitches[0] == STRIDE);
+	CHECK(!fb->offsets[0] && !fb->handles[1]);
+	CHECK(!drmPrimeHandleToFD(reader, fb->handles[0], DRM_RDWR | DRM_CLOEXEC, &out));
+	CHECK(!drmCloseBufferHandle(reader, fb->handles[0]));
+	drmModeFreeFB2(fb);
+	drmModeFreeCrtc(active);
+	CHECK(!fstat(fd, &a) && !fstat(out, &b) && a.st_dev == b.st_dev && a.st_ino == b.st_ino);
+	access_local(out, i, 0, bands);
+	close(out);
+}
+
+static uint32_t active_plane(int fd, uint32_t crtc, uint32_t fb)
+{
+	drmModePlaneRes *planes = drmModeGetPlaneResources(fd);
+	uint32_t id = 0;
+	CHECK(planes);
+	for (unsigned i = 0; i < planes->count_planes && !id; i++) {
+		drmModePlane *p = drmModeGetPlane(fd, planes->planes[i]);
+		CHECK(p);
+		if (p->crtc_id == crtc && p->fb_id == fb)
+			id = p->plane_id;
+		drmModeFreePlane(p);
+	}
+	drmModeFreePlaneResources(planes);
+	CHECK(id);
+	return id;
+}
+
+static uint32_t property(int fd, uint32_t id, uint32_t type, const char *name)
+{
+	drmModeObjectProperties *props = drmModeObjectGetProperties(fd, id, type);
+	uint32_t prop_id = 0;
+	CHECK(props);
+	for (unsigned i = 0; i < props->count_props && !prop_id; i++) {
+		drmModePropertyRes *p = drmModeGetProperty(fd, props->props[i]);
+		CHECK(p);
+		if (!strcmp(p->name, name))
+			prop_id = p->prop_id;
+		drmModeFreeProperty(p);
+	}
+	drmModeFreeObjectProperties(props);
+	CHECK(prop_id);
+	return prop_id;
+}
+
+static void scanout(int master, const int *fds, int zink, int ready)
+{
+	drmVersion *version = drmGetVersion(master);
+	CHECK(version && !strcmp(version->name, "vkms"));
+	drmFreeVersion(version);
+	CHECK(!drmSetClientCap(master, DRM_CLIENT_CAP_ATOMIC, 1));
+	int reader = open("/dev/dri/card0", O_RDWR | O_CLOEXEC);
+	CHECK(reader >= 0);
+	drmModeRes *res = drmModeGetResources(master);
+	CHECK(res && res->count_crtcs && res->count_connectors);
+	uint32_t crtc = res->crtcs[0], fbs[SLOTS];
+	drmModeConnector *conn = drmModeGetConnector(master, res->connectors[0]);
+	CHECK(conn && conn->connection == DRM_MODE_CONNECTED);
+	drmModeModeInfo *mode = NULL;
+	for (int i = 0; i < conn->count_modes; i++)
+		if (conn->modes[i].hdisplay == WIDTH && conn->modes[i].vdisplay == HEIGHT) {
+			mode = &conn->modes[i];
+			break;
+		}
+	CHECK(mode);
+	uint32_t plane_id = 0, fb_id = 0, in_fence = 0;
+	uint32_t out_fence = property(master, crtc, DRM_MODE_OBJECT_CRTC, "OUT_FENCE_PTR");
+	for (unsigned n = 0; n < SLOTS; n++) {
+		unsigned i = order[1][n];
+		uint32_t handles[4] = {0}, pitches[4] = {STRIDE}, offsets[4] = {0};
+		CHECK(!drmPrimeFDToHandle(master, fds[i], &handles[0]));
+		CHECK(!drmModeAddFB2(master, WIDTH, HEIGHT, GBM_FORMAT_ARGB8888,
+				    handles, pitches, offsets, &fbs[i], 0));
+		CHECK(!drmCloseBufferHandle(master, handles[0]));
+		if (!n) {
+			CHECK(!drmModeSetCrtc(master, crtc, fbs[i], 0, 0, &conn->connector_id, 1, mode));
+			plane_id = active_plane(master, crtc, fbs[i]);
+			fb_id = property(master, plane_id, DRM_MODE_OBJECT_PLANE, "FB_ID");
+			in_fence = property(master, plane_id, DRM_MODE_OBJECT_PLANE, "IN_FENCE_FD");
+		} else {
+			/* One EGL fence covers the entire batch. Each atomic flip
+			 * must return a separate DRM completion and matching event. */
+			struct pollfd p = { .fd = master, .events = POLLIN };
+			struct drm_event_vblank event;
+			int fence = -1;
+			drmModeAtomicReq *req = drmModeAtomicAlloc();
+			CHECK(req && drmModeAtomicAddProperty(req, plane_id, fb_id, fbs[i]) >= 0);
+			CHECK(drmModeAtomicAddProperty(req, plane_id, in_fence, ready) >= 0);
+			CHECK(drmModeAtomicAddProperty(req, crtc, out_fence, (uintptr_t)&fence) >= 0);
+			CHECK(!drmModeAtomicCommit(master, req, DRM_MODE_ATOMIC_NONBLOCK |
+						  DRM_MODE_PAGE_FLIP_EVENT, (void *)(uintptr_t)(i + 1)));
+			drmModeAtomicFree(req);
+			completed(fence);
+			CHECK(poll(&p, 1, 3000) == 1 && (p.revents & POLLIN));
+			CHECK(read(master, &event, sizeof(event)) == sizeof(event));
+			CHECK(event.base.type == DRM_EVENT_FLIP_COMPLETE && event.user_data == i + 1);
+		}
+		active_frame(reader, crtc, fbs[i], fds[i], i, zink ? 4 : 3);
+	}
+	CHECK(!drmModeSetCrtc(master, crtc, 0, 0, 0, NULL, 0, NULL));
+	for (unsigned i = 0; i < SLOTS; i++)
+		CHECK(!drmModeRmFB(master, fbs[i]));
+	drmModeFreeConnector(conn);
+	drmModeFreeResources(res);
+	close(reader);
+	printf("HBUF-PRIME-PASS engine=%s slots=%d gbm-create=1 atomic=%d fences=ok identity=preserved\n",
+	       zink ? "zink" : "fd", SLOTS, SLOTS - 1);
+}
+
 static void render(int pool, int zink)
 {
+	int local[SLOTS];
+	/* Reserve a separate DRM master before GBM opens its own handle table. */
+	int master = pool < 0 ? open("/dev/dri/card0", O_RDWR | O_CLOEXEC) : -1;
+	CHECK(pool >= 0 || master >= 0);
 	int card = open("/dev/dri/card0", O_RDWR | O_CLOEXEC);
 	CHECK(card >= 0);
 	struct gbm_device *device = gbm_create_device(card);
@@ -222,7 +395,20 @@ static void render(int pool, int zink)
 	glGenTextures(TARGETS, tex);
 	glGenFramebuffers(TARGETS, fb);
 	for (unsigned i = 0; i < SLOTS; i++) {
-		int fd = plane(device, &bo[i], slot(pool, i));
+		int fd;
+
+		if (pool >= 0) {
+			uint32_t handle;
+			fd = slot(pool, i);
+			/* Android slots have no page list in this kernel. */
+			CHECK(drmPrimeFDToHandle(card, fd, &handle) < 0 && errno == EOPNOTSUPP);
+		} else {
+			local[i] = i ? allocate() : create_plane(device);
+			access_local(local[i], i, 1, 0);
+			fd = dup(local[i]);
+			CHECK(fd >= 0);
+		}
+		fd = plane(device, &bo[i], fd);
 		EGLint props[] = { EGL_WIDTH, WIDTH, EGL_HEIGHT, HEIGHT,
 			EGL_IMAGE_PRESERVED_KHR, EGL_TRUE,
 			EGL_LINUX_DRM_FOURCC_EXT, GBM_FORMAT_ARGB8888,
@@ -236,6 +422,9 @@ static void render(int pool, int zink)
 		CHECK(image[i]);
 		close(fd);
 	}
+	if (pool >= 0)
+		printf("HBUF-PRIME-PASS engine=%s slots=%d proxy-attach=rejected\n",
+		       zink ? "zink" : "fd", SLOTS);
 	printf("HBUF-GBM-PASS engine=%s slots=%d identity=preserved\n", zink ? "zink" : "fd", SLOTS);
 	GLuint vs = shader(GL_VERTEX_SHADER, "#version 300 es\nvoid main(){gl_Position="
 		"vec4(gl_VertexID==1?3.:-1.,gl_VertexID==2?3.:-1.,0.,1.);}");
@@ -284,7 +473,16 @@ static void render(int pool, int zink)
 	glFlush();
 	int ready = dup_fence(d, output);
 	CHECK(destroy_sync(d, output));
-	completed(ready);
+	completed(dup(ready));
+	if (pool < 0) {
+		scanout(master, local, zink, ready);
+		close(master);
+		for (unsigned i = 0; i < SLOTS; i++)
+			close(local[i]);
+		printf("HBUF-LOCAL-PASS engine=%s slots=%d checked=%d\n", zink ? "zink" : "fd",
+		       SLOTS, SLOTS * WIDTH * HEIGHT);
+	}
+	close(ready);
 	glFinish();
 	CHECK(glGetError() == GL_NO_ERROR);
 	glDeleteFramebuffers(TARGETS, fb);
@@ -308,8 +506,21 @@ static void render(int pool, int zink)
 int main(int argc, char **argv)
 {
 	setbuf(stdout, NULL);
+	CHECK(argc == 2);
+	if (!strcmp(argv[1], "heap")) {
+		int fd = allocate();
+		access_local(fd, 0, 1, 0);
+		access_local(fd, 0, 0, 0);
+		close(fd);
+		puts("HBUF-HEAP-PASS system mmap sync");
+		return 0;
+	}
+	if (!strcmp(argv[1], "local-fd") || !strcmp(argv[1], "local-zink")) {
+		render(-1, !strcmp(argv[1], "local-zink"));
+		return 0;
+	}
 	int pool = open(HBUF_DEVICE, O_RDONLY | O_CLOEXEC);
-	CHECK(pool >= 0 && ioctl(pool, HBUF_COUNT) == SLOTS && argc == 2);
+	CHECK(pool >= 0 && ioctl(pool, HBUF_COUNT) == SLOTS);
 	if (!strcmp(argv[1], "lifetime"))
 		lifetime(pool);
 	else {

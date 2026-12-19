@@ -24,6 +24,8 @@ required = {
     # Hosted DMA-BUF proxies and native completion fences live in the Guest.
     "CONFIG_DMA_SHARED_BUFFER": "y",
     "CONFIG_SYNC_FILE": "y",
+    "CONFIG_DRM": "y",
+    "CONFIG_DRM_VKMS": "y",
     "CONFIG_DMABUF_HEAPS": "y",
     "CONFIG_DMABUF_HEAPS_SYSTEM": "y",
     "CONFIG_VIRTIO_HOSTED": "y",

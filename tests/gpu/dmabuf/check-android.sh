@@ -41,8 +41,12 @@ if [ -d "$ko" ]; then
 	./hosted status | grep -qw vm=empty || fail "VM in use"
 	[ "$(cat "$ko/refcnt")" = 0 ] || fail "KO has references"
 fi
-./owner probe >preflight.log
-grep -q '^AHB-PROBE-PASS' preflight.log || fail "AHB preflight"
+if ! ./owner probe >preflight.log 2>&1 ||
+   ! grep -q '^--dmabuf-fd requires foreground run with --gpu kgsl$' preflight.log ||
+   ! grep -q '^AHB-PROBE-PASS' preflight.log; then
+	tail -16 preflight.log
+	fail "AHB preflight"
+fi
 trap finish EXIT
 trap 'exit 130' INT TERM HUP
 if [ -d "$ko" ]; then
@@ -56,6 +60,13 @@ for i in $(seq 1 60); do
 	sleep 0.1
 done
 [ -c /dev/hkvm ] || fail "missing hkvm device"
+check_retired() {
+	awk '/^kgsl: imports=/ {
+		split($4, s, "=")
+		split($5, r, "=")
+		ok = s[2] > 0 && s[2] == r[2]
+	} END {exit !ok}' "$1.log" || fail "$1 GPU retirement"
+}
 test_run() {
 	label=$1
 	shift
@@ -65,37 +76,55 @@ test_run() {
 		tail -16 "$label.log" | cut -c1-180
 		fail "$label failed"
 	fi
+	check_gpu
+	if grep -Ei 'DEVICE_LOST|submit failed|GPU fault|HBUF fail|Kernel panic|Oops:|no dma-heap|VK_KHR_external_memory_fd would be unavailable' "$label.console"; then
+		tail -20 "$label.console" | cut -c1-180
+		fail "$label driver or Guest failure"
+	fi
+	if [ "$label" != off ]; then check_retired "$label"; fi
 	grep -E '^(HBUF|AHB-CROSS|AHB-EGL|AHB Android)' "$label.console" || true
-	grep -E '^(dmabuf:|kgsl: imports=)' "$label.log" || true
+	grep -E '^(dmabuf:|guest-dmabuf:|kgsl: imports=)' "$label.log" || true
 	if ! ./hosted status | grep -qw vm=empty; then
 		./hosted release
 		./hosted status | grep -qw vm=empty || fail "VM still held"
+	fi
+}
+since=$(set -o pipefail; dmesg | awk -F'[][]' '$2 ~ /^[ 0-9]+[.][0-9]+$/ {stamp=$2} END {print stamp}')
+[ -n "$since" ] || fail "no monotonic kernel timestamps"
+# Android's KGSL may report a command processor error even when the driver
+# returned a valid fence and the pixels matched. Retain only GPU diagnostics.
+check_gpu() {
+	(
+		set -o pipefail
+		dmesg | awk -F'[][]' -v since="$since" '
+			($2 + 0) > (since + 0) && tolower($0) ~ /kgsl|adreno|gpu fault|gmu fault/ {print}
+		' >pool.gpu.log
+	) || fail "cannot check host GPU diagnostics"
+	if grep -Ei 'bus error|fault|timeout|hang detected|device lost' pool.gpu.log; then
+		fail "host GPU diagnostic during test"
 	fi
 }
 for mode in off kgsl; do
 	test_run "$mode" ./hosted run --firmware input --disk ../rootfs.squashfs \
 		--initrd none --memory 1024 --cpus 8 --gpu "$mode"
 done
-grep -q '^HBUF OFF' off.console && grep -q '^HBUF KGSL-ONLY' kgsl.console || fail "opt-in"
-# Android's KGSL may report a command processor error even when the driver
-# returned a valid fence and the pixels matched. Retain only GPU diagnostics.
-since=$(cut -d' ' -f1 /proc/uptime)
+grep -q '^HBUF-HEAP-PASS' off.console && grep -q '^HBUF OFF' off.console &&
+	grep -q '^HBUF KGSL-ONLY' kgsl.console &&
+	grep -q '^HBUF-PRIME-PASS engine=fd slots=6 gbm-create=1 atomic=5 fences=ok identity=preserved' kgsl.console &&
+	grep -q '^HBUF-PRIME-PASS engine=zink slots=6 gbm-create=1 atomic=5 fences=ok identity=preserved' kgsl.console &&
+	grep -q '^HBUF-LOCAL-PASS engine=fd slots=6 checked=5529600' kgsl.console &&
+	grep -q '^HBUF-LOCAL-PASS engine=zink slots=6 checked=5529600' kgsl.console &&
+	awk '/^guest-dmabuf: / {
+		split($2, i, "=")
+		split($3, r, "=")
+		ok = i[2] >= 12 && i[2] == r[2]
+	} END {exit !ok}' kgsl.log || fail "Guest system heap or opt-in"
 test_run pool ./owner reset
-(
-	set -o pipefail
-	dmesg | awk -F'[][]' -v since="$since" '
-		($2 + 0) >= (since + 0) && tolower($0) ~ /kgsl|adreno|gpu fault|gmu fault/ {print}
-	' >pool.gpu.log
-) || fail "cannot check host GPU diagnostics"
-if grep -Ei 'bus error|fault|timeout|hang detected|device lost' pool.gpu.log; then
-	fail "host GPU diagnostic during test"
-fi
-if grep -Eq 'DEVICE_LOST|submit failed|GPU fault|HBUF fail|Kernel panic|Oops:' pool.console; then
-	fail "driver or Guest failure"
-fi
 [ "$(grep -c '^HBUF-LIFETIME-PASS' pool.console)" = 1 ] &&
 	grep -q '^kgsl: session=1 reclaimed_contexts=0 reclaimed_bos=1$' pool.log &&
 	grep -q '^kgsl: session=2 reclaimed_contexts=0 reclaimed_bos=1$' pool.log &&
+	grep -q '^HBUF-PRIME-PASS engine=fd slots=6 proxy-attach=rejected' pool.console &&
+	grep -q '^HBUF-PRIME-PASS engine=zink slots=6 proxy-attach=rejected' pool.console &&
 	grep -q '^HBUF-GBM-PASS engine=fd slots=6 identity=preserved' pool.console &&
 	grep -q '^HBUF-GBM-PASS engine=zink slots=6 identity=preserved' pool.console &&
 	grep -q '^HBUF-DRAW-COMPLETE engine=fd ' pool.console &&
@@ -103,14 +132,9 @@ fi
 	grep -q '^HBUF COMPLETE' pool.console &&
 	grep -q '^AHB-EGL-PASS slots=6 checked=5529600' pool.console &&
 	grep -q '^AHB-CROSS-KERNEL-PASS slots=6 checked=5529600' pool.console &&
-	awk '/^kgsl: imports=/ {
-		split($4, s, "=")
-		split($5, r, "=")
-		retired = s[2] > 0 && s[2] == r[2]
-	}
-	/^dmabuf: slots=6 / {
+	awk '/^dmabuf: slots=6 / {
 		split($3, i, "=")
 		split($4, r, "=")
 		ok = i[2] >= 18 && i[2] == r[2] && $5 == "boots=2"
-	} END {exit !(ok && retired)}' pool.log || fail "incomplete DMA-BUF run"
+	} END {exit !ok}' pool.log || fail "incomplete DMA-BUF run"
 echo "PASS Guest DMA-BUF and Android pixel verification"

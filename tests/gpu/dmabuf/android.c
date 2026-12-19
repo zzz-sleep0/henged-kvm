@@ -8,6 +8,7 @@
 #include <EGL/eglext.h>
 #include <GLES2/gl2.h>
 #include <GLES2/gl2ext.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
@@ -20,7 +21,7 @@
 #include "pattern.h"
 
 struct native_handle_layout { int version, nfds, nints, data[]; };
-extern const struct native_handle_layout *AHardwareBuffer_getNativeHandle(const AHardwareBuffer *);
+static const struct native_handle_layout *(*handle)(const AHardwareBuffer *);
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "AHB fail line %d %s errno=%d\n", \
 	__LINE__, #x, errno); exit(1); } } while (0)
@@ -39,7 +40,7 @@ static void prepare(unsigned i)
 	};
 	CHECK(!AHardwareBuffer_allocate(&cfg, &buffers[i]));
 	AHardwareBuffer_describe(buffers[i], &cfg);
-	const struct native_handle_layout *h = AHardwareBuffer_getNativeHandle(buffers[i]);
+	const struct native_handle_layout *h = handle(buffers[i]);
 	CHECK(h && h->nfds == 2 && cfg.stride * 4 == STRIDE && cfg.format == 5);
 	struct stat st;
 	CHECK(!fstat(h->data[0], &st) && st.st_size == BYTES);
@@ -49,53 +50,22 @@ static void prepare(unsigned i)
 	       cfg.stride * 4, (unsigned long long)st.st_ino);
 	void *base;
 	CHECK(!AHardwareBuffer_lock(buffers[i], AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN, -1, NULL, &base));
-	unsigned char *p = base;
-	for (unsigned n = 0; n < WIDTH * HEIGHT; n++, p += 4) {
-		p[0] = 207;
-		p[1] = 140 + i;
-		p[2] = 7;
-		p[3] = 255;
-	}
+	seed(i, base);
 	CHECK(!AHardwareBuffer_unlock(buffers[i], NULL));
 }
 
-static unsigned mismatches(unsigned i, unsigned passes, const unsigned char *p, int rgba)
-{
-	unsigned errors = 0;
-	for (unsigned n = 0; n < WIDTH * HEIGHT; n++, p += 4) {
-		unsigned band = (n % WIDTH) / (WIDTH / 4);
-		unsigned r = 7, g = 140 + i, b = 207;
-		if (band < passes) {
-			unsigned j = 0;
-			while (j < SLOTS && order[band][j] != i)
-				j++;
-			CHECK(j < SLOTS);
-			r = 32 + j;
-			g = 80 + i;
-			b = 112 + band;
-		}
-		if (p[rgba ? 0 : 2] != r || p[1] != g || p[rgba ? 2 : 0] != b || p[3] != 255) {
-			if (!errors)
-				fprintf(stderr, "AHB mismatch slot=%u x=%u y=%u RGBA=%u,%u,%u,%u expected=%u,%u,%u,255\n",
-					i, n % WIDTH, n / WIDTH, p[rgba ? 0 : 2], p[1], p[rgba ? 2 : 0], p[3], r, g, b);
-			errors++;
-		}
-	}
-	return errors;
-}
-
-static void verify_cpu(unsigned i, unsigned passes)
+static void verify_cpu(unsigned i, unsigned bands)
 {
 	void *base;
 	CHECK(!AHardwareBuffer_lock(buffers[i], AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN, -1, NULL, &base));
-	unsigned errors = mismatches(i, passes, base, 0);
+	unsigned errors = mismatches(i, bands, base, 0);
 	CHECK(!AHardwareBuffer_unlock(buffers[i], NULL));
 	CHECK(!errors);
 }
 
 /* The Android GPU imports the retained AHB native handles directly. Both
  * readbacks are test oracles. Neither is a transport for Guest pixels. */
-static void verify_egl(unsigned passes)
+static void verify_egl(unsigned bands)
 {
 	EGLDisplay d = eglGetDisplay(EGL_DEFAULT_DISPLAY);
 	EGLint attrs[] = { EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE,
@@ -131,7 +101,7 @@ static void verify_egl(unsigned passes)
 		glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
 		CHECK(glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
 		glReadPixels(0, 0, WIDTH, HEIGHT, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
-		CHECK(glGetError() == GL_NO_ERROR && !mismatches(i, passes, pixels, 1));
+		CHECK(glGetError() == GL_NO_ERROR && !mismatches(i, bands, pixels, 1));
 		glDeleteFramebuffers(1, &target);
 		glDeleteTextures(1, &texture);
 		CHECK(destroy(d, img));
@@ -178,6 +148,9 @@ int main(int argc, char **argv)
 {
 	setbuf(stdout, NULL);
 	CHECK(argc == 2);
+	/* This vendor handle layout is only used for the Adreno fixture. */
+	handle = (void *)dlsym(RTLD_DEFAULT, "AHardwareBuffer_getNativeHandle");
+	CHECK(handle);
 	int probe = !strcmp(argv[1], "probe"), reset = !strcmp(argv[1], "reset");
 	int out[2] = {-1, -1};
 	CHECK(probe || reset || !strcmp(argv[1], "run"));
@@ -193,7 +166,11 @@ int main(int argc, char **argv)
 		args[n++] = names[i];
 	}
 	if (probe) {
-		args[n++] = "--help";
+		/* Validate real inherited fds, then require rejection of a
+		 * detached launch. The dummy device independently prevents RUN. */
+		args[n++] = "--device";
+		args[n++] = "/dev/null";
+		args[n++] = "start-loaded";
 	} else {
 		char *run[] = {"run", "--firmware", "input", "--disk", "../rootfs.squashfs",
 			"--initrd", "none", "--memory", "1024", "--cpus", "8"};
@@ -220,11 +197,11 @@ int main(int argc, char **argv)
 		ok = reset_once(out[0]);
 	}
 	int status;
-	CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == (probe ? EXIT_FAILURE : 0));
 	CHECK(ok);
-	verify_egl(probe ? 0 : 3);
+	verify_egl(probe ? 0 : 7);
 	for (unsigned i = 0; i < SLOTS; i++) {
-		verify_cpu(i, probe ? 0 : 3);
+		verify_cpu(i, probe ? 0 : 7);
 		AHardwareBuffer_release(buffers[i]);
 	}
 	printf("AHB-%s-PASS slots=%d checked=%d\n", probe ? "PROBE" : "CROSS-KERNEL",
