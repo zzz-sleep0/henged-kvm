@@ -177,7 +177,7 @@ static void configure_page(struct menu *m, bool disk)
 
 static int navigate(struct menu *m)
 {
-	printf("\033[?1049h");
+	enter_menu_screen();
 	while (!done) {
 		home_key = false;
 		hold = true;
@@ -248,7 +248,7 @@ static int navigate(struct menu *m)
 			pause_menu();
 		}
 	}
-	printf("\033[0m\033[?25h\033[?1049l");
+	leave_menu_screen();
 	return 0;
 }
 

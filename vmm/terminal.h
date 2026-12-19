@@ -218,3 +218,15 @@ static bool edit(const char *prompt, char *buf, size_t size)
 		}
 	}
 }
+
+static void enter_menu_screen(void)
+{
+	printf("\033[?1049h");
+	fflush(stdout);
+}
+
+static void leave_menu_screen(void)
+{
+	printf("\033[0m\033[?25h\033[?1049l");
+	fflush(stdout);
+}

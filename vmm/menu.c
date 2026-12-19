@@ -1078,11 +1078,18 @@ static void serial(struct menu *m, const struct view *v)
 	if (!tty) {
 		puts("进入串口需要交互终端，也可使用 hosted console。");
 	} else {
+		/* Only the primary terminal buffer keeps scrollback in Termux. */
+		if (screen)
+			leave_menu_screen();
 		puts("进入 hvc0，单独输入 .exit 回到菜单。");
-		if (!invoke(m, v, "console", NULL)) {
-			putchar('\n');
+		int rc = invoke(m, v, "console", NULL);
+		putchar('\n');
+		if (screen)
+			enter_menu_screen();
+		if (!rc)
 			feedback("已离开串口。");
-		}
+		else if (screen)
+			feedback("串口连接失败，请上滑查看终端提示。");
 	}
 }
 
