@@ -8,7 +8,11 @@
 #define HIO_DEVICE "/dev/hkvm"
 #define HIO_VERSION 2
 #define HIO_CONSOLE_MAX 512
+struct hosted_gpu_info {
+	__u32 device_id, chip_id, mmu_enabled, gpu_id, gmem_bytes;
+};
 enum hosted_io_type {
+	HIO_GPU_INFO = 15,   /* optional fixed snapshot before RUN */
 	HIO_RUN = 1,         /* VMM -> KO: id = control seq, slot = 0 */
 	HIO_TX = 5,          /* KO -> VMM: console output */
 	HIO_RX = 6,          /* VMM -> KO: console input */

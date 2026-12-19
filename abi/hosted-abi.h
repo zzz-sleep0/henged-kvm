@@ -95,6 +95,7 @@
 #define HOSTED_MODEL_BYTE		2
 #define HOSTED_MODEL_CLOSE		3
 #define HOSTED_MODEL_SESSIONS		16
+#define HOSTED_MODEL_INFO		4
 #define HOSTED_MODEL_MAX		64
 
 /* Fixed split queues, 16-byte alignment, one 4 KiB page per queue. */

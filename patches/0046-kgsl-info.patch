@@ -1,0 +1,99 @@
+--- a/include/linux/hosted-abi.h
++++ b/include/linux/hosted-abi.h
+@@ -95,6 +95,7 @@
+ #define HOSTED_MODEL_BYTE		2
+ #define HOSTED_MODEL_CLOSE		3
+ #define HOSTED_MODEL_SESSIONS		16
++#define HOSTED_MODEL_INFO		4
+ #define HOSTED_MODEL_MAX		64
+ 
+ /* Fixed split queues, 16-byte alignment, one 4 KiB page per queue. */
+--- a/arch/arm64/machine/Makefile
++++ b/arch/arm64/machine/Makefile
+@@ -12,3 +12,4 @@
+ obj-$(CONFIG_HOSTED)	+= irq.o time.o
+ obj-$(CONFIG_HOSTED)	+= model.o
++obj-$(CONFIG_HOSTED)	+= kgsl-info.o
+ obj-$(CONFIG_PRINTK)	+= console.o
+--- /dev/null
++++ b/include/linux/kgsl-info.h
+@@ -0,0 +1,20 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef HOSTED_KGSL_INFO_H
++#define HOSTED_KGSL_INFO_H
++#include <linux/types.h>
++#include <linux/ioctl.h>
++
++/* Native ARM64 KGSL userspace layouts. Never pass these across the VM. */
++struct hk_devinfo {
++	__u32 device_id, chip_id, mmu_enabled, pad;
++	__u64 gmem_gpubaseaddr;
++	__u32 gpu_id, pad2;
++	__u64 gmem_sizebytes;
++};
++struct hk_getproperty {
++	__u32 type, pad;
++	__u64 value, sizebytes;
++};
++#define HK_GETPROPERTY _IOWR(0x09, 2, struct hk_getproperty)
++#define HK_DEVICE_INFO 1
++#endif
+--- /dev/null
++++ b/arch/arm64/machine/kgsl-info.c
+@@ -0,0 +1,56 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Device discovery only. No GPU command submission or memory mapping. */
++#include <linux/fs.h>
++#include <linux/init.h>
++#include <linux/hosted-abi.h>
++#include <linux/kgsl-info.h>
++#include <linux/miscdevice.h>
++#include <linux/uaccess.h>
++#include <asm/hosted.h>
++
++static long kgsl_info_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
++{
++	struct hk_getproperty p;
++	struct hk_devinfo d = {};
++	long fields[5];
++	unsigned int i;
++
++	if (cmd != HK_GETPROPERTY)
++		return -ENOTTY;
++	if (copy_from_user(&p, (void __user *)arg, sizeof(p)))
++		return -EFAULT;
++	if (p.type != HK_DEVICE_INFO)
++		return -EOPNOTSUPP;
++	if (p.sizebytes != sizeof(d))
++		return -EINVAL;
++	for (i = 0; i < ARRAY_SIZE(fields); i++) {
++		fields[i] = hosted_gpu_model(HOSTED_MODEL_INFO, 0, i);
++		if (fields[i] < 0)
++			return -ENODEV;
++	}
++	d.device_id = fields[0];
++	d.chip_id = fields[1];
++	d.mmu_enabled = fields[2];
++	d.gpu_id = fields[3];
++	d.gmem_sizebytes = fields[4];
++	return copy_to_user(u64_to_user_ptr(p.value), &d, sizeof(d)) ? -EFAULT : 0;
++}
++
++static const struct file_operations info_ops = {
++	.unlocked_ioctl = kgsl_info_ioctl,
++};
++
++static struct miscdevice info_device = {
++	.minor = MISC_DYNAMIC_MINOR,
++	.name = "kgsl-3d0",
++	.fops = &info_ops,
++	.mode = 0600,
++};
++
++static int __init kgsl_info_init(void)
++{
++	if (hosted_gpu_model(HOSTED_MODEL_INFO, 0, 0) < 0)
++		return 0;
++	return misc_register(&info_device);
++}
++device_initcall(kgsl_info_init);

@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Single-vCPU device loop. VirtIO configuration, eventfds and console frames. */
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include "../abi/kgsl-info.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -32,6 +36,32 @@ static int send_frame(int fd, const struct frame *f)
 	if (n >= 0)
 		errno = EPROTO;
 	return -1;
+}
+
+static int attach_gpu_info(int fd)
+{
+	const char *enable = getenv("HOSTED_KGSL_INFO");
+	struct hk_devinfo d = {0};
+	struct hk_getproperty p = { HK_DEVICE_INFO, 0, (uintptr_t)&d, sizeof(d) };
+	struct frame f = { .h = { HIO_VERSION, HIO_GPU_INFO, sizeof(struct hosted_gpu_info), 0, 0 } };
+
+	if (!enable || strcmp(enable, "1"))
+		return 0;
+	int gpu = open("/dev/kgsl-3d0", O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+	if (gpu < 0)
+		return -1;
+	int rc = ioctl(gpu, HK_GETPROPERTY, &p);
+	int saved = errno;
+	close(gpu);
+	if (rc < 0 || d.gmem_sizebytes > UINT32_MAX) {
+		errno = rc < 0 ? saved : EOVERFLOW;
+		return -1;
+	}
+	struct hosted_gpu_info info = {
+		d.device_id, d.chip_id, d.mmu_enabled, d.gpu_id, d.gmem_sizebytes
+	};
+	memcpy(f.bytes, &info, sizeof(info));
+	return send_frame(fd, &f);
 }
 
 static int service(struct vio_bus *bus, struct frame *f, ssize_t n)
@@ -77,7 +107,7 @@ static int run(struct vio_bus *bus, int fd, int disk, unsigned long long sequenc
 	}
 	bus->bytes = st.st_size;
 	if (image_offset(disk, &bus->bytes, &bus->data_offset)) return -1;
-	if (vio_attach(bus))
+	if (attach_gpu_info(fd) || vio_attach(bus))
 		return -1;
 	for (unsigned i = 0; i < HVI_SLOTS; i++)
 		p[2 + i] = (struct pollfd){ bus->kick[i], POLLIN, 0 };

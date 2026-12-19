@@ -20,6 +20,8 @@ struct hosted_io {
 	wait_queue_head_t poll;
 	struct hosted_vm *vm;
 	struct hosted_bus bus;
+	struct hosted_gpu_info gpu;
+	bool gpu_valid;
 	struct hvi_exit access;
 	u64 slot;
 	long result;
@@ -52,6 +54,7 @@ static int io_open(struct inode *inode, struct file *file)
 		rc = -EBUSY;
 	} else {
 		memset(&io->bus, 0, sizeof(io->bus));
+		io->gpu_valid = false;
 		io->opened = true;
 		io->started = false;
 		kfifo_reset(&io->tx);
@@ -76,6 +79,21 @@ static int io_release(struct inode *inode, struct file *file)
 		hvi_release(&io->bus);
 	mutex_unlock(&io->lock);
 	return 0;
+}
+
+/* Published before RUN and immutable while vCPUs are live. */
+long hosted_io_gpu_info(struct hosted_io *io, u64 index)
+{
+	if (!io || !io->gpu_valid)
+		return -ENODEV;
+	switch (index) {
+	case 0: return io->gpu.device_id;
+	case 1: return io->gpu.chip_id;
+	case 2: return io->gpu.mmu_enabled;
+	case 3: return io->gpu.gpu_id;
+	case 4: return io->gpu.gmem_bytes;
+	default: return -EINVAL;
+	}
 }
 
 bool hosted_io_started(struct hosted_io *io)
@@ -235,7 +253,15 @@ static ssize_t io_write(struct file *file, const char __user *buf, size_t count,
 			return PTR_ERR(payload);
 	}
 	mutex_lock(&io->lock);
-	if (h.type == HIO_VIO_ATTACH) {
+	if (h.type == HIO_GPU_INFO) {
+		if (io->started || io->gpu_valid || h.id || h.slot ||
+		    h.len != sizeof(io->gpu))
+			rc = -EINVAL;
+		else {
+			memcpy(&io->gpu, payload, sizeof(io->gpu));
+			io->gpu_valid = true;
+		}
+	} else if (h.type == HIO_VIO_ATTACH) {
 		if (io->started || h.len)
 			rc = -EINVAL;
 		else

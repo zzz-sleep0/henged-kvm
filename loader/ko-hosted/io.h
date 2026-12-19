@@ -24,5 +24,6 @@ bool hosted_io_claim_rx(struct hosted_io *io);
 long hosted_io_virtio(struct hosted_io *io, u64 op, u64 slot, u64 arg);
 bool hosted_io_vio_pending(struct hosted_io *io);
 bool hosted_io_vio_claim(struct hosted_io *io);
+long hosted_io_gpu_info(struct hosted_io *io, u64 index);
 long hosted_io_rx(struct hosted_io *io);
 #endif
