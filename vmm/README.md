@@ -156,7 +156,7 @@ Guest 使用 virtio-net 的 RX 和 TX 队列。VMM 直接在队列和 libslirp �
 ./hosted disk export arch /sdcard/Download/work.tar
 ```
 
-CLI 创建时使用当前选盘与默认设置。在模块安装目录使用 `vm start` 前请手动加载 KO。WebUI 的默认盘配置独立。用 `./hosted vm delete work confirm` 删除配置，`./hosted disk default` 取消库选盘。只有未选中且无配置引用的磁盘才能用 `./hosted disk delete arch confirm` 删除。默认盘的扩容和备份不作用于磁盘库。
+CLI 创建时使用当前选盘与默认设置。在模块安装目录使用 `vm start` 时，若缺少设备节点会先尝试加载 KO。用 `./hosted vm delete work confirm` 删除配置，`./hosted disk default` 取消库选盘。只有未选中且无配置引用的磁盘才能用 `./hosted disk delete arch confirm` 删除。默认盘的扩容和备份不作用于磁盘库。
 
 ### Ubuntu 重启回归（改盘，仅用于自动化测试）
 
