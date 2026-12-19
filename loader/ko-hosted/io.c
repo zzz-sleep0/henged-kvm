@@ -23,7 +23,7 @@ struct hosted_io {
 	struct hosted_vm *vm;
 	struct hosted_bus bus;
 	struct hosted_gpu_info gpu;
-	bool gpu_valid, gpu_enabled, gpu_exit, gpu_mapped, gpu_broken;
+	bool gpu_valid, gpu_enabled, gpu_buffers, gpu_exit, gpu_mapped, gpu_broken;
 	struct hgpu_packet gpu_msg;
 	u64 gpu_pages;
 	struct hvi_exit access;
@@ -62,6 +62,7 @@ static int io_open(struct inode *inode, struct file *file)
 		memset(&io->bus, 0, sizeof(io->bus));
 		io->gpu_valid = false;
 		io->gpu_enabled = false;
+		io->gpu_buffers = false;
 		io->gpu_broken = false;
 		io->opened = true;
 		io->started = false;
@@ -227,8 +228,10 @@ long hosted_io_gpu(struct hosted_io *io, u64 op, u64 gpa, u64 pages)
 		return -ENODEV;
 	if (op == HGPU_PROBE)
 		return !gpa && !pages ? HGPU_VERSION : -EINVAL;
-	if (op >= HGPU_RESET || irqs_disabled() || in_atomic())
+	if (op == HGPU_RESET || op > HGPU_BUFFER_FLUSH || irqs_disabled() || in_atomic())
 		return -EINVAL;
+	if (op >= HGPU_BUFFER_QUERY && !io->gpu_buffers)
+		return -ENODEV;
 	mutex_lock(&exit_lock);
 	mutex_lock(&io->lock);
 	page = gpu_page(&io->vm->files.ram, gpa);
@@ -417,10 +420,12 @@ static ssize_t io_write(struct file *file, const char __user *buf, size_t count,
 	mutex_lock(&io->lock);
 	if (h.type == HIO_GPU_ATTACH) {
 		if (io->started || io->gpu_enabled || io->gpu_valid ||
-		    h.slot || h.id != HGPU_VERSION || h.len)
+		    (h.slot & ~HIO_GPU_DMABUF) || h.id != HGPU_VERSION || h.len)
 			rc = -EINVAL;
-		else
+		else {
 			io->gpu_enabled = true;
+			io->gpu_buffers = !!(h.slot & HIO_GPU_DMABUF);
+		}
 	} else if (h.type == HIO_GPU_INFO) {
 		if (io->started || io->gpu_enabled || io->gpu_valid || h.id || h.slot ||
 		    h.len != sizeof(io->gpu))

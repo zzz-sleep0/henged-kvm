@@ -147,6 +147,7 @@ jobs:
           cmp ../abi/hosted-abi.h include/linux/hosted-abi.h
           cmp ../abi/hosted-memory.h include/linux/hosted-memory.h
           cmp ../abi/hosted-gpu.h include/linux/hosted-gpu.h
+          cmp ../abi/hosted-dmabuf.h include/uapi/linux/hosted-dmabuf.h
           cmp ../abi/kgsl-native.h include/linux/kgsl-native.h
           cmp ../abi/kgsl-info.h include/linux/kgsl-info.h
           # Wave 1 (0029-hosted-emuel2-exec): execution-flow EL2 traps must be explicit emuel2_* calls.

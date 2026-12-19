@@ -28,6 +28,10 @@ enum hgpu_op {
 	HGPU_WAIT = 9,
 	HGPU_TIMESTAMP = 10,
 	HGPU_RESET = 11, /* KO only, at reboot */
+	/* Optional VM-scoped buffer table. Never put a host fd on the wire. */
+	HGPU_BUFFER_QUERY = 12, /* id=index -> count, size, value=boot token */
+	HGPU_BUFFER_IMPORT = 13, /* value=token, size, flags -> id, addr, flags */
+	HGPU_BUFFER_FLUSH = 14, /* id, size, one whole imported BO */
 };
 
 struct hgpu_pages {

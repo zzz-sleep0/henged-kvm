@@ -6,6 +6,7 @@
 
 /* ARM64 native byte order, one complete frame per read/write. */
 #define HIO_DEVICE "/dev/hkvm"
+#define HIO_GPU_DMABUF 1U
 #define HIO_VERSION 2
 #define HIO_CONSOLE_MAX 512
 struct hosted_gpu_info {
@@ -13,7 +14,7 @@ struct hosted_gpu_info {
 };
 enum hosted_io_type {
 	HIO_GPU_INFO = 15,   /* optional fixed snapshot before RUN */
-	HIO_GPU_ATTACH = 16, /* before RUN, id = HGPU_VERSION */
+	HIO_GPU_ATTACH = 16, /* before RUN, id = HGPU_VERSION, slot = feature bits */
 	HIO_GPU_EXIT = 17,   /* bounded hgpu_packet with serial */
 	HIO_GPU_REPLY = 18,
 	HIO_RUN = 1,         /* VMM -> KO: id = control seq, slot = 0 */

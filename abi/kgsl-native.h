@@ -22,6 +22,8 @@
 #define HK_SUBMIT_IB 4
 #define HK_IB 1
 #define HK_USER_ADDR 2
+#define HK_DMABUF 3
+#define HK_CACHE_FLUSH 3
 #define HK_NORMAL_CONTEXT 0x13
 
 struct hk_wait { __u32 context, timestamp, timeout; };
@@ -50,6 +52,15 @@ struct hk_import {
 	__u64 priv, priv_len, flags;
 	__u32 type, id;
 };
+struct hk_import_dmabuf { __s32 fd; };
+struct hk_sync_obj {
+	__u64 offset, length;
+	__u32 id, op;
+};
+struct hk_obj_sync {
+	__u64 objs;
+	__u32 obj_len, count;
+};
 struct hk_command {
 	__u64 offset, gpuaddr, size;
 	__u32 flags, id;
@@ -77,6 +88,7 @@ struct hk_submit {
 #define HK_DROP      _IOW(0x09, 0x46, struct hk_drop)
 #define HK_INFO      _IOWR(0x09, 0x47, struct hk_info)
 #define HK_IMPORT    _IOWR(0x09, 0x48, struct hk_import)
+#define HK_OBJ_SYNC  _IOW(0x09, 0x49, struct hk_obj_sync)
 #define HK_SUBMIT    _IOWR(0x09, 0x4a, struct hk_submit)
 
 static inline unsigned int hk_scalar_width(__u32 type)

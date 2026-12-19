@@ -1,0 +1,526 @@
+diff --git a/arch/arm64/Kconfig.hosted b/arch/arm64/Kconfig.hosted
+index bc0de6708..005503a53 100644
+--- a/arch/arm64/Kconfig.hosted
++++ b/arch/arm64/Kconfig.hosted
+@@ -24,6 +24,7 @@ config HOSTED
+ 	depends on ARM64
+ 	select MMU
+ 	select ARCH_HAS_VMAP_STACK
++	select DMA_SHARED_BUFFER
+ 	help
+ 	  Build the kernel so it can run as a guest of another Linux kernel
+ 	  instead of on bare metal.
+diff --git a/arch/arm64/machine/Makefile b/arch/arm64/machine/Makefile
+index da40ddbbf..2697487d4 100644
+--- a/arch/arm64/machine/Makefile
++++ b/arch/arm64/machine/Makefile
+@@ -11,5 +11,5 @@
+ 
+ obj-$(CONFIG_HOSTED)	+= irq.o time.o
+ obj-$(CONFIG_HOSTED)	+= model.o
+-obj-$(CONFIG_HOSTED)	+= kgsl-info.o kgsl.o
++obj-$(CONFIG_HOSTED)	+= kgsl-info.o dmabuf.o kgsl.o
+ obj-$(CONFIG_PRINTK)	+= console.o
+diff --git a/arch/arm64/machine/dmabuf.c b/arch/arm64/machine/dmabuf.c
+new file mode 100644
+index 000000000..969c5c0ad
+--- /dev/null
++++ b/arch/arm64/machine/dmabuf.c
+@@ -0,0 +1,167 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* One immutable table per boot. A VMM reference holds the original DMA-BUF;
++ * Guest users and drivers get references to its single, local proxy file.
++ * The two kernels have independent struct page, fd and dma_resv namespaces.
++ */
++#include <linux/hosted-gpu.h>
++#include <linux/init.h>
++#include <linux/miscdevice.h>
++#include <linux/mm.h>
++#include <linux/module.h>
++#include <linux/uaccess.h>
++#include <uapi/linux/hosted-dmabuf.h>
++#include <asm/hosted.h>
++#include <asm/io.h>
++#include "dmabuf.h"
++
++struct hosted_slot {
++	u64 token;
++	struct dma_buf *buf;
++};
++
++static struct hosted_slot slots[HBUF_MAX_SLOTS] __ro_after_init;
++static unsigned int nr_slots __ro_after_init;
++
++/* A foreign device must never DMA to a fabricated scatterlist of host PFNs.
++ * Hosted importers bind by token; they do not use the Guest DMA API. */
++static int reject_attach(struct dma_buf *buf, struct dma_buf_attachment *a)
++{
++	return -EOPNOTSUPP;
++}
++
++static struct sg_table *reject_map(struct dma_buf_attachment *a,
++				   enum dma_data_direction dir)
++{
++	return ERR_PTR(-EOPNOTSUPP);
++}
++
++static void no_unmap(struct dma_buf_attachment *a, struct sg_table *sg,
++		     enum dma_data_direction dir)
++{
++}
++
++static void release_slot(struct dma_buf *buf)
++{
++	/* The slot belongs to the boot, not a device client. */
++}
++
++static int reject_cpu(struct dma_buf *buf, enum dma_data_direction dir)
++{
++	return -EOPNOTSUPP;
++}
++
++static const struct dma_buf_ops hosted_ops = {
++	.attach = reject_attach,
++	.map_dma_buf = reject_map,
++	.unmap_dma_buf = no_unmap,
++	.release = release_slot,
++	.begin_cpu_access = reject_cpu,
++	.end_cpu_access = reject_cpu,
++};
++
++u64 hosted_dmabuf_token(struct dma_buf *buf)
++{
++	const struct hosted_slot *slot;
++
++	if (buf->ops != &hosted_ops)
++		return 0;
++	slot = buf->priv;
++	return slot->token;
++}
++
++static long pool_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
++{
++	struct hbuf_request req;
++	struct dma_buf *buf;
++	int fd;
++
++	if (cmd == HBUF_COUNT)
++		return nr_slots;
++	if (cmd != HBUF_GET_FD)
++		return -ENOTTY;
++	if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
++		return -EFAULT;
++	if (req.flags || req.index >= nr_slots)
++		return -EINVAL;
++
++	buf = slots[req.index].buf;
++	get_dma_buf(buf);
++	fd = dma_buf_fd(buf, O_CLOEXEC);
++	if (fd < 0)
++		dma_buf_put(buf);
++	return fd;
++}
++
++static const struct file_operations pool_ops = {
++	.unlocked_ioctl = pool_ioctl,
++};
++
++static struct miscdevice pool_device = {
++	.minor = MISC_DYNAMIC_MINOR,
++	.name = "hosted-dmabuf",
++	.fops = &pool_ops,
++	.mode = 0600,
++};
++
++static int __init hosted_dmabuf_init(void)
++{
++	struct hgpu_packet *p;
++	unsigned int i, count = 1;
++	u64 total = 0;
++	int ret;
++
++	if (hosted_gpu_call(HGPU_PROBE, 0, 0) != HGPU_VERSION)
++		return 0;
++	p = (void *)get_zeroed_page(GFP_KERNEL);
++	if (!p)
++		return -ENOMEM;
++	for (i = 0; i < count; i++) {
++		DEFINE_DMA_BUF_EXPORT_INFO(info);
++		struct dma_buf *buf;
++		unsigned int j;
++
++		*p = (struct hgpu_packet){ .op = HGPU_BUFFER_QUERY, .id = i };
++		ret = hosted_gpu_call(p->op, virt_to_phys(p), 0);
++		if (!i && (ret == -ENODEV || ret == -EINVAL || ret == -EOPNOTSUPP)) {
++			ret = 0; /* Optional, including with an older KO. */
++			goto out;
++		}
++		if (ret)
++			goto out;
++		if (!i)
++			count = p->count;
++		ret = -EPROTO;
++		if (!count || count > HBUF_MAX_SLOTS || p->count != count ||
++		    p->op != HGPU_BUFFER_QUERY || p->id != i || !p->value ||
++		    !p->size || p->size > HGPU_MAX_BO ||
++		    !IS_ALIGNED(p->size, PAGE_SIZE) ||
++		    p->size > HGPU_MAX_BYTES - total)
++			goto out;
++		for (j = 0; j < i; j++)
++			if (slots[j].token == p->value)
++				goto out;
++
++		slots[i].token = p->value;
++		info.exp_name = "hosted";
++		info.ops = &hosted_ops;
++		info.size = p->size;
++		info.flags = O_RDWR;
++		info.priv = &slots[i];
++		buf = dma_buf_export(&info);
++		if (IS_ERR(buf)) {
++			ret = PTR_ERR(buf);
++			goto out;
++		}
++		total += p->size;
++		slots[i].buf = buf;
++		nr_slots++;
++	}
++	ret = misc_register(&pool_device);
++out:
++	free_page((unsigned long)p);
++	if (ret)
++		while (nr_slots)
++			dma_buf_put(slots[--nr_slots].buf);
++	return ret;
++}
++late_initcall(hosted_dmabuf_init);
+diff --git a/arch/arm64/machine/dmabuf.h b/arch/arm64/machine/dmabuf.h
+new file mode 100644
+index 000000000..b17933637
+--- /dev/null
++++ b/arch/arm64/machine/dmabuf.h
+@@ -0,0 +1,8 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef ARM64_HOSTED_DMABUF_H
++#define ARM64_HOSTED_DMABUF_H
++#include <linux/dma-buf.h>
++
++/* Callers must hold a dma_buf reference for the entire device binding. */
++u64 hosted_dmabuf_token(struct dma_buf *buf);
++#endif
+diff --git a/arch/arm64/machine/kgsl.c b/arch/arm64/machine/kgsl.c
+index 33217abc2..4ff122949 100644
+--- a/arch/arm64/machine/kgsl.c
++++ b/arch/arm64/machine/kgsl.c
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ /* Native ARM64 KGSL frontend for trusted, opt-in Hosted guests. Only typed
+- * requests cross the boundary. BOs are normal guest pages, never host PFNs.
++ * requests cross the boundary. BOs are Guest pages or
++ * immutable Hosted DMA-BUF slots. Neither path exposes host PFNs.
+  */
+ #include <linux/fs.h>
+ #include <linux/hosted-gpu.h>
+@@ -16,9 +17,11 @@
+ #include <linux/xarray.h>
+ #include <asm/hosted.h>
+ #include <asm/io.h>
++#include "dmabuf.h"
+ 
+ struct gpu_bo {
+ 	void *data;
++	struct dma_buf *import;
+ 	struct hk_info info;
+ };
+ 
+@@ -86,7 +89,10 @@ static int gpu_open(struct inode *inode, struct file *file)
+ 
+ static void delete_bo(struct gpu_bo *bo)
+ {
+-	vfree(bo->data);
++	if (bo->import)
++		dma_buf_put(bo->import);
++	else
++		vfree(bo->data);
+ 	kfree(bo);
+ }
+ 
+@@ -142,17 +148,25 @@ static struct hgpu_pages *page_chain(void *data, size_t len)
+ 	return head;
+ }
+ 
+-static int create_bo(struct gpu_client *c, u64 size, u64 flags, struct hk_info *out)
++static int create_bo(struct gpu_client *c, u64 size, u64 flags,
++		     struct dma_buf *import, struct hk_info *out)
+ {
+ 	struct hgpu_packet p = { .op = HGPU_ALLOC, .flags = flags };
+-	struct hgpu_pages *pages;
++	struct hgpu_pages *pages = NULL;
+ 	struct gpu_bo *bo;
+ 	int ret = -ENOMEM;
+ 
+ 	if (!size || size > HGPU_MAX_BO)
+ 		return -EINVAL;
+-	if (flags & ~HK_ALLOWED_FLAGS)
++	if (import) {
++		p.op = HGPU_BUFFER_IMPORT;
++		p.value = hosted_dmabuf_token(import);
++		if (!p.value || !IS_ALIGNED(size, PAGE_SIZE) ||
++		    (flags & ~HK_ALIGN_MASK) || (flags >> 16) > 21)
++			return -EOPNOTSUPP;
++	} else if (flags & ~HK_ALLOWED_FLAGS) {
+ 		return -EOPNOTSUPP;
++	}
+ 	p.size = PAGE_ALIGN(size);
+ 	mutex_lock(&c->lock);
+ 	if (c->objects >= HGPU_MAX_OBJECTS || c->bytes + p.size > HGPU_MAX_BYTES)
+@@ -160,28 +174,38 @@ static int create_bo(struct gpu_client *c, u64 size, u64 flags, struct hk_info *
+ 	bo = kzalloc(sizeof(*bo), GFP_KERNEL);
+ 	if (!bo)
+ 		goto done;
+-	bo->data = vmalloc_user(p.size);
+-	if (!bo->data)
+-		goto fail;
+-	pages = page_chain(bo->data, p.size);
+-	if (!pages)
+-		goto fail;
++	if (import) {
++		get_dma_buf(import);
++		bo->import = import;
++	} else {
++		bo->data = vmalloc_user(p.size);
++		if (!bo->data)
++			goto fail;
++		pages = page_chain(bo->data, p.size);
++		if (!pages)
++			goto fail;
++	}
+ 	ret = transact(c, &p, pages);
+ 	free_chain(pages);
+ 	if (ret)
+ 		goto fail;
++	if (p.size != PAGE_ALIGN(size) || !p.id || !p.addr ||
++	    p.addr > U64_MAX - p.size) {
++		ret = -EPROTO;
++		goto undo;
++	}
+ 	bo->info = (struct hk_info){ .id = p.id, .gpuaddr = p.addr,
+ 		.flags = p.flags, .size = p.size, .va_len = p.size };
+ 	ret = xa_insert(&c->buffers, p.id, bo, GFP_KERNEL);
+-	if (ret) {
+-		p.op = HGPU_FREE;
+-		transact(c, &p, NULL);
+-		goto fail;
+-	}
++	if (ret)
++		goto undo;
+ 	c->bytes += p.size;
+ 	c->objects++;
+ 	*out = bo->info;
+ 	goto done;
++undo:
++	p = (struct hgpu_packet){ .op = HGPU_FREE, .id = p.id };
++	transact(c, &p, NULL);
+ fail:
+ 	delete_bo(bo);
+ done:
+@@ -220,7 +244,7 @@ static int gpu_mmap(struct file *file, struct vm_area_struct *vma)
+ 		return -EINVAL;
+ 	mutex_lock(&c->lock);
+ 	bo = xa_load(&c->buffers, vma->vm_pgoff);
+-	if (bo && vma->vm_end - vma->vm_start <= bo->info.size) {
++	if (bo && !bo->import && vma->vm_end - vma->vm_start <= bo->info.size) {
+ 		vm_flags_clear(vma, VM_MAYEXEC);
+ 		ret = remap_vmalloc_range(vma, bo->data, 0);
+ 	}
+@@ -228,6 +252,55 @@ static int gpu_mmap(struct file *file, struct vm_area_struct *vma)
+ 	return ret;
+ }
+ 
++static int import_bo(struct gpu_client *c, struct hk_import *req, struct hk_info *out)
++{
++	struct hk_import_dmabuf item;
++	struct dma_buf *buf;
++	int ret;
++
++	if (req->type != HK_DMABUF)
++		return -EOPNOTSUPP;
++	if (req->priv_len != sizeof(item))
++		return -EINVAL;
++	if (copy_from_user(&item, u64_to_user_ptr(req->priv), sizeof(item)))
++		return -EFAULT;
++	buf = dma_buf_get(item.fd);
++	if (IS_ERR(buf))
++		return PTR_ERR(buf);
++	ret = create_bo(c, buf->size, req->flags, buf, out);
++	dma_buf_put(buf);
++	if (!ret)
++		req->id = out->id;
++	return ret;
++}
++
++static int flush_import(struct gpu_client *c, const struct hk_obj_sync *req)
++{
++	struct hgpu_packet p = { .op = HGPU_BUFFER_FLUSH };
++	struct hk_sync_obj item;
++	struct gpu_bo *bo;
++	int ret = -ENOENT;
++
++	if (req->count != 1 || req->obj_len != sizeof(item))
++		return -EOPNOTSUPP;
++	if (copy_from_user(&item, u64_to_user_ptr(req->objs), sizeof(item)))
++		return -EFAULT;
++	if (item.op != HK_CACHE_FLUSH || item.offset || !item.length)
++		return -EOPNOTSUPP;
++	mutex_lock(&c->lock);
++	bo = xa_load(&c->buffers, item.id);
++	if (bo) {
++		ret = -EOPNOTSUPP;
++		if (bo->import && item.length == bo->info.size) {
++			p.id = item.id;
++			p.size = item.length;
++			ret = transact(c, &p, NULL);
++		}
++	}
++	mutex_unlock(&c->lock);
++	return ret;
++}
++
+ static int property(struct gpu_client *c, const struct hk_getproperty *prop)
+ {
+ 	struct hgpu_packet p = { .op = HGPU_PROPERTY, .id = prop->type };
+@@ -311,6 +384,8 @@ static long gpu_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+ 		struct hk_getproperty prop;
+ 		struct hk_alloc alloc;
+ 		struct hk_new obj;
++		struct hk_import import;
++		struct hk_obj_sync sync;
+ 		struct hk_free release;
+ 		struct hk_drop drop;
+ 		struct hk_info info;
+@@ -326,6 +401,8 @@ static long gpu_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+ 	case HK_GETPROPERTY:
+ 	case HK_ALLOC:
+ 	case HK_NEW:
++	case HK_IMPORT:
++	case HK_OBJ_SYNC:
+ 	case HK_FREE:
+ 	case HK_DROP:
+ 	case HK_INFO:
+@@ -344,7 +421,7 @@ static long gpu_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+ 	case HK_GETPROPERTY:
+ 		return property(c, &u.prop);
+ 	case HK_ALLOC:
+-		ret = create_bo(c, u.alloc.size, u.alloc.flags, &info);
++		ret = create_bo(c, u.alloc.size, u.alloc.flags, NULL, &info);
+ 		if (ret)
+ 			return ret;
+ 		u.alloc = (struct hk_alloc){ .size = info.size, .mmapsize = info.size,
+@@ -353,12 +430,19 @@ static long gpu_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+ 	case HK_NEW:
+ 		if (u.obj.metadata_len || u.obj.va_len)
+ 			return -EOPNOTSUPP;
+-		ret = create_bo(c, u.obj.size, u.obj.flags, &info);
++		ret = create_bo(c, u.obj.size, u.obj.flags, NULL, &info);
+ 		if (ret)
+ 			return ret;
+ 		u.obj = (struct hk_new){ .size = info.size, .mmapsize = info.size,
+ 			.id = info.id, .flags = info.flags };
+ 		break;
++	case HK_IMPORT:
++		ret = import_bo(c, &u.import, &info);
++		if (ret)
++			return ret;
++		break;
++	case HK_OBJ_SYNC:
++		return flush_import(c, &u.sync);
+ 	case HK_FREE:
+ 		return free_bo(c, u.release.id);
+ 	case HK_DROP:
+@@ -412,7 +496,7 @@ static long gpu_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+ 	}
+ 	if (!copy_to_user(user, &u, _IOC_SIZE(cmd)))
+ 		return 0;
+-	if (cmd == HK_ALLOC || cmd == HK_NEW)
++	if (cmd == HK_ALLOC || cmd == HK_NEW || cmd == HK_IMPORT)
+ 		free_bo(c, info.id);
+ 	if (cmd == HK_CREATE) {
+ 		p.op = HGPU_DESTROY;
+diff --git a/include/linux/hosted-gpu.h b/include/linux/hosted-gpu.h
+index 5525e57be..d0ea7fdf4 100644
+--- a/include/linux/hosted-gpu.h
++++ b/include/linux/hosted-gpu.h
+@@ -28,6 +28,10 @@ enum hgpu_op {
+ 	HGPU_WAIT = 9,
+ 	HGPU_TIMESTAMP = 10,
+ 	HGPU_RESET = 11, /* KO only, at reboot */
++	/* Optional VM-scoped buffer table. Never put a host fd on the wire. */
++	HGPU_BUFFER_QUERY = 12, /* id=index -> count, size, value=boot token */
++	HGPU_BUFFER_IMPORT = 13, /* value=token, size, flags -> id, addr, flags */
++	HGPU_BUFFER_FLUSH = 14, /* id, size, one whole imported BO */
+ };
+ 
+ struct hgpu_pages {
+diff --git a/include/linux/kgsl-native.h b/include/linux/kgsl-native.h
+index 77749d1e3..1b0d8cf83 100644
+--- a/include/linux/kgsl-native.h
++++ b/include/linux/kgsl-native.h
+@@ -22,6 +22,8 @@
+ #define HK_SUBMIT_IB 4
+ #define HK_IB 1
+ #define HK_USER_ADDR 2
++#define HK_DMABUF 3
++#define HK_CACHE_FLUSH 3
+ #define HK_NORMAL_CONTEXT 0x13
+ 
+ struct hk_wait { __u32 context, timestamp, timeout; };
+@@ -50,6 +52,15 @@ struct hk_import {
+ 	__u64 priv, priv_len, flags;
+ 	__u32 type, id;
+ };
++struct hk_import_dmabuf { __s32 fd; };
++struct hk_sync_obj {
++	__u64 offset, length;
++	__u32 id, op;
++};
++struct hk_obj_sync {
++	__u64 objs;
++	__u32 obj_len, count;
++};
+ struct hk_command {
+ 	__u64 offset, gpuaddr, size;
+ 	__u32 flags, id;
+@@ -77,6 +88,7 @@ struct hk_submit {
+ #define HK_DROP      _IOW(0x09, 0x46, struct hk_drop)
+ #define HK_INFO      _IOWR(0x09, 0x47, struct hk_info)
+ #define HK_IMPORT    _IOWR(0x09, 0x48, struct hk_import)
++#define HK_OBJ_SYNC  _IOW(0x09, 0x49, struct hk_obj_sync)
+ #define HK_SUBMIT    _IOWR(0x09, 0x4a, struct hk_submit)
+ 
+ static inline unsigned int hk_scalar_width(__u32 type)
+diff --git a/include/uapi/linux/hosted-dmabuf.h b/include/uapi/linux/hosted-dmabuf.h
+new file mode 100644
+index 000000000..6c4a4da81
+--- /dev/null
++++ b/include/uapi/linux/hosted-dmabuf.h
+@@ -0,0 +1,20 @@
++/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
++#ifndef HOSTED_DMABUF_H
++#define HOSTED_DMABUF_H
++
++#include <linux/ioctl.h>
++#include <linux/types.h>
++
++/* Guest UAPI. The immutable VM table carries storage, not image layout.
++ * A slot has one dma_buf identity across dup(), re-open and SCM_RIGHTS.
++ * Size is available via fstat or SEEK_END. No CPU access or implicit
++ * synchronization with an external producer. */
++#define HBUF_DEVICE "/dev/hosted-dmabuf"
++#define HBUF_MAX_SLOTS 16U
++struct hbuf_request {
++	__u32 index;
++	__u32 flags; /* must be zero */
++};
++#define HBUF_COUNT  _IO('H', 0xd0) /* returns the number of slots */
++#define HBUF_GET_FD _IOW('H', 0xd1, struct hbuf_request) /* returns an O_CLOEXEC fd */
++#endif
