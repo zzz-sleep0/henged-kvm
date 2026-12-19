@@ -11,6 +11,8 @@ import android.os.IBinder;
 import android.os.Parcel;
 import android.os.RemoteException;
 import android.util.Log;
+import android.view.InputDevice;
+import android.view.MotionEvent;
 import android.view.Surface;
 import android.view.SurfaceControl;
 import android.view.SurfaceView;
@@ -73,6 +75,7 @@ public final class Viewer extends BroadcastReceiver {
             }
             if (view != null) {
                 owner = id;
+                installMouse(view);
                 paused = hidden;
                 if (receiver == null) {
                     receiver = new Viewer();
@@ -101,10 +104,81 @@ public final class Viewer extends BroadcastReceiver {
         publish();
     }
 
+    private static int buttons;
+    private static float lastX, lastY;
+    private static boolean positioned;
+
+    // Consumer places its transparent touch view immediately above SurfaceView.
+    // Leave finger events to its touch/trackpad mode and keyboard overlay.
+    private static void installMouse(SurfaceView surface) {
+        if (!(surface.getParent() instanceof ViewGroup)) return;
+        ViewGroup group = (ViewGroup)surface.getParent();
+        View overlay = group.getChildAt(group.indexOfChild(surface) + 1);
+        if (overlay == null) return;
+        overlay.setOnGenericMotionListener(Viewer::mouse);
+        overlay.setOnTouchListener(Viewer::mouse);
+    }
+
+    private static boolean mouse(View target, MotionEvent e) {
+        if (!e.isFromSource(InputDevice.SOURCE_MOUSE) || view == null || paused) return false;
+        float scale = Math.min(view.getWidth()/1280f, view.getHeight()/720f);
+        if (scale <= 0) return false;
+        float x = e.getX()/scale, y = e.getY()/scale;
+        if (positioned) {
+            int dx = Math.round(x-lastX), dy = Math.round(y-lastY);
+            if (dx != 0 || dy != 0) send(2, dx, dy, 0);
+            lastX += dx;
+            lastY += dy;
+        } else {
+            lastX = x;
+            lastY = y;
+        }
+        positioned = e.getActionMasked() != MotionEvent.ACTION_HOVER_EXIT;
+        int state = e.getActionMasked() == MotionEvent.ACTION_CANCEL ? 0 : e.getButtonState();
+        for (int i = 0; i < 5; i++) {
+            int bit = 1 << i;
+            if (((state ^ buttons) & bit) != 0) send(3, 272 + i, state & bit, 0);
+        }
+        buttons = state;
+        if (e.getActionMasked() == MotionEvent.ACTION_SCROLL) {
+            send(4, 0, Math.round(e.getAxisValue(MotionEvent.AXIS_VSCROLL)), 0);
+            send(4, 1, Math.round(e.getAxisValue(MotionEvent.AXIS_HSCROLL)), 0);
+        }
+        return true;
+    }
+
+    public static int send(int type, int a, int b, int c) {
+        if (host == null || view == null || paused) return -19;
+        if (type == 5) {
+            float scale = Math.min(view.getWidth()/1280f, view.getHeight()/720f);
+            if (scale <= 0) return -19;
+            float x = (Float.intBitsToFloat(b) - view.getWidth()/2f)/scale + 640;
+            float y = (Float.intBitsToFloat(c) - view.getHeight()/2f)/scale + 360;
+            if (!(x >= 0 && x < 1280 && y >= 0 && y < 720)) return 0;
+            b = ((int)x << 16) | (int)y;
+        }
+        Parcel p = Parcel.obtain(host);
+        try {
+            p.writeInt(type);
+            p.writeInt(a);
+            p.writeInt(b);
+            return host.transact(IBinder.FIRST_CALL_TRANSACTION + 1, p, null, IBinder.FLAG_ONEWAY) ? 0 : -5;
+        } catch (RemoteException e) {
+            host = null;
+            return -19;
+        } finally {
+            p.recycle();
+        }
+    }
+
     private static void publish() {
         if (host == null) return;
         SurfaceControl parent = view == null || paused ? null : view.getSurfaceControl();
         if (parent != null && !parent.isValid()) parent = null;
+        if (parent == null) {
+            buttons = 0;
+            positioned = false;
+        }
         Parcel p = Parcel.obtain(host);
         try {
             p.writeTypedObject(parent, 0);

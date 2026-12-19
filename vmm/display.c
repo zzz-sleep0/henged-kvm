@@ -33,6 +33,8 @@ struct frame {
 };
 
 struct display {
+	struct hgpu_ib input[128];
+	unsigned head, queued;
 	int fd;
 #ifdef HOSTED_GRALLOC
 	pid_t child;
@@ -219,6 +221,17 @@ static int collect(struct display *d)
 			break;
 		if (rc)
 			return rc;
+		if (m.type == HD_INPUT && fd < 0 && m.width && m.width <= 7) {
+			if (d->queued == 128 || m.width == 7) {
+				d->head = 0;
+				d->queued = 1;
+				d->input[0] = (struct hgpu_ib){ .id = 7 };
+			} else {
+				d->input[(d->head + d->queued++) % 128] = (struct hgpu_ib){
+					.id = m.width, .addr = m.height, .bytes = m.pitch };
+			}
+			continue;
+		}
 		if (m.width || m.height || m.pitch || m.count || !m.serial ||
 		    (m.type != HD_LATCH && m.type != HD_RELEASE)) {
 			drop_fd(&fd);
@@ -305,6 +318,14 @@ int display_request(struct display *d, uint32_t epoch, struct hgpu_packet *p)
 	if (p->session || p->flags || p->size || p->id || p->context || p->count || p->timestamp)
 		return -EINVAL;
 	switch (p->op) {
+	case HGPU_INPUT:
+		if (collect(d))
+			return -EIO;
+		while (d->queued && p->count < HGPU_MAX_IB) {
+			p->ib[p->count++] = d->input[d->head++ % 128];
+			d->queued--;
+		}
+		return 0;
 	case HGPU_DISPLAY_INFO:
 		if (p->addr || p->value)
 			return -EINVAL;

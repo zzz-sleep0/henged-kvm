@@ -62,8 +62,10 @@ static int read_spec(int dir, const char *name, struct profile *p)
 		goto done;
 	/* Older profiles cannot enable a live device by accident. A v2
 	 * record must contain the explicit token and no trailing fields. */
-	p->kgsl = !strncmp(header, "hosted-v2 ", 10);
-	const char *format = p->kgsl ? "hosted-v2 %u %u kgsl%c" : "hosted-v1 %u %u%c";
+	p->vdrm = !strncmp(header, "hosted-v3 ", 10);
+	p->kgsl = p->vdrm || !strncmp(header, "hosted-v2 ", 10);
+	const char *format = p->vdrm ? "hosted-v3 %u %u kgsl vdrm%c" :
+			     p->kgsl ? "hosted-v2 %u %u kgsl%c" : "hosted-v1 %u %u%c";
 	if (sscanf(header, format, &p->ram, &p->rw, &tail) != 3 || tail != '\n' || p->rw > 1)
 		goto done;
 #define FIELD(k)                                                                                   \
@@ -179,8 +181,8 @@ static int update(const char *name, const struct profile *p, bool replace)
 		int fd = openat(stage, "config", O_WRONLY | O_CREAT | O_EXCL, 0600);
 		if (fd >= 0 &&
 		    dprintf(fd, "%s %u %u%s\n%s\n%s\n%s\n%s\n%s\n%s\n",
-			    p->kgsl ? "hosted-v2" : "hosted-v1", p->ram, p->rw,
-			    p->kgsl ? " kgsl" : "", p->disk, p->pins, p->dns,
+			    p->vdrm ? "hosted-v3" : p->kgsl ? "hosted-v2" : "hosted-v1", p->ram, p->rw,
+			    p->vdrm ? " kgsl vdrm" : p->kgsl ? " kgsl" : "", p->disk, p->pins, p->dns,
 			    p->kernel, p->initrd, p->append) > 0 &&
 		    !fsync(fd) && !fsync(stage)) {
 			/* Exchange a legacy flat file atomically on first save. */

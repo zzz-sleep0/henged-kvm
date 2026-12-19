@@ -36,7 +36,7 @@ struct gpu_buffer {
 	uint64_t token, mapping;
 };
 
-enum { GPU_WORKERS = 4 };
+enum { GPU_WORKERS = 12 };
 struct gpu_worker {
 	pid_t pid;
 	int sock;
@@ -338,9 +338,7 @@ static int route_client(struct gpu_backend *g, struct hgpu_packet *p, uint64_t s
 		struct gpu_worker *w = &g->workers[i];
 		if (!w->pid || p->session != w->id)
 			continue;
-		if ((p->op == HGPU_ALLOC || p->op == HGPU_BUFFER_IMPORT) &&
-		    p->size > HGPU_MAX_BYTES - g->bytes)
-			return -EINVAL;
+		/* Each worker enforces its own HGPU_MAX_BYTES in gpu_request. */
 		if (p->op == HGPU_BUFFER_IMPORT && display_held(g->buffers->display, p->value))
 			return -EBUSY;
 		return worker_call(g, w, p, serial);
@@ -667,7 +665,7 @@ int gpu_request(struct gpu_backend *g, struct hgpu_packet *p, __u64 serial)
 				(unsigned long long)token, (unsigned long long)p->value);
 		return rc;
 	}
-	if (p->op >= HGPU_DISPLAY_INFO && p->op <= HGPU_DISPLAY_STATUS)
+	if (p->op == HGPU_INPUT || (p->op >= HGPU_DISPLAY_INFO && p->op <= HGPU_DISPLAY_STATUS))
 		return display_request(display, g->epoch, p);
 	if (display && g->buffers->app_uid)
 		return route_client(g, p, serial);

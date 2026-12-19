@@ -11,6 +11,7 @@
 #define HD_FENCE 1U /* exactly one SCM_RIGHTS sync_file, otherwise already done */
 
 enum hd_type {
+	HD_INPUT = 6, /* width=event, height and pitch=arguments */
 	HD_HELLO = 1,   /* owner -> VMM, before exec: linear BGRA8888 layout */
 	HD_PRESENT = 2, /* VMM -> owner, token zero means detach */
 	HD_LATCH = 3,   /* owner -> VMM, new (serial, token) has taken effect */

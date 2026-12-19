@@ -17,14 +17,23 @@ import java.io.IOException;
 public final class Broker extends Binder {
     private static native int stream(int fd);
     private static native void window(SurfaceControl parent, int width, int height);
+    private static native void input(int type, int a, int b);
     private final int uid;
+    private boolean visible;
     private boolean active = true;
 
     private Broker(int uid) { this.uid = uid; }
 
     @Override protected synchronized boolean onTransact(int code, Parcel data, Parcel reply, int flags) {
-        if (!active || code != FIRST_CALL_TRANSACTION || Binder.getCallingUid() != uid)
-            return false;
+        if (!active || Binder.getCallingUid() != uid) return false;
+        if (code == FIRST_CALL_TRANSACTION + 1) {
+            int type = data.readInt(), a = data.readInt(), b = data.readInt();
+            data.enforceNoDataAvail();
+            if (!visible || type < 1 || type > 6) return false;
+            input(type, a, b);
+            return true;
+        }
+        if (code != FIRST_CALL_TRANSACTION) return false;
         SurfaceControl parent = data.readTypedObject(SurfaceControl.CREATOR);
         try {
             int width = data.readInt(), height = data.readInt();
@@ -32,6 +41,8 @@ public final class Broker extends Binder {
             if (parent != null && (!parent.isValid() || width < 1 || height < 1 ||
                                    width > 16384 || height > 16384))
                 return false;
+            visible = parent != null;
+            if (!visible) input(7, 0, 0);
             window(parent, width, height);
             return true;
         } finally {
@@ -41,6 +52,7 @@ public final class Broker extends Binder {
 
     private synchronized void disconnect() {
         active = false;
+        input(7, 0, 0);
         window(null, 0, 0);
     }
 

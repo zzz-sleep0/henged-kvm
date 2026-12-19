@@ -13,6 +13,8 @@
 #include "../abi/hosted-io.h"
 #include "../abi/hosted-memory.h"
 #include "manager.h"
+#include "buffer.h"
+#include "display.h"
 #include "machine.h"
 #include "image.h"
 #include "profile.h"
@@ -25,7 +27,7 @@
 struct menu {
 	struct launch next;
 	char server[HOSTED_DNS_SIZE];
-	bool bad_dns, direct_rw;
+	bool bad_dns, direct_rw, vdrm;
 	char vm[66];
 	char disk[4096], kernel[4096], initrd[4096], append[HKVM_APPEND_MAX];
 };
@@ -210,6 +212,8 @@ static void config_summary(const struct menu *m, bool details)
 	else heading_print("\n磁盘  %s\n", o->writable ? "ext4 持久写入" : "SquashFS 临时写入");
 	if (o->kgsl)
 		heading_line("GPU   KGSL · 使用宿主 GPU");
+	if (m->vdrm)
+		heading_line("显示  VDRM · 键盘 / 鼠标 / 触控");
 	if (details || o->kernel)
 		heading_print("内核  %s\n", o->kernel ? o->kernel : "配套 Hosted Image");
 	if (details || o->initrd)
@@ -239,6 +243,7 @@ static void defaults(struct menu *m)
 	o->cfg = (struct hkvm_config){ .ram_mib = HOSTED_DEFAULT_MIB };
 	topology(&o->cfg, NULL);
 	o->kgsl = false;
+	m->vdrm = false;
 	o->writable = access("persistent", F_OK) == 0;
 #ifdef HOSTED_SLIRP
 	int net = default_network(m->server);
@@ -303,15 +308,24 @@ static void settings(struct menu *m)
 	static int settings_cursor;
 	const char *settings_rows[] = {"处理器数量", "绑定宿主 CPU", "内存容量",
 				       "联网与 DNS", "关闭网络",     "启动固件与参数",
-				       m->next.kgsl ? "关闭 GPU 加速" : "启用 GPU 加速（KGSL 实验）"};
+				       m->next.kgsl ? "关闭 GPU 加速" : "启用 GPU 加速（KGSL 实验）",
+				       m->vdrm ? "关闭 VDRM 显示与输入" : "启用 VDRM 显示与输入"};
+	int rows = 7;
+#ifdef HOSTED_GRALLOC
+	rows++;
+#else
+	if (m->vdrm)
+		rows++;
+#endif
 	int n;
 	if (screen) {
 #ifdef HOSTED_SLIRP
-		n = select_row(settings_rows, 7, &settings_cursor);
+		n = select_row(settings_rows, rows, &settings_cursor);
 #else
 		settings_rows[3] = settings_rows[5];
 		settings_rows[4] = settings_rows[6];
-		n = select_row(settings_rows, 5, &settings_cursor);
+		settings_rows[5] = settings_rows[7];
+		n = select_row(settings_rows, rows - 2, &settings_cursor);
 		if (n >= 4)
 			n += 2;
 #endif
@@ -323,12 +337,28 @@ static void settings(struct menu *m)
 	puts("4  联网与 DNS  5  关闭网络");
 #endif
 	puts("6  内核、initramfs 与启动参数");
-	printf("7  %s\n0  返回\n", settings_rows[6]);
+	printf("7  %s\n", settings_rows[6]);
+	if (rows == 8)
+		printf("8  %s\n", settings_rows[7]);
+	puts("0  返回");
 	n = choice("选择 › ");
 	}
 	switch (n) {
 	case 0: case -2: return;
 	case 6: linux_boot(m); return;
+	case 8:
+		if (m->vdrm) {
+			m->vdrm = false;
+			feedback("已关闭显示与输入，保留 KGSL 加速。");
+			return;
+		}
+#ifdef HOSTED_GRALLOC
+		if (confirm("启用 VDRM 显示、输入与宿主 GPU？\n仅限可信客体，需配套固件和 VDRM 应用。")) {
+			m->vdrm = m->next.kgsl = true;
+			feedback("下次启动后打开 VDRM 即可连接。");
+		}
+#endif
+		return;
 	case 7:
 		if (!m->next.kgsl &&
 		    !confirm("允许可信客体向宿主 GPU 提交命令？\n实验功能，可能影响 Android。")) {
@@ -336,6 +366,7 @@ static void settings(struct menu *m)
 			return;
 		}
 		m->next.kgsl = !m->next.kgsl;
+		if (!m->next.kgsl) m->vdrm = false;
 		feedback(m->next.kgsl ? "下次启动使用 KGSL。" : "下次启动关闭 GPU 加速。");
 		return;
 #ifdef HOSTED_SLIRP
@@ -984,6 +1015,11 @@ static int invoke(struct menu *m, const struct view *v, const char *action, cons
 			}
 		} else {
 			struct launch o = m->next;
+			struct buffer_table buffers = {0};
+			if (m->vdrm && (!strncmp(action, "start", 5) || !strcmp(action, "run"))) {
+				buffers.app_uid = viewer_uid();
+				o.buffers = &buffers;
+			}
 			o.input = "input";
 			char selected[128];
 			if (o.disk) o.writable = m->direct_rw;
@@ -993,7 +1029,10 @@ static int invoke(struct menu *m, const struct view *v, const char *action, cons
 				if (which) { o.disk = selected; o.writable = !squash_disk(selected); }
 				else o.disk = o.writable ? "../rootfs.ext4" : "../rootfs.squashfs";
 			}
-			exit(hosted_action(&o, action, v ? &v->s : NULL));
+			int rc = hosted_action(&o, action, v ? &v->s : NULL);
+			display_close(buffers.display);
+			buffer_close(&buffers);
+			exit(rc);
 		}
 		exit(0);
 	}
@@ -1213,7 +1252,7 @@ static void advanced(struct menu *m, const struct view *v)
 static int snapshot_vm(struct menu *m, struct profile *out)
 {
 	struct launch *o = &m->next;
-	struct profile p = {.ram = o->cfg.ram_mib, .kgsl = o->kgsl};
+	struct profile p = {.ram = o->cfg.ram_mib, .kgsl = o->kgsl, .vdrm = m->vdrm};
 	char selected[128];
 	int library = o->disk ? 0 : selected_disk(selected);
 	if (library < 0 || m->bad_dns)
@@ -1261,6 +1300,7 @@ static int load_vm(struct menu *m, const char *name)
 	m->next.disk = strcpy(m->disk, p.disk);
 	m->next.writable = m->direct_rw = p.rw;
 	m->next.kgsl = p.kgsl;
+	m->vdrm = p.vdrm;
 	m->next.dns = *p.dns ? strcpy(m->server, p.dns) : NULL;
 	m->bad_dns = false;
 	m->next.kernel = NULL;

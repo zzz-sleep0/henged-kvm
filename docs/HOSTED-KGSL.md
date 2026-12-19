@@ -51,7 +51,7 @@ DMA-BUF attachments to the existing Guest memory path.
   idle, read-write DMA-BUFs. It checks file type, device and inode identity,
   bounds and a snapshot of reservation fences before boot. The limit is 16
   slots, 32 MiB per buffer, 128 MiB total, in multiples of 4 KiB. KGSL has
-  its own active memory budget of 128 MiB, including repeated imports.
+  its own per-client active memory budget of 128 MiB, including repeated imports.
 * **Offscreen proxies.** The [Guest UAPI](../abi/hosted-dmabuf.h) supplies a
   slot count through `HBUF_COUNT`. `HBUF_GET_FD` accepts a zero-based index
   and zero flags. It returns a close-on-exec reference to the same local
@@ -69,7 +69,7 @@ DMA-BUF attachments to the existing Guest memory path.
   inspect GPU instructions or provide a GPU sandbox. All host control
   uses `/dev/hkvm`. The [VirtIO transport](HOSTED-VIRTIO.md) is unchanged.
 
-With --display-app, the VMM supports four independent KGSL client processes with a shared 128 MiB budget. Other modes use one client. The VMM tracks BOs and contexts
+With --display-app, the VMM supports up to twelve independent KGSL client processes with 128 MiB per client. Other modes use one client. The VMM tracks BOs and contexts
 by session. A failed copy back to Guest userspace rolls back the new BO.
 Close reclaims remaining objects. Reset closes the client before Guest RAM
 is repopulated and changes the token generation. The table remains owned

@@ -233,8 +233,46 @@ static void faults(void)
 	}
 }
 
+static void seat(void)
+{
+	assert(!connect_owner(hello, SOCK_SEQPACKET));
+	struct hd_message frame = flip(0, a);
+	struct hd_message key = { .version = HD_VERSION, .type = HD_INPUT,
+		.width = 1, .height = 30, .pitch = 1 };
+	send_msg(key, -1, 0);
+	reply(frame, HD_LATCH, -1);
+	struct hgpu_packet p = { .op = HGPU_INPUT };
+	assert(!display_request(table.display, 1, &p));
+	assert(p.count == 1 && p.ib[0].id == 1 && p.ib[0].addr == 30 && p.ib[0].bytes == 1);
+	p = (struct hgpu_packet){ .op = HGPU_DISPLAY_STATUS, .value = frame.serial };
+	assert(!display_request(table.display, 1, &p) && p.flags == HGPU_DISPLAY_READY);
+	send_msg(key, -1, 0);
+	key.width = 7;
+	send_msg(key, -1, 0);
+	p = (struct hgpu_packet){ .op = HGPU_INPUT };
+	assert(!display_request(table.display, 1, &p));
+	assert(p.count == 1 && p.ib[0].id == 7);
+	struct hd_message motion = { .version = HD_VERSION, .type = HD_INPUT,
+		.width = 2, .height = (uint32_t)-37, .pitch = 42 };
+	send_msg(motion, -1, 0);
+	send_msg((struct hd_message){ .version = HD_VERSION, .type = HD_INPUT,
+		.width = 5, .height = 4, .pitch = (1279u << 16) | 719 }, -1, 0);
+	send_msg((struct hd_message){ .version = HD_VERSION, .type = HD_INPUT,
+		.width = 6 }, -1, 0);
+	p = (struct hgpu_packet){ .op = HGPU_INPUT };
+	assert(!display_request(table.display, 1, &p));
+	assert(p.count == 3 && p.ib[0].id == 2 && (int32_t)p.ib[0].addr == -37);
+	assert(p.ib[0].bytes == 42 && p.ib[1].id == 5 && p.ib[1].addr == 4);
+	assert(p.ib[1].bytes == ((1279u << 16) | 719) && p.ib[2].id == 6);
+	p = (struct hgpu_packet){ .op = HGPU_INPUT };
+	assert(!display_request(table.display, 1, &p) && !p.count);
+	finish();
+	puts("PASS input interleaved with display callbacks and focus reset");
+}
+
 int main(void)
 {
+	seat();
 	alarm(8);
 	unsigned n = fdcount();
 	rotation();

@@ -116,7 +116,7 @@ static bool leave_page(struct menu *m, struct menu *entry)
 {
 	struct profile a = {0}, b = {0};
 	int ra = snapshot_vm(entry, &a), rb = snapshot_vm(m, &b);
-	if (ra == rb && a.ram == b.ram && a.rw == b.rw && a.kgsl == b.kgsl &&
+	if (ra == rb && a.ram == b.ram && a.rw == b.rw && a.kgsl == b.kgsl && a.vdrm == b.vdrm &&
 	    !strcmp(a.disk, b.disk) &&
 	    !strcmp(a.pins, b.pins) && !strcmp(a.dns, b.dns) && !strcmp(a.kernel, b.kernel) &&
 	    !strcmp(a.initrd, b.initrd) && !strcmp(a.append, b.append))

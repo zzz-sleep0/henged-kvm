@@ -6,7 +6,7 @@ struct profile {
 	char disk[4096], kernel[4096], initrd[4096], append[HKVM_APPEND_MAX];
 	char dns[HOSTED_DNS_SIZE], pins[128];
 	unsigned ram, rw;
-	bool kgsl;
+	bool kgsl, vdrm;
 };
 
 bool profile_references(const char *path);

@@ -44,7 +44,7 @@ check: hosted
 		python3 test-menu.py "$$t" "$(SLIRP)"
 	python3 test-console.py ./hosted
 	python3 test-account.py
-	python3 test-navigation.py
+	TEST_VDRM=$(if $(GRALLOC),1,0) python3 test-navigation.py
 	@set -e; t=$$(mktemp); trap 'rm -f "$$t"' EXIT; \
 		$(CC) $(CFLAGS) -std=gnu11 -Wall -Wextra -Werror test-machine.c image.c profile.c account.c rootfs.c machine.c gpu.c display.c buffer.c net.c virtio.c $(LDFLAGS) $(LDLIBS) -o "$$t"; \
 		python3 test-image.py "$$t"; \

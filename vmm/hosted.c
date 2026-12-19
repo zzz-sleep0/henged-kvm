@@ -5,6 +5,7 @@
 #include <arpa/inet.h>
 #include <getopt.h>
 #include <sys/ioctl.h>
+#include <sys/wait.h>
 #include <sys/stat.h>
 #include <sys/mman.h>
 #include <sys/file.h>
@@ -235,7 +236,15 @@ static void configure(struct snapshot *s, struct hkvm_config *cfg, const char *i
 	prepare_step(s, "run", "run");
 	prepare_step(s, "irq run", "irq-run");
 	boot.image = (struct hkvm_image){ s->seq, (uintptr_t)data, st.st_size };
-	if (archive || opts->append) {
+	if (opts->buffers && opts->buffers->app_uid && !strstr(boot.append, "vkms.create_default_dev=")) {
+		const char *arg = "vkms.create_default_dev=0";
+		size_t len = strlen(boot.append);
+		if (len + strlen(arg) + 2 > sizeof(boot.append))
+			fail("No space for display boot argument", NULL);
+		if (len) boot.append[len++] = ' ';
+		strcpy(boot.append + len, arg);
+	}
+	if (archive || opts->append || (opts->buffers && opts->buffers->app_uid)) {
 		if (ioctl(device_fd, HKVM_BOOT, &boot))
 			die("HKVM_BOOT");
 	} else if (ioctl(device_fd, HKVM_IMAGE, &boot.image))
@@ -250,13 +259,57 @@ static void configure(struct snapshot *s, struct hkvm_config *cfg, const char *i
 	prepare_step(s, "linux run", "linux-run");
 }
 
+/* Resolve the installed package for each launch, never persist an app UID. */
+unsigned viewer_uid(void)
+{
+#ifdef HOSTED_GRALLOC
+	int pipefd[2], status;
+	if (pipe(pipefd))
+		die("package pipe");
+	pid_t child = fork();
+	if (child < 0)
+		die("package query");
+	if (!child) {
+		close(pipefd[0]);
+		/* Binder cannot forward a private VM log or terminal to PackageManager. */
+		int nullfd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+		if (nullfd < 0 || dup2(nullfd, STDIN_FILENO) < 0 ||
+		    dup2(pipefd[1], STDOUT_FILENO) < 0 || dup2(pipefd[1], STDERR_FILENO) < 0)
+			_exit(126);
+		execl("/system/bin/cmd", "cmd", "package", "list", "packages", "-U",
+		      "--user", "0", "com.vdrm.consumer", NULL);
+		_exit(127);
+	}
+	close(pipefd[1]);
+	FILE *stream = fdopen(pipefd[0], "r");
+	if (!stream)
+		die("package response");
+	char line[256], end;
+	unsigned uid = 0, value;
+	while (fgets(line, sizeof(line), stream))
+		if (sscanf(line, "package:com.vdrm.consumer uid:%u%c", &value, &end) == 2 &&
+		    end == '\n' && value >= 10000 && value < 100000)
+			uid = value;
+	fclose(stream);
+	while (waitpid(child, &status, 0) < 0)
+		if (errno != EINTR)
+			die("package wait");
+	if (!status && uid)
+		return uid;
+	fail("VDRM Consumer unavailable for Android user 0", NULL);
+#else
+	fail("Build hosted with Android Gralloc for VDRM", NULL);
+#endif
+	return 0;
+}
+
 void hosted_usage(void)
 {
 	puts("hosted [menu]   Interactive manager / 中文菜单 (from machine/)\n"
 	     "hosted start [--cpus N] [--pin LIST] [--memory MiB] [--dns IPv4] (from machine/)\n"
 	     "Boot options: [--kernel PAIRED_IMAGE] [--initrd auto|none|FILE] [--append ARGS]\n"
 	     "Experimental: --gpu off|kgsl (trusted ARM64 Guest, real Android GPU)\n"
-	     "Experimental: --display-app UID (Android Gralloc build, run or prepare --gpu kgsl)\n"
+	     "Experimental: --display-app auto|UID (Android Gralloc build, start/run/prepare --gpu kgsl)\n"
 	     "              --prepared-seq N (reuse a prepared display VM)\n"
 	     "Experimental: --dmabuf-fd N (repeatable, foreground run --gpu kgsl only)\n"
 	     "Experimental: --display-fd N (connected Android owner socket and >=2 DMA-BUFs)\n"
@@ -396,7 +449,7 @@ int main(int argc, char **argv)
 		}
 		case 256:
 #ifdef HOSTED_GRALLOC
-			if (buffers.app_uid || (buffers.app_uid = number(optarg)) < 10000)
+			if (buffers.app_uid || (buffers.app_uid = !strcmp(optarg, "auto") ? viewer_uid() : number(optarg)) < 10000)
 				fail("Expected one Android app UID", NULL);
 			configured = true;
 			break;
@@ -445,8 +498,8 @@ int main(int argc, char **argv)
 	if (prepared.seq && (!run || !buffers.app_uid || input || pins || cfg.count ||
 			     ram_set || initrd || kernel || append))
 		fail("--prepared-seq requires run --display-app without boot configuration", NULL);
-	if (buffers.app_uid && ((!run && !prepare) || !kgsl || buffers.count || display_fd >= 0))
-		fail("--display-app requires run or prepare with --gpu kgsl without inherited buffers", NULL);
+	if (buffers.app_uid && ((!run && !prepare && !start) || !kgsl || buffers.count || display_fd >= 0))
+		fail("--display-app requires start, run or prepare with --gpu kgsl without inherited buffers", NULL);
 	if (buffers.count && (!run || !kgsl))
 		fail("--dmabuf-fd requires foreground run with --gpu kgsl", NULL);
 	if (display_fd >= 0) {

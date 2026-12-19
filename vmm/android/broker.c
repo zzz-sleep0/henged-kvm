@@ -176,3 +176,15 @@ JNIEXPORT void JNICALL Java_org_hosted_linux_Broker_window(JNIEnv *env, jclass c
 	}
 	pthread_mutex_unlock(&v->lock);
 }
+
+JNIEXPORT void JNICALL Java_org_hosted_linux_Broker_input(JNIEnv *env, jclass cls,
+							 jint type, jint a, jint b)
+{
+	struct view *v = &display;
+	struct hd_message m = { .version = HD_VERSION, .type = HD_INPUT,
+		.width = type, .height = a, .pitch = b };
+	pthread_mutex_lock(&v->lock);
+	if (v->client >= 0)
+		send(v->client, &m, sizeof(m), MSG_DONTWAIT | MSG_NOSIGNAL);
+	pthread_mutex_unlock(&v->lock);
+}
