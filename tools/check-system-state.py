@@ -169,7 +169,8 @@ def main():
                         ("HOSTED_CALL_CONSOLE_RX", "38"),
                         ("HOSTED_CALL_VIRTIO", "40"),
                         ("HOSTED_CALL_IPI", "41"),
-                        ("HOSTED_CALL_LAST", "42")):
+                        ("HOSTED_CALL_GPU_MODEL", "42"),
+                        ("HOSTED_CALL_LAST", "43")):
         if abi.get(name) != value:
             sys.exit(f"ABI must define {name}={value}")
     if args.linux:
