@@ -24,8 +24,16 @@
 #define HK_USER_ADDR 2
 #define HK_DMABUF 3
 #define HK_CACHE_FLUSH 3
+#define HK_SYNC_TIMESTAMP 0
+#define HK_SYNC_FENCE 1
+#define HK_EVENT_FENCE 2
 #define HK_NORMAL_CONTEXT 0x13
 
+struct hk_event {
+	__s32 type;
+	__u32 timestamp, context, pad;
+	__u64 priv, len;
+};
 struct hk_wait { __u32 context, timestamp, timeout; };
 struct hk_timestamp { __u32 context, type, timestamp; };
 struct hk_create { __u32 flags, context; };
@@ -82,6 +90,7 @@ struct hk_submit {
 #define HK_CREATE    _IOWR(0x09, 0x13, struct hk_create)
 #define HK_DESTROY   _IOW(0x09, 0x14, struct hk_destroy)
 #define HK_TIMESTAMP _IOWR(0x09, 0x16, struct hk_timestamp)
+#define HK_EVENT     _IOWR(0x09, 0x33, struct hk_event)
 #define HK_ALLOC     _IOWR(0x09, 0x34, struct hk_alloc)
 #define HK_FREE      _IOWR(0x09, 0x35, struct hk_free)
 #define HK_NEW       _IOWR(0x09, 0x45, struct hk_new)

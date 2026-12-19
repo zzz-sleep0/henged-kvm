@@ -1,12 +1,12 @@
 diff --git a/arch/arm64/Kconfig.hosted b/arch/arm64/Kconfig.hosted
-index bc0de6708..005503a53 100644
+index bc0de6708..281fba7fb 100644
 --- a/arch/arm64/Kconfig.hosted
 +++ b/arch/arm64/Kconfig.hosted
 @@ -24,6 +24,7 @@ config HOSTED
  	depends on ARM64
  	select MMU
  	select ARCH_HAS_VMAP_STACK
-+	select DMA_SHARED_BUFFER
++	select SYNC_FILE
  	help
  	  Build the kernel so it can run as a guest of another Linux kernel
  	  instead of on bare metal.
@@ -209,10 +209,10 @@ index 000000000..b17933637
 +u64 hosted_dmabuf_token(struct dma_buf *buf);
 +#endif
 diff --git a/arch/arm64/machine/kgsl.c b/arch/arm64/machine/kgsl.c
-index 33217abc2..4ff122949 100644
+index 33217abc2..879c7005d 100644
 --- a/arch/arm64/machine/kgsl.c
 +++ b/arch/arm64/machine/kgsl.c
-@@ -1,6 +1,7 @@
+@@ -1,24 +1,30 @@
  // SPDX-License-Identifier: GPL-2.0-only
  /* Native ARM64 KGSL frontend for trusted, opt-in Hosted guests. Only typed
 - * requests cross the boundary. BOs are normal guest pages, never host PFNs.
@@ -221,7 +221,18 @@ index 33217abc2..4ff122949 100644
   */
  #include <linux/fs.h>
  #include <linux/hosted-gpu.h>
-@@ -16,9 +17,11 @@
+ #include <linux/init.h>
++#include <linux/jiffies.h>
++#include <linux/ktime.h>
+ #include <linux/kgsl-info.h>
+ #include <linux/kgsl-native.h>
+ #include <linux/miscdevice.h>
+ #include <linux/mm.h>
+ #include <linux/mutex.h>
+ #include <linux/slab.h>
++#include <linux/sync_file.h>
+ #include <linux/uaccess.h>
+ #include <linux/vmalloc.h>
  #include <linux/xarray.h>
  #include <asm/hosted.h>
  #include <asm/io.h>
@@ -233,7 +244,7 @@ index 33217abc2..4ff122949 100644
  	struct hk_info info;
  };
  
-@@ -86,7 +89,10 @@ static int gpu_open(struct inode *inode, struct file *file)
+@@ -86,7 +92,10 @@ static int gpu_open(struct inode *inode, struct file *file)
  
  static void delete_bo(struct gpu_bo *bo)
  {
@@ -245,7 +256,7 @@ index 33217abc2..4ff122949 100644
  	kfree(bo);
  }
  
-@@ -142,17 +148,25 @@ static struct hgpu_pages *page_chain(void *data, size_t len)
+@@ -142,17 +151,25 @@ static struct hgpu_pages *page_chain(void *data, size_t len)
  	return head;
  }
  
@@ -274,7 +285,7 @@ index 33217abc2..4ff122949 100644
  	p.size = PAGE_ALIGN(size);
  	mutex_lock(&c->lock);
  	if (c->objects >= HGPU_MAX_OBJECTS || c->bytes + p.size > HGPU_MAX_BYTES)
-@@ -160,28 +174,38 @@ static int create_bo(struct gpu_client *c, u64 size, u64 flags, struct hk_info *
+@@ -160,28 +177,38 @@ static int create_bo(struct gpu_client *c, u64 size, u64 flags, struct hk_info *
  	bo = kzalloc(sizeof(*bo), GFP_KERNEL);
  	if (!bo)
  		goto done;
@@ -324,7 +335,7 @@ index 33217abc2..4ff122949 100644
  fail:
  	delete_bo(bo);
  done:
-@@ -220,7 +244,7 @@ static int gpu_mmap(struct file *file, struct vm_area_struct *vma)
+@@ -220,7 +247,7 @@ static int gpu_mmap(struct file *file, struct vm_area_struct *vma)
  		return -EINVAL;
  	mutex_lock(&c->lock);
  	bo = xa_load(&c->buffers, vma->vm_pgoff);
@@ -333,7 +344,7 @@ index 33217abc2..4ff122949 100644
  		vm_flags_clear(vma, VM_MAYEXEC);
  		ret = remap_vmalloc_range(vma, bo->data, 0);
  	}
-@@ -228,6 +252,55 @@ static int gpu_mmap(struct file *file, struct vm_area_struct *vma)
+@@ -228,6 +255,55 @@ static int gpu_mmap(struct file *file, struct vm_area_struct *vma)
  	return ret;
  }
  
@@ -389,7 +400,104 @@ index 33217abc2..4ff122949 100644
  static int property(struct gpu_client *c, const struct hk_getproperty *prop)
  {
  	struct hgpu_packet p = { .op = HGPU_PROPERTY, .id = prop->type };
-@@ -311,6 +384,8 @@ static long gpu_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+@@ -256,6 +332,68 @@ static int property(struct gpu_client *c, const struct hk_getproperty *prop)
+ 	return copy_to_user(dest, &p.value, width) ? -EFAULT : 0;
+ }
+ 
++/* Sync fds name files in the Guest. Resolve them here, before taking the
++ * client mutex or entering the VMM, so their producer is free to make progress.
++ */
++static int wait_input_fence(u64 address)
++{
++	struct dma_fence *fence;
++	long left;
++	int fd, status;
++
++	if (copy_from_user(&fd, u64_to_user_ptr(address), sizeof(fd)))
++		return -EFAULT;
++	fence = sync_file_get_fence(fd);
++	if (!fence)
++		return -EINVAL;
++	left = dma_fence_wait_timeout(fence, true, msecs_to_jiffies(1500));
++	status = left > 0 ? dma_fence_get_status(fence) : left;
++	dma_fence_put(fence);
++	if (status < 0)
++		return status;
++	return status ? 0 : -ETIMEDOUT;
++}
++
++/* The current backend retires every submission synchronously. Only report a
++ * completed sync_file after the owning KGSL context confirms that timestamp.
++ * This is GPU completion, never permission to reuse a displayed buffer.
++ */
++static int export_completion(struct gpu_client *c, const struct hk_event *event)
++{
++	struct hgpu_packet p = { .op = HGPU_WAIT, .context = event->context,
++		.timestamp = event->timestamp, .value = 1500 };
++	struct dma_fence *fence;
++	struct sync_file *sync;
++	int fd, ret;
++
++	if (event->type != HK_EVENT_FENCE || event->len != sizeof(fd))
++		return -EOPNOTSUPP;
++	if (!event->context)
++		return -EINVAL;
++	ret = exchange(c, &p);
++	if (ret)
++		return ret;
++	fence = dma_fence_allocate_private_stub(ktime_get());
++	if (!fence)
++		return -ENOMEM;
++	sync = sync_file_create(fence);
++	dma_fence_put(fence);
++	if (!sync)
++		return -ENOMEM;
++	fd = get_unused_fd_flags(O_CLOEXEC);
++	if (fd < 0) {
++		fput(sync->file);
++		return fd;
++	}
++	if (copy_to_user(u64_to_user_ptr(event->priv), &fd, sizeof(fd))) {
++		put_unused_fd(fd);
++		fput(sync->file);
++		return -EFAULT;
++	}
++	fd_install(fd, sync->file);
++	return 0;
++}
++
+ static int submit(struct gpu_client *c, struct hk_submit *cmd)
+ {
+ 	struct hgpu_packet p = { .op = HGPU_SUBMIT, .context = cmd->context,
+@@ -276,14 +414,20 @@ static int submit(struct gpu_client *c, struct hk_submit *cmd)
+ 			return -EINVAL;
+ 		if (copy_from_user(&sync, u64_to_user_ptr(cmd->synclist), sizeof(sync)))
+ 			return -EFAULT;
+-		if (sync.type || sync.size != sizeof(ts))
++		if (sync.type == HK_SYNC_FENCE && sync.size == sizeof(int)) {
++			ret = wait_input_fence(sync.priv);
++			if (ret)
++				return ret;
++		} else if (sync.type == HK_SYNC_TIMESTAMP && sync.size == sizeof(ts)) {
++			if (copy_from_user(ts, u64_to_user_ptr(sync.priv), sizeof(ts)))
++				return -EFAULT;
++			p.id = ts[0];
++			p.timestamp = ts[1];
++			if (!p.id)
++				return -EINVAL;
++		} else {
+ 			return -EOPNOTSUPP;
+-		if (copy_from_user(ts, u64_to_user_ptr(sync.priv), sizeof(ts)))
+-			return -EFAULT;
+-		p.id = ts[0];
+-		p.timestamp = ts[1];
+-		if (!p.id)
+-			return -EINVAL;
++		}
+ 	}
+ 	for (i = 0; i < p.count; i++) {
+ 		struct hk_command ib;
+@@ -311,12 +455,15 @@ static long gpu_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
  		struct hk_getproperty prop;
  		struct hk_alloc alloc;
  		struct hk_new obj;
@@ -398,7 +506,14 @@ index 33217abc2..4ff122949 100644
  		struct hk_free release;
  		struct hk_drop drop;
  		struct hk_info info;
-@@ -326,6 +401,8 @@ static long gpu_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+ 		struct hk_create create;
+ 		struct hk_destroy destroy;
+ 		struct hk_submit submit;
++		struct hk_event event;
+ 		struct hk_wait wait;
+ 		struct hk_timestamp ts;
+ 	} u;
+@@ -326,12 +473,15 @@ static long gpu_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
  	case HK_GETPROPERTY:
  	case HK_ALLOC:
  	case HK_NEW:
@@ -407,7 +522,14 @@ index 33217abc2..4ff122949 100644
  	case HK_FREE:
  	case HK_DROP:
  	case HK_INFO:
-@@ -344,7 +421,7 @@ static long gpu_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+ 	case HK_CREATE:
+ 	case HK_DESTROY:
+ 	case HK_SUBMIT:
++	case HK_EVENT:
+ 	case HK_WAIT:
+ 	case HK_TIMESTAMP:
+ 		break;
+@@ -344,7 +494,7 @@ static long gpu_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
  	case HK_GETPROPERTY:
  		return property(c, &u.prop);
  	case HK_ALLOC:
@@ -416,7 +538,7 @@ index 33217abc2..4ff122949 100644
  		if (ret)
  			return ret;
  		u.alloc = (struct hk_alloc){ .size = info.size, .mmapsize = info.size,
-@@ -353,12 +430,19 @@ static long gpu_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+@@ -353,12 +503,19 @@ static long gpu_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
  	case HK_NEW:
  		if (u.obj.metadata_len || u.obj.va_len)
  			return -EOPNOTSUPP;
@@ -437,7 +559,16 @@ index 33217abc2..4ff122949 100644
  	case HK_FREE:
  		return free_bo(c, u.release.id);
  	case HK_DROP:
-@@ -412,7 +496,7 @@ static long gpu_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+@@ -387,6 +544,8 @@ static long gpu_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+ 		p.op = HGPU_DESTROY;
+ 		p.context = u.destroy.context;
+ 		return exchange(c, &p);
++	case HK_EVENT:
++		return export_completion(c, &u.event);
+ 	case HK_SUBMIT:
+ 		ret = submit(c, &u.submit);
+ 		if (ret)
+@@ -412,7 +571,7 @@ static long gpu_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
  	}
  	if (!copy_to_user(user, &u, _IOC_SIZE(cmd)))
  		return 0;
@@ -462,19 +593,29 @@ index 5525e57be..d0ea7fdf4 100644
  
  struct hgpu_pages {
 diff --git a/include/linux/kgsl-native.h b/include/linux/kgsl-native.h
-index 77749d1e3..1b0d8cf83 100644
+index 77749d1e3..2bad21ad6 100644
 --- a/include/linux/kgsl-native.h
 +++ b/include/linux/kgsl-native.h
-@@ -22,6 +22,8 @@
+@@ -22,8 +22,18 @@
  #define HK_SUBMIT_IB 4
  #define HK_IB 1
  #define HK_USER_ADDR 2
 +#define HK_DMABUF 3
 +#define HK_CACHE_FLUSH 3
++#define HK_SYNC_TIMESTAMP 0
++#define HK_SYNC_FENCE 1
++#define HK_EVENT_FENCE 2
  #define HK_NORMAL_CONTEXT 0x13
  
++struct hk_event {
++	__s32 type;
++	__u32 timestamp, context, pad;
++	__u64 priv, len;
++};
  struct hk_wait { __u32 context, timestamp, timeout; };
-@@ -50,6 +52,15 @@ struct hk_import {
+ struct hk_timestamp { __u32 context, type, timestamp; };
+ struct hk_create { __u32 flags, context; };
+@@ -50,6 +60,15 @@ struct hk_import {
  	__u64 priv, priv_len, flags;
  	__u32 type, id;
  };
@@ -490,7 +631,14 @@ index 77749d1e3..1b0d8cf83 100644
  struct hk_command {
  	__u64 offset, gpuaddr, size;
  	__u32 flags, id;
-@@ -77,6 +88,7 @@ struct hk_submit {
+@@ -71,12 +90,14 @@ struct hk_submit {
+ #define HK_CREATE    _IOWR(0x09, 0x13, struct hk_create)
+ #define HK_DESTROY   _IOW(0x09, 0x14, struct hk_destroy)
+ #define HK_TIMESTAMP _IOWR(0x09, 0x16, struct hk_timestamp)
++#define HK_EVENT     _IOWR(0x09, 0x33, struct hk_event)
+ #define HK_ALLOC     _IOWR(0x09, 0x34, struct hk_alloc)
+ #define HK_FREE      _IOWR(0x09, 0x35, struct hk_free)
+ #define HK_NEW       _IOWR(0x09, 0x45, struct hk_new)
  #define HK_DROP      _IOW(0x09, 0x46, struct hk_drop)
  #define HK_INFO      _IOWR(0x09, 0x47, struct hk_info)
  #define HK_IMPORT    _IOWR(0x09, 0x48, struct hk_import)
