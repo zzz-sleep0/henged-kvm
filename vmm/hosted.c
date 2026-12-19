@@ -255,7 +255,7 @@ void hosted_usage(void)
 	     "hosted start [--cpus N] [--pin LIST] [--memory MiB] [--dns IPv4] (from machine/)\n"
 	     "Boot options: [--kernel PAIRED_IMAGE] [--initrd auto|none|FILE] [--append ARGS]\n"
 	     "Experimental: --gpu off|kgsl (trusted ARM64 Guest, real Android GPU)\n"
-	     "Experimental: --dmabuf-fd N (repeatable with --gpu kgsl, exclusive inherited fds)\n"
+	     "Experimental: --dmabuf-fd N (repeatable, foreground run --gpu kgsl only)\n"
 	     "Managed disk override: --disk FILE [--writable]\n"
 	     "hosted start-loaded [start options]  Use an already loaded backend\n"
 	     "hosted disk list | import NAME PATH | use NAME | default | delete NAME confirm\n"
@@ -407,8 +407,10 @@ int main(int argc, char **argv)
 	bool run = !strcmp(action, "run"), prepare = !strcmp(action, "prepare");
 	bool preloaded = !strcmp(action, "start-loaded");
 	bool start = preloaded || !strcmp(action, "start");
-	if (buffers.count && !kgsl)
-		fail("--dmabuf-fd requires --gpu kgsl", NULL);
+	/* The owner uses VMM exit as its hand-back point. A daemonized
+	 * start would return while the child still owns the buffers. */
+	if (buffers.count && (!run || !kgsl))
+		fail("--dmabuf-fd requires foreground run with --gpu kgsl", NULL);
 	if (!strcmp(action, "menu")) {
 		if (input || path || dns || writable || configured)
 			fail("Set launch options in the menu or use start", NULL);

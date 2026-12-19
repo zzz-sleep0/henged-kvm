@@ -69,7 +69,12 @@ with tempfile.NamedTemporaryFile() as disk:
                  ["--gpu", "other"], ["--gpu", "kgsl", "--gpu", "off"]):
         result = subprocess.run(run + args, capture_output=True, text=True, timeout=3)
         assert result.returncode and "Disk image is busy" not in result.stderr, result
+    for fd in ("2", str(disk.fileno()), "2147483648"):
+        result = subprocess.run(run + ["--gpu", "kgsl", "--dmabuf-fd", fd],
+                                pass_fds=(disk.fileno(),), capture_output=True, text=True, timeout=3)
+        assert result.returncode and "--dmabuf-fd" in result.stderr, result
 print("PASS read-only and writable image locking")
+print("PASS DMA-BUF CLI rejects stdio, regular files and out-of-range fds")
 
 with tempfile.TemporaryDirectory() as tmp:
     import hashlib

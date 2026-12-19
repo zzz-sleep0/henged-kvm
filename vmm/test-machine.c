@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include <assert.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -8,12 +9,69 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #include "machine.h"
+#include "buffer.h"
+#include "../abi/hosted-gpu.h"
 #include "../abi/hosted-abi.h"
 #include <linux/virtio_blk.h>
 #include "../abi/hosted-io.h"
 
 #include "image.h"
 #include <sys/stat.h>
+
+/* Exercise discovery and reset over the actual frame loop. No KGSL
+ * client is opened, so this works on build hosts without a GPU. */
+static void test_buffer_frames(int disk, unsigned count)
+{
+	struct buffer_table buffers = { .count = count, .slots = {{ .fd = 51, .size = 4096 }} };
+	struct hosted_io_header h;
+	struct {
+		struct hosted_io_header h;
+		struct hgpu_packet p;
+	} message;
+	int s[2], status;
+
+	if (count)
+		assert(machine_run(-1, disk, 7, false, &buffers) < 0 && errno == EINVAL);
+	assert(!socketpair(AF_UNIX, SOCK_SEQPACKET, 0, s));
+	pid_t pid = fork();
+	assert(pid >= 0);
+	if (!pid) {
+		close(s[0]);
+		int null = open("/dev/null", O_RDONLY);
+		assert(null >= 0 && dup2(null, STDIN_FILENO) == STDIN_FILENO);
+		_exit(machine_run(s[1], disk, 7, true, &buffers) != 0);
+	}
+	close(s[1]);
+	assert(read(s[0], &h, sizeof(h)) == sizeof(h));
+	assert(h.type == HIO_GPU_ATTACH && h.id == HGPU_VERSION && !h.len &&
+	       h.slot == (count ? HIO_GPU_DMABUF : 0));
+	assert(read(s[0], &h, sizeof(h)) == sizeof(h));
+	assert(h.type == HIO_VIO_ATTACH && h.slot == HVI_DISK);
+	assert(read(s[0], &h, sizeof(h)) == sizeof(h));
+	assert(h.type == HIO_RUN && h.id == 7 && !h.slot);
+	uint64_t token = 0;
+	for (unsigned i = 0; i < 3; i++) {
+		unsigned op = i == 1 ? HGPU_RESET : HGPU_BUFFER_QUERY;
+		message.h = (struct hosted_io_header){ HIO_VERSION, HIO_GPU_EXIT,
+			sizeof(message.p), 8 + i, 0 };
+		message.p = (struct hgpu_packet){ .op = op };
+		assert(write(s[0], &message, sizeof(message)) == sizeof(message));
+		assert(read(s[0], &message, sizeof(message)) == sizeof(message));
+		assert(message.h.type == HIO_GPU_REPLY && message.h.id == 8 + i &&
+		       message.h.len == sizeof(message.p) && !message.h.slot && message.p.op == op);
+		if (op == HGPU_RESET)
+			assert(!message.p.status);
+		else if (!count)
+			assert(message.p.status == -ENODEV && !message.p.value && !message.p.count);
+		else {
+			assert(!message.p.status && message.p.count == 1 && message.p.size == 4096);
+			assert(message.p.value && message.p.value != token && message.p.value != 51);
+			token = message.p.value;
+		}
+	}
+	close(s[0]);
+	assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status));
+}
 
 int main(int argc, char **argv)
 {
@@ -56,6 +114,8 @@ int main(int argc, char **argv)
 	assert(!pipe(output) && !pipe(input));
 	assert(!ftruncate(fileno(disk), 4096));
 	unsetenv("HOSTED_DNS");
+	test_buffer_frames(fileno(disk), 0);
+	test_buffer_frames(fileno(disk), 1);
 	pid = fork();
 	assert(pid >= 0);
 	if (!pid) {
@@ -92,6 +152,7 @@ int main(int argc, char **argv)
 	close(input[1]);
 	close(s[0]);
 	assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status));
+	puts("PASS DMA-BUF opt-in, VirtIO coexistence and token rollover on the VM stream");
 	puts("PASS VMM framed run, VirtIO attach and configuration, binary TX/RX and EOF");
 	return 0;
 }
