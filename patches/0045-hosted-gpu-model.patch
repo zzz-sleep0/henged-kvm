@@ -1,6 +1,6 @@
 --- a/include/linux/hosted-abi.h
 +++ b/include/linux/hosted-abi.h
-@@ -88,7 +88,12 @@
+@@ -88,7 +88,14 @@
  #define HOSTED_CALL_CONSOLE_RX		38	/* no args, 0 empty or byte + 1 */
  #define HOSTED_CALL_VIRTIO		40	/* op, slot, argument */
  #define HOSTED_CALL_IPI		41	/* target vCPU, ARM64 IPI number */
@@ -10,6 +10,8 @@
 +#define HOSTED_MODEL_PROBE		0
 +#define HOSTED_MODEL_START		1
 +#define HOSTED_MODEL_BYTE		2
++#define HOSTED_MODEL_CLOSE		3
++#define HOSTED_MODEL_SESSIONS		16
 +#define HOSTED_MODEL_MAX		64
  
  /* Fixed split queues, 16-byte alignment, one 4 KiB page per queue. */
@@ -48,83 +50,82 @@
  obj-$(CONFIG_PRINTK)	+= console.o
 --- /dev/null
 +++ b/arch/arm64/machine/model.c
-@@ -0,0 +1,99 @@
+@@ -0,0 +1,98 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +#include <linux/delay.h>
 +#include <linux/fs.h>
 +#include <linux/hosted-abi.h>
 +#include <linux/init.h>
 +#include <linux/miscdevice.h>
-+#include <linux/mutex.h>
++#include <linux/uaccess.h>
 +#include <linux/slab.h>
 +#include <asm/hosted.h>
 +
-+struct model_snapshot {
-+	size_t len;
-+	u8 bytes[HOSTED_MODEL_MAX];
++struct model_handle {
++	long id;
 +};
-+
-+static DEFINE_MUTEX(model_lock);
 +
 +static int model_open(struct inode *inode, struct file *file)
 +{
-+	struct model_snapshot *s;
-+	long id, val;
-+	int ret, tries = 100;
++	struct model_handle *h;
++	long id;
 +
 +	if (file->f_mode & FMODE_WRITE)
 +		return -EACCES;
-+	if (file->f_flags & O_NONBLOCK)
-+		return -EAGAIN;
-+	s = kzalloc(sizeof(*s), GFP_KERNEL);
-+	if (!s)
++	h = kmalloc(sizeof(*h), GFP_KERNEL);
++	if (!h)
 +		return -ENOMEM;
-+	ret = mutex_lock_interruptible(&model_lock);
-+	if (ret)
-+		goto free;
 +	id = hosted_gpu_model(HOSTED_MODEL_START, 0, 0);
 +	if (id <= 0) {
-+		ret = id ?: -EIO;
-+		goto unlock;
++		kfree(h);
++		return id ?: -EIO;
 +	}
-+	for (;;) {
-+		val = hosted_gpu_model(HOSTED_MODEL_BYTE,
-+				  id, s->len);
-+		if (val == -EAGAIN && tries-- > 0) {
-+			if (msleep_interruptible(10)) {
-+				ret = -EINTR;
-+				goto unlock;
-+			}
-+			continue;
-+		}
-+		if (!val)
-+			break;
-+		if (val < 0 || val > 256 || s->len >= sizeof(s->bytes)) {
-+			ret = val == -EAGAIN ? -ETIMEDOUT : -EIO;
-+			goto unlock;
-+		}
-+		s->bytes[s->len++] = val - 1;
-+	}
-+	file->private_data = s;
-+	mutex_unlock(&model_lock);
++	h->id = id;
++	file->private_data = h;
 +	return nonseekable_open(inode, file);
-+unlock:
-+	mutex_unlock(&model_lock);
-+free:
-+	kfree(s);
-+	return ret;
 +}
 +
 +static ssize_t model_read(struct file *file, char __user *buf, size_t n, loff_t *pos)
 +{
-+	struct model_snapshot *s = file->private_data;
++	struct model_handle *h = file->private_data;
++	u8 bytes[HOSTED_MODEL_MAX];
++	size_t len = 0;
++	int tries = 100;
 +
-+	return simple_read_from_buffer(buf, n, pos, s->bytes, s->len);
++	if (*pos < 0)
++		return -EINVAL;
++	if (*pos >= HOSTED_MODEL_MAX || !n)
++		return 0;
++	while (len < n && *pos + len < HOSTED_MODEL_MAX) {
++		long v = hosted_gpu_model(HOSTED_MODEL_BYTE, h->id, *pos + len);
++
++		if (v == -EAGAIN) {
++			if (file->f_flags & O_NONBLOCK)
++				return -EAGAIN;
++			if (!tries--)
++				return -ETIMEDOUT;
++			if (msleep_interruptible(10))
++				return -EINTR;
++			continue;
++		}
++		if (!v)
++			break;
++		if (v < 0 || v > 256)
++			return -EIO;
++		bytes[len++] = v - 1;
++	}
++	if (copy_to_user(buf, bytes, len))
++		return -EFAULT;
++	*pos += len;
++	return len;
 +}
 +
 +static int model_release(struct inode *inode, struct file *file)
 +{
-+	kfree(file->private_data);
++	struct model_handle *h = file->private_data;
++
++	hosted_gpu_model(HOSTED_MODEL_CLOSE, h->id, 0);
++	kfree(h);
 +	return 0;
 +}
 +
@@ -143,7 +144,7 @@
 +
 +static int __init model_init(void)
 +{
-+	if (hosted_gpu_model(HOSTED_MODEL_PROBE, 0, 0))
++	if (hosted_gpu_model(HOSTED_MODEL_PROBE, 0, 0) != HOSTED_MODEL_SESSIONS)
 +		return 0;
 +	return misc_register(&model_dev);
 +}

@@ -546,6 +546,7 @@ static void preflight(struct work_struct *work)
 done:
 	finish(&state, &pending, rc);
 	if (vm.io) {
+		hosted_model_reset();
 		hosted_io_end(vm.io);
 		vm.io = NULL;
 	}
