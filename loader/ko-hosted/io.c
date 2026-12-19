@@ -228,7 +228,7 @@ long hosted_io_gpu(struct hosted_io *io, u64 op, u64 gpa, u64 pages)
 		return -ENODEV;
 	if (op == HGPU_PROBE)
 		return !gpa && !pages ? HGPU_VERSION : -EINVAL;
-	if (op == HGPU_RESET || op > HGPU_BUFFER_FLUSH || irqs_disabled() || in_atomic())
+	if (op == HGPU_RESET || op > HGPU_DISPLAY_STATUS || irqs_disabled() || in_atomic())
 		return -EINVAL;
 	if (op >= HGPU_BUFFER_QUERY && !io->gpu_buffers)
 		return -ENODEV;
@@ -251,6 +251,12 @@ long hosted_io_gpu(struct hosted_io *io, u64 op, u64 gpa, u64 pages)
 	io->gpu_mapped = false;
 	io->slot = 0;
 	rc = exchange_exit(io, true);
+	/* KMS has already swapped state. It cannot return an ordinary errno
+	 * and let userspace reuse a frame which Android may still own. */
+	if (rc && (op == HGPU_DISPLAY_FLIP || op == HGPU_DISPLAY_STATUS)) {
+		io->gpu_broken = true;
+		rc = -ESHUTDOWN;
+	}
 	if (!rc)
 		memcpy(page_address(page), &io->gpu_msg, sizeof(io->gpu_msg));
 	io->gpu_pages = 0;

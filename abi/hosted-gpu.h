@@ -20,6 +20,10 @@
 #define HGPU_ALLOC_NATIVE 0U
 #define HGPU_ALLOC_DMABUF 1U
 
+/* Optional scanout. QUERY.flags advertises it only to a capable guest. */
+#define HGPU_HAS_DISPLAY 1U
+#define HGPU_DISPLAY_READY 1U
+
 enum hgpu_op {
 	HGPU_PROBE = 0,
 	HGPU_OPEN = 1,
@@ -37,6 +41,9 @@ enum hgpu_op {
 	HGPU_BUFFER_QUERY = 12, /* id=index -> count, size, value=boot token */
 	HGPU_BUFFER_IMPORT = 13, /* value=token, size, flags -> id, addr, flags */
 	HGPU_BUFFER_FLUSH = 14, /* id, size, one whole imported BO */
+	HGPU_DISPLAY_INFO = 15, /* -> id=width, context=height, size=pitch bytes */
+	HGPU_DISPLAY_FLIP = 16, /* addr=previous, value=next token (0=off) -> value=seq */
+	HGPU_DISPLAY_STATUS = 17, /* value=seq -> flags=HGPU_DISPLAY_READY or 0 */
 };
 
 struct hgpu_pages {
