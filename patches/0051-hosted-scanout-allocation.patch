@@ -1,0 +1,256 @@
+diff --git a/arch/arm64/machine/display.c b/arch/arm64/machine/display.c
+index df5a9c05b..63cb0424e 100644
+--- a/arch/arm64/machine/display.c
++++ b/arch/arm64/machine/display.c
+@@ -23,6 +23,7 @@
+ #include <drm/drm_ioctl.h>
+ #include <drm/drm_plane_helper.h>
+ #include <drm/drm_probe_helper.h>
++#include <uapi/drm/hosted_drm.h>
+ 
+ #include "dmabuf.h"
+ 
+@@ -90,6 +91,35 @@ static struct drm_gem_object *hosted_import(struct drm_device *dev, struct dma_b
+ 	return &gem->base;
+ }
+ 
++static int hosted_create(struct drm_device *dev, void *data, struct drm_file *file)
++{
++	struct drm_hosted_create *req = data;
++	struct hosted_display *d = to_display(dev);
++	struct drm_gem_object *obj;
++	struct dma_buf *buf;
++	int ret;
++
++	if (req->width != d->mode.hdisplay || req->height != d->mode.vdisplay ||
++	    (req->format != DRM_FORMAT_XRGB8888 && req->format != DRM_FORMAT_ARGB8888) ||
++	    req->flags)
++		return -EINVAL;
++	buf = hosted_dmabuf_acquire();
++	if (IS_ERR(buf))
++		return PTR_ERR(buf);
++	obj = hosted_import(dev, buf);
++	dma_buf_put(buf);
++	if (IS_ERR(obj))
++		return PTR_ERR(obj);
++	req->pitch = d->pitch;
++	ret = drm_gem_handle_create(file, obj, &req->handle);
++	drm_gem_object_put(obj);
++	return ret;
++}
++
++static const struct drm_ioctl_desc hosted_ioctls[] = {
++	DRM_IOCTL_DEF_DRV(HOSTED_CREATE, hosted_create, DRM_AUTH),
++};
++
+ static struct drm_framebuffer *
+ hosted_fb_create(struct drm_device *dev, struct drm_file *file,
+ 		 const struct drm_format_info *info, const struct drm_mode_fb_cmd2 *cmd)
+@@ -239,6 +269,8 @@ DEFINE_DRM_GEM_FOPS(hosted_fops);
+ static const struct drm_driver hosted_drm_driver = {
+ 	.driver_features = DRIVER_MODESET | DRIVER_GEM | DRIVER_ATOMIC,
+ 	.fops = &hosted_fops,
++	.ioctls = hosted_ioctls,
++	.num_ioctls = ARRAY_SIZE(hosted_ioctls),
+ 	.gem_prime_import = hosted_import,
+ 	.name = "hosted",
+ 	.desc = "Hosted scanout",
+diff --git a/arch/arm64/machine/dmabuf.c b/arch/arm64/machine/dmabuf.c
+index 64c9b3f22..20234e2d0 100644
+--- a/arch/arm64/machine/dmabuf.c
++++ b/arch/arm64/machine/dmabuf.c
+@@ -1,8 +1,9 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ /* One immutable table per boot. A VMM reference holds the original DMA-BUF;
+- * Guest users and drivers get references to its single, local proxy file.
++ * An offscreen proxy is boot-long. A scanout proxy lasts for one BO lease.
+  * The two kernels have independent struct page, fd and dma_resv namespaces.
+  */
++#include <linux/bitmap.h>
+ #include <linux/hosted-gpu.h>
+ #include <linux/init.h>
+ #include <linux/miscdevice.h>
+@@ -15,12 +16,13 @@
+ #include "dmabuf.h"
+ 
+ struct hosted_slot {
+-	u64 token;
++	u64 token, size;
+ 	struct dma_buf *buf;
+ };
+ 
+ static struct hosted_slot slots[HBUF_MAX_SLOTS] __ro_after_init;
+ static unsigned int nr_slots __ro_after_init;
++static DECLARE_BITMAP(in_use, HBUF_MAX_SLOTS);
+ 
+ /* A foreign device must never DMA to a fabricated scatterlist of host PFNs.
+  * Hosted importers bind by token; they do not use the Guest DMA API. */
+@@ -42,7 +44,9 @@ static void no_unmap(struct dma_buf_attachment *a, struct sg_table *sg,
+ 
+ static void release_slot(struct dma_buf *buf)
+ {
+-	/* The slot belongs to the boot, not a device client. */
++	const struct hosted_slot *slot = buf->priv;
++
++	clear_bit_unlock(slot - slots, in_use);
+ }
+ 
+ static int reject_cpu(struct dma_buf *buf, enum dma_data_direction dir)
+@@ -59,6 +63,39 @@ static const struct dma_buf_ops hosted_ops = {
+ 	.end_cpu_access = reject_cpu,
+ };
+ 
++static struct dma_buf *export_slot(unsigned int i)
++{
++	DEFINE_DMA_BUF_EXPORT_INFO(info);
++	struct dma_buf *buf;
++
++	if (test_and_set_bit_lock(i, in_use))
++		return ERR_PTR(-EBUSY);
++	info.exp_name = "hosted";
++	info.ops = &hosted_ops;
++	info.size = slots[i].size;
++	info.flags = O_RDWR;
++	info.priv = &slots[i];
++	buf = dma_buf_export(&info);
++	if (IS_ERR(buf))
++		clear_bit_unlock(i, in_use);
++	return buf;
++}
++
++/* A KMS framebuffer, a PRIME fd and a KGSL mapping all pin the same
++ * export independently. Do not infer release from GEM handle closure. */
++struct dma_buf *hosted_dmabuf_acquire(void)
++{
++	unsigned int i;
++
++	for (i = 0; i < nr_slots; i++) {
++		struct dma_buf *buf = export_slot(i);
++
++		if (buf != ERR_PTR(-EBUSY))
++			return buf;
++	}
++	return ERR_PTR(-ENOSPC);
++}
++
+ u64 hosted_dmabuf_token(struct dma_buf *buf)
+ {
+ 	const struct hosted_slot *slot;
+@@ -117,8 +154,6 @@ static int __init hosted_dmabuf_init(void)
+ 	if (!p)
+ 		return -ENOMEM;
+ 	for (i = 0; i < count; i++) {
+-		DEFINE_DMA_BUF_EXPORT_INFO(info);
+-		struct dma_buf *buf;
+ 		unsigned int j;
+ 
+ 		*p = (struct hgpu_packet){ .op = HGPU_BUFFER_QUERY, .id = i };
+@@ -145,38 +180,47 @@ static int __init hosted_dmabuf_init(void)
+ 				goto out;
+ 
+ 		slots[i].token = p->value;
+-		info.exp_name = "hosted";
+-		info.ops = &hosted_ops;
+-		info.size = p->size;
+-		info.flags = O_RDWR;
+-		info.priv = &slots[i];
+-		buf = dma_buf_export(&info);
++		slots[i].size = p->size;
++		total += p->size;
++	}
++	if (display) {
++		/* A display table has one allocation authority. Do not expose
++		 * the offscreen index API alongside the exclusive allocator. */
++		if (!IS_BUILTIN(CONFIG_DRM_KMS_HELPER)) {
++			ret = -EOPNOTSUPP;
++			goto out;
++		}
++		*p = (struct hgpu_packet){ .op = HGPU_DISPLAY_INFO };
++		ret = hosted_gpu_call(p->op, virt_to_phys(p), 0);
++		if (ret)
++			goto out;
++		ret = -EPROTO;
++		if (p->id < 16 || p->id > 8192 || p->context < 16 ||
++		    p->context > 8192 || p->size < 4 * p->id ||
++		    p->size > HGPU_MAX_BO / p->context || (p->size & 3))
++			goto out;
++		for (i = 0; i < count; i++)
++			if (slots[i].size < p->size * p->context)
++				goto out;
++		nr_slots = count;
++		ret = hosted_display_init(p->id, p->context, p->size);
++		if (ret) {
++			nr_slots = 0;
++			pr_err("hosted: display init failed (%d)\n", ret);
++		}
++		goto out;
++	}
++	for (i = 0; i < count; i++) {
++		struct dma_buf *buf = export_slot(i);
++
+ 		if (IS_ERR(buf)) {
+ 			ret = PTR_ERR(buf);
+ 			goto out;
+ 		}
+-		total += p->size;
+ 		slots[i].buf = buf;
+ 		nr_slots++;
+ 	}
+ 	ret = misc_register(&pool_device);
+-	if (!ret && display && IS_BUILTIN(CONFIG_DRM_KMS_HELPER)) {
+-		int err;
+-
+-		*p = (struct hgpu_packet){ .op = HGPU_DISPLAY_INFO };
+-		err = hosted_gpu_call(p->op, virt_to_phys(p), 0);
+-		if (!err && (p->id < 16 || p->id > 8192 || p->context < 16 ||
+-			     p->context > 8192 || p->size < 4 * p->id ||
+-			     p->size > HGPU_MAX_BO / p->context || (p->size & 3)))
+-			err = -EPROTO;
+-		for (i = 0; !err && i < count; i++)
+-			if (slots[i].buf->size < p->size * p->context)
+-				err = -EPROTO;
+-		if (!err)
+-			err = hosted_display_init(p->id, p->context, p->size);
+-		if (err)
+-			pr_err("hosted: display init failed (%d)\n", err);
+-	}
+ out:
+ 	free_page((unsigned long)p);
+ 	if (ret)
+diff --git a/arch/arm64/machine/dmabuf.h b/arch/arm64/machine/dmabuf.h
+index 164e3e251..6d40eb60e 100644
+--- a/arch/arm64/machine/dmabuf.h
++++ b/arch/arm64/machine/dmabuf.h
+@@ -5,5 +5,6 @@
+ 
+ /* Callers must hold a dma_buf reference for the entire device binding. */
+ u64 hosted_dmabuf_token(struct dma_buf *buf);
++struct dma_buf *hosted_dmabuf_acquire(void);
+ int hosted_display_init(u32 width, u32 height, u32 pitch);
+ #endif
+diff --git a/include/uapi/drm/hosted_drm.h b/include/uapi/drm/hosted_drm.h
+new file mode 100644
+index 000000000..f9af3da03
+--- /dev/null
++++ b/include/uapi/drm/hosted_drm.h
+@@ -0,0 +1,20 @@
++/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
++#ifndef HOSTED_DRM_H
++#define HOSTED_DRM_H
++
++#include "drm.h"
++
++/* Allocate a linear primary-plane BO from the Android owner. On success
++ * the caller owns a GEM handle. Export it using PRIME and close it with
++ * GEM_CLOSE. The final DMA-BUF reference returns the slot to the pool. */
++struct drm_hosted_create {
++	__u32 width, height, format;
++	__u32 flags; /* zero */
++	__u32 handle, pitch; /* output */
++};
++
++#define DRM_HOSTED_CREATE 0x00
++#define DRM_IOCTL_HOSTED_CREATE \
++	DRM_IOWR(DRM_COMMAND_BASE + DRM_HOSTED_CREATE, struct drm_hosted_create)
++
++#endif

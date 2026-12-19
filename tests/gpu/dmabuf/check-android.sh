@@ -151,6 +151,7 @@ test_run pool ./owner reset
 	} END {exit !ok}' pool.log || fail "incomplete DMA-BUF run"
 echo "PASS Guest DMA-BUF and Android pixel verification"
 test_run display ./owner display
+grep -q '^HBUF-LEASE-PASS fd=held fb=held reuse=ok' display.console || fail "scanout lease lifetime"
 grep -Eq '^HBUF-DISPLAY-PASS frames=12 slots=3 atomic=11 overlaps=[1-9][0-9]* identity=preserved' display.console &&
 	grep -q '^HBUF DISPLAY' display.console &&
 	grep -q '^AHB-DISPLAY-PASS frames=12 held_ms=80 fences=12 checked=22118400' display.console &&

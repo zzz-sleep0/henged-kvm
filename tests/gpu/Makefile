@@ -12,7 +12,7 @@ vector.spv: vector.comp
 	spirv-val $@
 draw: draw.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) $< $(LDFLAGS) -lEGL -lGLESv2 -o $@
-dmabuf-test: dmabuf/guest.c dmabuf/pattern.h dmabuf/frames.h ../../abi/hosted-dmabuf.h ../../abi/kgsl-native.h
+dmabuf-test: dmabuf/guest.c dmabuf/pattern.h dmabuf/frames.h ../../abi/hosted-drm.h ../../abi/hosted-dmabuf.h ../../abi/kgsl-native.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) $(DRM_CFLAGS) $< $(LDFLAGS) -lEGL -lGLESv2 -lgbm -ldrm -o $@
 session: session.c ../../abi/hosted-gpu.h ../../abi/kgsl-native.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) $< $(LDFLAGS) -o $@

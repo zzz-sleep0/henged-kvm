@@ -25,6 +25,7 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include "../../../abi/hosted-drm.h"
 #include "../../../abi/hosted-dmabuf.h"
 #include "../../../abi/kgsl-native.h"
 #include "pattern.h"
@@ -383,6 +384,67 @@ static int drm_card(const char *name)
 	return -1;
 }
 
+/* A closed allocator handle alone must not make a BO available while a
+ * dup, a PRIME import or a framebuffer can still access its storage. */
+static void leases(int master)
+{
+	struct drm_hosted_create req = { .width = WIDTH, .height = HEIGHT,
+		.format = GBM_FORMAT_XRGB8888 };
+	uint32_t ids[POOL];
+	int alias;
+
+	CHECK(access(HBUF_DEVICE, F_OK) && errno == ENOENT);
+	req.flags = 1;
+	CHECK(drmIoctl(master, DRM_IOCTL_HOSTED_CREATE, &req) < 0 && errno == EINVAL);
+	req.flags = 0;
+	for (unsigned i = 0; i < POOL; i++) {
+		CHECK(!drmIoctl(master, DRM_IOCTL_HOSTED_CREATE, &req) && req.handle);
+		CHECK(req.pitch == STRIDE);
+		ids[i] = req.handle;
+	}
+	CHECK(!drmPrimeHandleToFD(master, ids[0], DRM_CLOEXEC | DRM_RDWR, &alias));
+	CHECK(!drmCloseBufferHandle(master, ids[0]));
+	CHECK(drmIoctl(master, DRM_IOCTL_HOSTED_CREATE, &req) < 0 && errno == ENOSPC);
+	int other = drm_card("hosted");
+	uint32_t handles[4] = {0}, pitches[4] = {STRIDE}, offsets[4] = {0}, fb;
+	CHECK(other >= 0 && !drmPrimeFDToHandle(other, alias, &handles[0]));
+	close(alias);
+	CHECK(!drmModeAddFB2(other, WIDTH, HEIGHT, GBM_FORMAT_XRGB8888,
+			    handles, pitches, offsets, &fb, 0));
+	CHECK(!drmCloseBufferHandle(other, handles[0]));
+	CHECK(drmIoctl(master, DRM_IOCTL_HOSTED_CREATE, &req) < 0 && errno == ENOSPC);
+	CHECK(!drmModeRmFB(other, fb));
+	close(other);
+	CHECK(!drmIoctl(master, DRM_IOCTL_HOSTED_CREATE, &req));
+	ids[0] = req.handle;
+	for (unsigned i = 0; i < POOL; i++)
+		CHECK(!drmCloseBufferHandle(master, ids[i]));
+	puts("HBUF-LEASE-PASS fd=held fb=held reuse=ok");
+}
+
+static int scanout_bo(struct gbm_device *gbm, struct gbm_bo **bo, unsigned i)
+{
+	const uint64_t linear = 0;
+	unsigned usage = GBM_BO_USE_RENDERING | GBM_BO_USE_SCANOUT;
+
+	CHECK(gbm_device_is_format_supported(gbm, GBM_FORMAT_ARGB8888, usage));
+	CHECK(!gbm_device_is_format_supported(gbm, GBM_FORMAT_ARGB8888, usage | GBM_BO_USE_WRITE));
+	if (i)
+		*bo = gbm_bo_create_with_modifiers2(gbm, WIDTH, HEIGHT, GBM_FORMAT_ARGB8888,
+						   &linear, 1, usage);
+	else
+		*bo = gbm_bo_create(gbm, WIDTH, HEIGHT, GBM_FORMAT_ARGB8888, usage);
+	CHECK(*bo && gbm_bo_get_plane_count(*bo) == 1 && gbm_bo_get_stride(*bo) == STRIDE);
+	CHECK(!gbm_bo_get_offset(*bo, 0) && gbm_bo_get_modifier(*bo) == linear);
+	CHECK(gbm_bo_get_handle(*bo).u32 &&
+	      gbm_bo_get_handle_for_plane(*bo, 0).u32 == gbm_bo_get_handle(*bo).u32);
+	if (i == POOL - 1)
+		CHECK(!gbm_bo_create(gbm, WIDTH, HEIGHT, GBM_FORMAT_ARGB8888, usage) && errno == ENOSPC);
+	int fd = gbm_bo_get_fd_for_plane(*bo, 0);
+	CHECK(fd >= 0);
+	return fd;
+}
+
 static int render_fence(EGLDisplay d)
 {
 	PFNEGLCREATESYNCKHRPROC create_sync = (void *)eglGetProcAddress("eglCreateSyncKHR");
@@ -412,7 +474,7 @@ static int draw_frame(EGLDisplay d, unsigned n, GLuint *fb, GLint paint)
 }
 
 /* Regular KMS user. No presentation, frame number or release side channel. */
-static void flips(int master, const int *fds, EGLDisplay d, GLuint *fb, GLint paint)
+static void flips(int master, struct gbm_bo **bo, const int *fds, EGLDisplay d, GLuint *fb, GLint paint)
 {
 	int reader = drm_card("hosted");
 	CHECK(reader >= 0 && !drmSetClientCap(master, DRM_CLIENT_CAP_ATOMIC, 1));
@@ -429,13 +491,12 @@ static void flips(int master, const int *fds, EGLDisplay d, GLuint *fb, GLint pa
 	close(foreign);
 	for (unsigned i = 0; i < POOL; i++) {
 		uint32_t handles[4] = {0}, pitches[4] = {STRIDE}, offsets[4] = {0};
-		CHECK(!drmPrimeFDToHandle(master, fds[i], &handles[0]));
+		handles[0] = gbm_bo_get_handle_for_plane(bo[i], 0).u32;
 		CHECK(!drmModeAddFB2(master, WIDTH, HEIGHT, GBM_FORMAT_ARGB8888,
 				    handles, pitches, offsets, &fbs[i], 0));
 		pitches[0] += 4;
 		CHECK(drmModeAddFB2(master, WIDTH, HEIGHT, GBM_FORMAT_ARGB8888,
 				   handles, pitches, offsets, &rejected, 0) < 0);
-		CHECK(!drmCloseBufferHandle(master, handles[0]));
 	}
 	completed(draw_frame(d, 0, fb, paint));
 	CHECK(!drmModeSetCrtc(master, crtc, fbs[sequence[0]], 0, 0, &conn->connector_id, 1, mode));
@@ -497,7 +558,9 @@ static void render(int pool, int zink, int display)
 	/* Reserve a separate DRM master before GBM opens its own handle table. */
 	int master = display ? drm_card("hosted") : pool < 0 ? drm_card("vkms") : -1;
 	CHECK((!display && pool >= 0) || master >= 0);
-	int card = drm_card(display ? "hosted" : "vkms");
+	if (display)
+		leases(master);
+	int card = display ? dup(master) : drm_card("vkms");
 	CHECK(card >= 0);
 	struct gbm_device *device = gbm_create_device(card);
 	struct gbm_bo *bo[SLOTS];
@@ -526,7 +589,7 @@ static void render(int pool, int zink, int display)
 		int fd;
 
 		if (display) {
-			fd = slot(pool, i);
+			fd = scanout_bo(device, &bo[i], i);
 		} else if (pool >= 0) {
 			uint32_t handle;
 			fd = slot(pool, i);
@@ -538,7 +601,8 @@ static void render(int pool, int zink, int display)
 			fd = dup(local[i]);
 			CHECK(fd >= 0);
 		}
-		fd = plane(device, &bo[i], fd);
+		if (!display)
+			fd = plane(device, &bo[i], fd);
 		EGLint props[] = { EGL_WIDTH, WIDTH, EGL_HEIGHT, HEIGHT,
 			EGL_IMAGE_PRESERVED_KHR, EGL_TRUE,
 			EGL_LINUX_DRM_FOURCC_EXT, GBM_FORMAT_ARGB8888,
@@ -584,7 +648,7 @@ static void render(int pool, int zink, int display)
 			glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex[i], 0);
 			CHECK(glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
 		}
-		flips(master, local, d, fb, paint);
+		flips(master, bo, local, d, fb, paint);
 		close(master);
 		for (unsigned i = 0; i < POOL; i++)
 			close(local[i]);
@@ -658,13 +722,11 @@ int main(int argc, char **argv)
 		render(-1, !strcmp(argv[1], "local-zink"), 0);
 		return 0;
 	}
-	int pool = open(HBUF_DEVICE, O_RDONLY | O_CLOEXEC);
 	if (!strcmp(argv[1], "display")) {
-		CHECK(pool >= 0 && ioctl(pool, HBUF_COUNT) == POOL);
-		render(pool, 0, 1);
-		close(pool);
+		render(-1, 0, 1);
 		return 0;
 	}
+	int pool = open(HBUF_DEVICE, O_RDONLY | O_CLOEXEC);
 	CHECK(pool >= 0 && ioctl(pool, HBUF_COUNT) == SLOTS);
 	if (!strcmp(argv[1], "lifetime"))
 		lifetime(pool);

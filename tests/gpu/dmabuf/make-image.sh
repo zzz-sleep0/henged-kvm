@@ -20,7 +20,7 @@ install -m755 "$src/../../../initramfs/hosted/busybox" "$tree/bin/"
 ln -s busybox "$tree/bin/sh"
 install -m755 "$src/init" "$tree/sbin/"
 lib=$tree/hgpu
-install -m755 "$src/../dmabuf-test" "$lib/"
+install -m755 "$src/../dmabuf-test" "$src/../../../guest/gbm/hosted_gbm.so" "$lib/"
 install -m755 "$turnip" "$lib/libvulkan_freedreno.so"
 install -m755 "$runtime/ld-linux-aarch64.so.1" "$lib/"
 install -m755 "$mesa"/{libEGL_mesa.so.0,gbm/dri_gbm.so,dri/kgsl_dri.so,dri/zink_dri.so,libgallium-*.so} "$lib/"
