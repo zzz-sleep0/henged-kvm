@@ -12,10 +12,12 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #include "gpu.h"
+#include "buffer.h"
 #include "../abi/kgsl-info.h"
 #include "../abi/kgsl-native.h"
 
-static int opens, maps, imports, destroys, commands, waits;
+static int opens, maps, imports, destroys, commands, waits, flushes;
+static bool bad_info;
 static bool coherent = true, mmu = true, timeout;
 static char mem[4096];
 
@@ -63,6 +65,14 @@ static int mock_ioctl(int fd, unsigned long cmd, void *arg)
 	}
 	case HK_IMPORT: {
 		struct hk_import *i = arg;
+		if (i->type == HK_DMABUF) {
+			assert(i->priv_len == sizeof(struct hk_import_dmabuf));
+			assert(((struct hk_import_dmabuf *)(uintptr_t)i->priv)->fd == 51);
+			assert(i->flags == (16u << 16));
+			i->id = 12;
+			imports++;
+			break;
+		}
 		assert(i->type == HK_USER_ADDR && i->priv_len == sizeof(mem));
 		assert(*(uint64_t *)(uintptr_t)i->priv == (uintptr_t)mem);
 		i->id = 9;
@@ -71,14 +81,23 @@ static int mock_ioctl(int fd, unsigned long cmd, void *arg)
 	}
 	case HK_INFO: {
 		struct hk_info *i = arg;
-		assert(i->id == 9);
+		assert(i->id == 9 || i->id == 12);
 		i->gpuaddr = 0x4000000000;
-		i->size = sizeof(mem);
-		i->flags = coherent ? HK_COHERENT | HK_WRITEBACK : 0;
+		i->size = bad_info ? 0 : sizeof(mem);
+		i->flags = coherent && i->id == 9 ? HK_COHERENT | HK_WRITEBACK : 0;
+		break;
+	}
+	case HK_OBJ_SYNC: {
+		struct hk_obj_sync *sync = arg;
+		struct hk_sync_obj *obj = (void *)(uintptr_t)sync->objs;
+		assert(sync->count == 1 && sync->obj_len == sizeof(*obj));
+		assert(obj->op == HK_CACHE_FLUSH && !obj->offset &&
+		       obj->length == sizeof(mem) && obj->id == 12);
+		flushes++;
 		break;
 	}
 	case HK_FREE:
-		assert(((struct hk_free *)arg)->id == 9);
+		assert(((struct hk_free *)arg)->id == 9 || ((struct hk_free *)arg)->id == 12);
 		imports--;
 		break;
 	case HK_CREATE:
@@ -117,13 +136,77 @@ static int mock_ioctl(int fd, unsigned long cmd, void *arg)
 #define ioctl mock_ioctl
 #include "gpu.c"
 
+static void external_test(void)
+{
+	struct buffer_table table = { .count = 1, .bytes = sizeof(mem),
+		.slots = {{ .fd = 51, .size = sizeof(mem) }} };
+	struct gpu_backend *g = gpu_backend_new(6, &table);
+	struct hgpu_packet p = { .op = HGPU_BUFFER_QUERY, .id = 1 };
+	assert(g && gpu_request(g, &p, 1) == -EINVAL);
+	p.id = 0;
+	assert(!gpu_request(g, &p, 2) && p.count == 1 && p.size == sizeof(mem));
+	uint64_t token = p.value;
+	assert(token && token != 51);
+	p = (struct hgpu_packet){ .op = HGPU_OPEN };
+	assert(!gpu_request(g, &p, 3));
+	unsigned session = p.session;
+	struct hgpu_packet imp = { .op = HGPU_BUFFER_IMPORT, .value = token,
+		.session = session, .size = sizeof(mem), .flags = 16u << 16 };
+	p = imp;
+	p.value = 51;
+	assert(gpu_request(g, &p, 4) == -ESTALE);
+	p = imp;
+	p.session++;
+	assert(gpu_request(g, &p, 5) == -ESTALE);
+	p = imp;
+	p.size++;
+	assert(gpu_request(g, &p, 6) == -EINVAL);
+	p = imp;
+	p.flags = HK_COHERENT;
+	assert(gpu_request(g, &p, 7) == -EOPNOTSUPP && !maps && !imports);
+	p = imp;
+	bad_info = true;
+	assert(gpu_request(g, &p, 8) == -EPROTO && !imports && !g->bytes);
+	bad_info = false;
+	assert(!gpu_request(g, &p, 9) && p.id == 12 && p.size == sizeof(mem));
+	assert(!maps && imports == 1 && g->bytes == sizeof(mem));
+	p = (struct hgpu_packet){ .op = HGPU_BUFFER_FLUSH, .session = session, .id = 12 };
+	assert(gpu_request(g, &p, 10) == -EINVAL);
+	p.size = sizeof(mem);
+	assert(!gpu_request(g, &p, 11) && flushes == 1);
+	p = (struct hgpu_packet){ .op = HGPU_CREATE, .session = session, .flags = HK_NORMAL_CONTEXT };
+	assert(!gpu_request(g, &p, 12));
+	p = (struct hgpu_packet){ .op = HGPU_SUBMIT, .session = session, .context = 17,
+		.count = 1, .ib = {{0x4000000ffc, 12, 4}} };
+	int before = commands;
+	assert(gpu_request(g, &p, 13) == -EINVAL && commands == before);
+	p = (struct hgpu_packet){ .op = HGPU_FREE, .session = session, .id = 12 };
+	assert(!gpu_request(g, &p, 14) && !imports && !maps && !g->bytes);
+	assert(gpu_request(g, &p, 15) == -ENOENT);
+	p = imp;
+	assert(!gpu_request(g, &p, 16) && imports == 1);
+	p = (struct hgpu_packet){ .op = HGPU_RESET };
+	assert(!gpu_request(g, &p, 17) && !imports && !opens && !g->bytes);
+	p = (struct hgpu_packet){ .op = HGPU_OPEN };
+	assert(!gpu_request(g, &p, 18));
+	imp.session = p.session;
+	assert(gpu_request(g, &imp, 19) == -ESTALE);
+	p = (struct hgpu_packet){ .op = HGPU_BUFFER_QUERY };
+	assert(!gpu_request(g, &p, 20) && p.value != token);
+	imp.value = p.value;
+	assert(!gpu_request(g, &imp, 21) && imports == 1);
+	gpu_backend_free(g);
+	assert(!opens && !maps && !imports);
+	puts("PASS DMA-BUF registration, stale boot/session, import rollback, flush and reclaim");
+}
+
 int main(void)
 {
 	mmu = false;
 	assert(gpu_probe_device() == -1 && errno == ENODEV && !opens);
 	mmu = true;
 	assert(!gpu_probe_device() && !opens);
-	struct gpu_backend *g = gpu_backend_new(6);
+	struct gpu_backend *g = gpu_backend_new(6, NULL);
 	struct hgpu_packet p = { .op = HGPU_OPEN };
 
 	assert(g && !gpu_request(g, &p, 1));
@@ -181,5 +264,6 @@ int main(void)
 	assert(!maps && !opens && !imports && destroys == 2);
 	gpu_backend_free(g);
 	assert(!opens);
+	external_test();
 	puts("PASS GPU imports, context ownership, bounds, completion and VM reset");
 }

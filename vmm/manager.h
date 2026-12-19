@@ -12,6 +12,7 @@ struct launch {
 	bool writable;
 	const char *kernel, *initrd, *append;
 	bool kgsl;
+	const struct buffer_table *buffers;
 };
 
 struct snapshot {

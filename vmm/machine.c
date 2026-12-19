@@ -15,6 +15,7 @@
 #include "../abi/hosted-io.h"
 #include "machine.h"
 #include "gpu.h"
+#include "buffer.h"
 #include "image.h"
 #include "net.h"
 #include "virtio.h"
@@ -99,7 +100,8 @@ invalid:
 	return -1;
 }
 
-static int run(struct vio_bus *bus, struct gpu_backend *gpu, int fd, int disk, unsigned long long sequence)
+static int run(struct vio_bus *bus, struct gpu_backend *gpu, int fd, int disk,
+	       unsigned long long sequence, bool buffers)
 {
 	struct stat st;
 	struct frame msg = { .h = { HIO_VERSION, HIO_RUN, 0, sequence, 0 } };
@@ -123,7 +125,8 @@ static int run(struct vio_bus *bus, struct gpu_backend *gpu, int fd, int disk, u
 	bus->bytes = st.st_size;
 	if (image_offset(disk, &bus->bytes, &bus->data_offset)) return -1;
 	if (gpu) {
-		struct frame attach = { .h = { HIO_VERSION, HIO_GPU_ATTACH, 0, HGPU_VERSION, 0 } };
+		struct frame attach = { .h = { HIO_VERSION, HIO_GPU_ATTACH, 0, HGPU_VERSION,
+					   buffers ? HIO_GPU_DMABUF : 0 } };
 		if (send_frame(fd, &attach))
 			return -1;
 	} else if (attach_gpu_info(fd)) {
@@ -195,7 +198,8 @@ static int run(struct vio_bus *bus, struct gpu_backend *gpu, int fd, int disk, u
 	return 0;
 }
 
-int machine_run(int fd, int disk, unsigned long long sequence, bool kgsl)
+int machine_run(int fd, int disk, unsigned long long sequence, bool kgsl,
+		const struct buffer_table *buffers)
 {
 	struct vio_bus bus = { .kick = { -1, -1 }, .disk = disk, .fd = fd };
 	struct gpu_backend *gpu = NULL;
@@ -204,7 +208,7 @@ int machine_run(int fd, int disk, unsigned long long sequence, bool kgsl)
 	if (net_create(&bus.net, vio_receive, &bus))
 		return -1;
 	if (kgsl) {
-		gpu = gpu_backend_new(fd);
+		gpu = gpu_backend_new(fd, buffers);
 		if (!gpu) {
 			saved = errno;
 			net_close(bus.net);
@@ -212,7 +216,7 @@ int machine_run(int fd, int disk, unsigned long long sequence, bool kgsl)
 			return -1;
 		}
 	}
-	rc = run(&bus, gpu, fd, disk, sequence);
+	rc = run(&bus, gpu, fd, disk, sequence, buffers && buffers->count);
 	saved = errno;
 	gpu_backend_free(gpu);
 	if (bus.writable && fdatasync(disk)) {
