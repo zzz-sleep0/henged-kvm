@@ -15,6 +15,11 @@
 #define HGPU_PAGE_ENTRIES 511U
 #define HGPU_PAGE_SIZE 4096U
 
+/* HGPU_ALLOC.value describes the source of the validated Guest page list.
+ * Imported buffers may hold data only. Neither source contains a host fd. */
+#define HGPU_ALLOC_NATIVE 0U
+#define HGPU_ALLOC_DMABUF 1U
+
 enum hgpu_op {
 	HGPU_PROBE = 0,
 	HGPU_OPEN = 1,

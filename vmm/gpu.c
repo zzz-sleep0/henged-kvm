@@ -2,7 +2,8 @@
 /* Opt-in for trusted guests. An address space belongs to a KGSL process,
  * not to a file descriptor. Keep one guest client per VMM process. No
  * guest pointer, arbitrary ioctl or guest fd is passed to Android. Only
- * pre-registered, VM-owned DMA-BUFs may be imported by token.
+ * pre-registered Android DMA-BUFs use tokens. Local Guest DMA-BUFs
+ * use validated page lists and keep their own identity in the Guest.
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -19,10 +20,13 @@
 #include "../abi/kgsl-info.h"
 #include "../abi/kgsl-native.h"
 
+enum buffer_source { NATIVE_BO, GUEST_DMABUF, ANDROID_DMABUF };
+
 struct gpu_buffer {
 	void *map;
 	uint64_t addr, size;
 	uint32_t id;
+	enum buffer_source source;
 };
 
 struct gpu_backend {
@@ -30,6 +34,7 @@ struct gpu_backend {
 	const struct buffer_table *buffers;
 	uint32_t epoch;
 	uint64_t external_imports, external_releases;
+	uint64_t guest_imports, guest_releases;
 	uint32_t serial, context[HGPU_MAX_CONTEXTS];
 	uint64_t bytes, peak, imports, submits, retired, waits;
 	struct gpu_buffer bo[HGPU_MAX_OBJECTS];
@@ -98,10 +103,13 @@ static int drop_id(int fd, uint32_t id)
 
 static void unmap_bo(struct gpu_backend *g, struct gpu_buffer *bo)
 {
-	if (bo->map)
-		munmap(bo->map, bo->size);
-	else
+	if (bo->source == ANDROID_DMABUF) {
 		g->external_releases++;
+	} else {
+		munmap(bo->map, bo->size);
+		if (bo->source == GUEST_DMABUF)
+			g->guest_releases++;
+	}
 	g->bytes -= bo->size;
 	*bo = (struct gpu_buffer){0};
 }
@@ -141,6 +149,9 @@ void gpu_backend_free(struct gpu_backend *g)
 		(unsigned long long)g->imports, (unsigned long long)g->peak,
 		(unsigned long long)g->submits, (unsigned long long)g->retired,
 		(unsigned long long)g->waits);
+	if (g->guest_imports)
+		fprintf(stderr, "guest-dmabuf: imports=%llu released=%llu\n",
+			(unsigned long long)g->guest_imports, (unsigned long long)g->guest_releases);
 	if (g->buffers && g->buffers->count)
 		fprintf(stderr, "dmabuf: slots=%u imports=%llu released=%llu boots=%u\n",
 			g->buffers->count, (unsigned long long)g->external_imports,
@@ -182,10 +193,10 @@ static int get_property(struct gpu_backend *g, struct hgpu_packet *p)
 }
 
 static void track_bo(struct gpu_backend *g, struct gpu_buffer *bo, struct hgpu_packet *p,
-		     const struct hk_info *info, void *map)
+		     const struct hk_info *info, void *map, enum buffer_source source)
 {
 	*bo = (struct gpu_buffer){ .map = map, .addr = info->gpuaddr,
-		.size = info->size, .id = info->id };
+		.size = info->size, .id = info->id, .source = source };
 	g->bytes += bo->size;
 	if (g->bytes > g->peak)
 		g->peak = g->bytes;
@@ -239,7 +250,7 @@ static int import_external(struct gpu_backend *g, struct hgpu_packet *p)
 		 info.gpuaddr > UINT64_MAX - slot->size)
 		rc = -EPROTO;
 	else {
-		track_bo(g, bo, p, &info, NULL);
+		track_bo(g, bo, p, &info, NULL, ANDROID_DMABUF);
 		g->external_imports++;
 		return 0;
 	}
@@ -251,7 +262,7 @@ static int flush_external(struct gpu_backend *g, const struct hgpu_packet *p)
 {
 	const struct gpu_buffer *bo = find_bo(g, p->id);
 
-	if (!p->id || !bo || bo->map || p->size != bo->size)
+	if (!p->id || !bo || bo->source != ANDROID_DMABUF || p->size != bo->size)
 		return -EINVAL;
 	struct hk_sync_obj obj = { .id = bo->id, .length = bo->size, .op = HK_CACHE_FLUSH };
 	struct hk_obj_sync req = { .objs = (uintptr_t)&obj, .obj_len = sizeof(obj), .count = 1 };
@@ -272,7 +283,10 @@ static int import_bo(struct gpu_backend *g, struct hgpu_packet *p, uint64_t seri
 	if (!bo || !size || size > HGPU_MAX_BO || size % HGPU_PAGE_SIZE ||
 	    size > HGPU_MAX_BYTES - g->bytes || !serial || serial > INT64_MAX / HGPU_PAGE_SIZE)
 		return -EINVAL;
-	if (flags & ~HK_ALLOWED_FLAGS || ((flags & HK_ALIGN_MASK) >> 16) > 21)
+	if (p->value != HGPU_ALLOC_NATIVE && p->value != HGPU_ALLOC_DMABUF)
+		return -EINVAL;
+	if ((p->value == HGPU_ALLOC_DMABUF && (flags & ~HK_ALIGN_MASK)) ||
+	    (flags & ~HK_ALLOWED_FLAGS) || ((flags & HK_ALIGN_MASK) >> 16) > 21)
 		return -EOPNOTSUPP;
 	void *map = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, g->transport,
 			 (off_t)(serial * HGPU_PAGE_SIZE));
@@ -295,7 +309,9 @@ static int import_bo(struct gpu_backend *g, struct hgpu_packet *p, uint64_t seri
 		rc = -EOPNOTSUPP;
 		goto release;
 	}
-	track_bo(g, bo, p, &info, map);
+	track_bo(g, bo, p, &info, map, p->value == HGPU_ALLOC_DMABUF ? GUEST_DMABUF : NATIVE_BO);
+	if (bo->source == GUEST_DMABUF)
+		g->guest_imports++;
 	return 0;
 release:
 	drop_id(g->fd, req.id);
@@ -349,7 +365,8 @@ static int submit(struct gpu_backend *g, struct hgpu_packet *p)
 		const struct hgpu_ib *ib = &p->ib[i];
 		const struct gpu_buffer *bo = find_bo(g, ib->id);
 
-		if (!bo || !bo->map || !ib->id || !ib->bytes || ((ib->addr | ib->bytes) & 3) ||
+		if (!bo || bo->source != NATIVE_BO || !ib->id || !ib->bytes ||
+		    ((ib->addr | ib->bytes) & 3) ||
 		    ib->addr < bo->addr || ib->bytes > bo->size ||
 		    ib->addr - bo->addr > bo->size - ib->bytes)
 			return -EINVAL;

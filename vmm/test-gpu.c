@@ -200,6 +200,40 @@ static void external_test(void)
 	puts("PASS DMA-BUF registration, stale boot/session, import rollback, flush and reclaim");
 }
 
+static void guest_dmabuf_test(void)
+{
+	struct gpu_backend *g = gpu_backend_new(6, NULL);
+	struct hgpu_packet p = { .op = HGPU_OPEN };
+	assert(g && !gpu_request(g, &p, 1));
+	unsigned session = p.session;
+	p = (struct hgpu_packet){ .op = HGPU_ALLOC, .value = 2,
+		.size = sizeof(mem), .session = session };
+	assert(gpu_request(g, &p, 15) == -EINVAL && !maps);
+	p.value = HGPU_ALLOC_DMABUF;
+	p.flags = HK_LOW_VA;
+	assert(gpu_request(g, &p, 15) == -EOPNOTSUPP && !maps);
+	p.flags = 0;
+	coherent = false;
+	assert(gpu_request(g, &p, 15) == -EOPNOTSUPP && !maps && !imports);
+	coherent = true;
+	assert(!gpu_request(g, &p, 15) && maps == 1 && imports == 1);
+	assert(g->guest_imports == 1 && !g->external_imports);
+	p = (struct hgpu_packet){ .op = HGPU_BUFFER_FLUSH, .id = 9, .size = sizeof(mem),
+		.session = session };
+	assert(gpu_request(g, &p, 16) == -EINVAL);
+	p = (struct hgpu_packet){ .op = HGPU_CREATE, .session = session, .flags = HK_NORMAL_CONTEXT };
+	assert(!gpu_request(g, &p, 17));
+	p = (struct hgpu_packet){ .op = HGPU_SUBMIT, .session = session, .context = 17,
+		.count = 1, .ib = {{0x4000000ffc, 9, 4}} };
+	int before = commands;
+	assert(gpu_request(g, &p, 18) == -EINVAL && commands == before);
+	p = (struct hgpu_packet){ .op = HGPU_RESET };
+	assert(!gpu_request(g, &p, 19) && !maps && !imports && !opens);
+	assert(g->guest_releases == 1 && !g->external_releases);
+	gpu_backend_free(g);
+	puts("PASS Guest DMA-BUF mapping, coherence, command rejection and reset");
+}
+
 int main(void)
 {
 	mmu = false;
@@ -265,5 +299,6 @@ int main(void)
 	gpu_backend_free(g);
 	assert(!opens);
 	external_test();
+	guest_dmabuf_test();
 	puts("PASS GPU imports, context ownership, bounds, completion and VM reset");
 }

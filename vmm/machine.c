@@ -205,6 +205,10 @@ int machine_run(int fd, int disk, unsigned long long sequence, bool kgsl,
 	struct gpu_backend *gpu = NULL;
 	int rc, saved;
 
+	if (buffers && buffers->count && !kgsl) {
+		errno = EINVAL;
+		return -1;
+	}
 	if (net_create(&bus.net, vio_receive, &bus))
 		return -1;
 	if (kgsl) {
