@@ -127,6 +127,42 @@ static void verify_frame(GLuint fbo, unsigned n, unsigned char *pixels)
 	}
 }
 
+static void consume_window(int sock, EGLDisplay d, GLuint *targets)
+{
+	struct hd_message old = {0};
+	unsigned seen = 0, changes = 0;
+	for (unsigned n = 0; n <= SWAPS; n++) {
+		struct hd_message msg;
+		struct pollfd p = { .fd = sock, .events = POLLIN };
+		CHECK(poll(&p, 1, 30000) == 1 && (p.revents & POLLIN));
+		CHECK(recv(sock, &msg, sizeof(msg), MSG_TRUNC) == sizeof(msg));
+		CHECK(msg.version == HD_VERSION && msg.type == HD_PRESENT && msg.serial == n+1);
+		if (n < SWAPS) {
+			unsigned i = (uint32_t)msg.token - 1;
+			CHECK((msg.token >> 32) == 1 && i < POOL && msg.token != old.token);
+			seen |= 1u << i;
+			if (n && (uint32_t)old.token % POOL != i)
+				changes++;
+			glBindFramebuffer(GL_FRAMEBUFFER, targets[i]);
+			for (unsigned band = 0; band < 4; band++) {
+				unsigned char rgba[4], expected[4];
+				window_color(n, band, expected);
+				glReadPixels(band * WIDTH/4 + WIDTH/8, HEIGHT/2, 1, 1,
+					     GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+				CHECK(glGetError() == GL_NO_ERROR && !memcmp(rgba, expected, 4));
+			}
+		} else {
+			CHECK(!msg.token);
+		}
+		respond(sock, msg, HD_LATCH, -1);
+		if (old.token)
+			respond(sock, old, HD_RELEASE, native_fence(d));
+		old = msg;
+	}
+	printf("AHB-WINDOW-PASS swaps=%u used=%u nonsequential=%u samples=%u\n",
+	       SWAPS, __builtin_popcount(seen), changes, SWAPS * 4);
+}
+
 static void consume(int sock, EGLDisplay d, GLuint *targets, unsigned char *pixels)
 {
 	struct hd_message old = {0};
@@ -161,7 +197,7 @@ static void consume(int sock, EGLDisplay d, GLuint *targets, unsigned char *pixe
 
 /* The Android GPU imports the retained AHB native handles directly. Both
  * readbacks are test oracles. Neither is a transport for Guest pixels. */
-static void verify_egl(unsigned bands, int sock)
+static void verify_egl(unsigned bands, int sock, int window)
 {
 	unsigned slots = sock >= 0 ? POOL : SLOTS;
 	GLuint textures[SLOTS], targets[SLOTS];
@@ -207,7 +243,9 @@ static void verify_egl(unsigned bands, int sock)
 			CHECK(glGetError() == GL_NO_ERROR && !mismatches(i, bands, pixels, 1));
 		}
 	}
-	if (sock >= 0)
+	if (window)
+		consume_window(sock, d, targets);
+	else if (sock >= 0)
 		consume(sock, d, targets, pixels);
 	glDeleteFramebuffers(slots, targets);
 	glDeleteTextures(slots, textures);
@@ -283,7 +321,8 @@ int main(int argc, char **argv)
 	CHECK(handle);
 	int probe = !strcmp(argv[1], "probe"), reset = !strcmp(argv[1], "reset");
 	int surface = !strcmp(argv[1], "surface");
-	int display = surface || !strcmp(argv[1], "display");
+	int window = !strcmp(argv[1], "window");
+	int display = window || surface || !strcmp(argv[1], "display");
 	pid_t consumer = -1;
 	unsigned slots = display ? POOL : SLOTS;
 	int sock[2] = {-1, -1};
@@ -308,6 +347,10 @@ int main(int argc, char **argv)
 		snprintf(connection, sizeof(connection), "%d", sock[1]);
 		args[n++] = "--display-fd";
 		args[n++] = connection;
+		/* The Hosted primary is sufficient for the display fixtures. */
+		args[n++] = "--append";
+		args[n++] = window ? "vkms.create_default_dev=0 hbuf.window=1" :
+				     "vkms.create_default_dev=0";
 		if (surface)
 			consumer = start_surface(sock);
 	}
@@ -343,7 +386,7 @@ int main(int argc, char **argv)
 	if (display) {
 		close(sock[1]);
 		if (!surface)
-			verify_egl(0, sock[0]);
+			verify_egl(0, sock[0], window);
 	}
 	if (reset) {
 		close(out[1]);
@@ -358,7 +401,7 @@ int main(int argc, char **argv)
 	} else if (display) {
 		close(sock[0]);
 	} else
-		verify_egl(probe ? 0 : 7, -1);
+		verify_egl(probe ? 0 : 7, -1, 0);
 	for (unsigned i = 0; i < slots; i++) {
 		if (!display)
 			verify_cpu(i, probe ? 0 : 7);

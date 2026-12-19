@@ -94,7 +94,7 @@ test_run() {
 		fail "$label driver or Guest failure"
 	fi
 	if [ "$label" != off ]; then check_retired "$label"; fi
-	grep -E '^(HBUF|AHB-CROSS|AHB-EGL|AHB-DISPLAY|AHB-SURFACE|AHB Android)' "$label.console" || true
+	grep -E '^(HBUF|AHB-CROSS|AHB-EGL|AHB-DISPLAY|AHB-WINDOW|AHB-SURFACE|AHB Android)' "$label.console" || true
 	grep -E '^(dmabuf:|guest-dmabuf:|kgsl: imports=|scanout:)' "$label.log" || true
 	if ! ./hosted status | grep -qw vm=empty; then
 		./hosted release
@@ -158,6 +158,13 @@ grep -Eq '^HBUF-DISPLAY-PASS frames=12 slots=3 atomic=11 overlaps=[1-9][0-9]* id
 	grep -q '^scanout: latched=12 retired=12 fences=12 ignored=0 broken=0$' display.log ||
 	fail "incomplete fixed-pool scanout"
 echo "PASS three-buffer scanout, delayed release and overlap"
+test_run window ./owner window
+grep -q '^HBUF-WINDOW-PASS swaps=60 events=59' window.console &&
+	grep -q '^HBUF WINDOW' window.console &&
+	grep -Eq '^AHB-WINDOW-PASS swaps=60 used=[23] nonsequential=[0-9]+ samples=240' window.console &&
+	grep -q '^scanout: latched=60 retired=60 fences=60 ignored=0 broken=0$' window.log ||
+	fail "incomplete EGL GBM window run"
+echo "PASS EGL swap, GBM front buffers and DRM page-flip events"
 if [ "$surface" = 1 ]; then
 	test_run surface ./owner surface
 	grep -Eq '^HBUF-DISPLAY-PASS frames=12 slots=3 atomic=11 overlaps=[1-9][0-9]* identity=preserved' surface.console &&

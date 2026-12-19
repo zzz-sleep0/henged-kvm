@@ -507,6 +507,7 @@ static void flips(int master, struct gbm_bo **bo, const int *fds, EGLDisplay d, 
 	uint32_t out = property(master, crtc, DRM_MODE_OBJECT_CRTC, "OUT_FENCE_PTR");
 	int ready = -1;
 	unsigned overlaps = 0;
+	uint32_t last = 0;
 	for (unsigned n = 1; n < FRAMES; n++) {
 		unsigned i = sequence[n];
 		if (ready < 0)
@@ -538,6 +539,8 @@ static void flips(int master, struct gbm_bo **bo, const int *fds, EGLDisplay d, 
 		struct drm_event_vblank event;
 		CHECK(read(master, &event, sizeof(event)) == sizeof(event));
 		CHECK(event.base.type == DRM_EVENT_FLIP_COMPLETE && event.user_data == n);
+		CHECK(event.sequence > last);
+		last = event.sequence;
 		active_frame(reader, crtc, fbs[i], fds[i], SLOTS, 0);
 	}
 	CHECK(overlaps);
@@ -549,6 +552,103 @@ static void flips(int master, struct gbm_bo **bo, const int *fds, EGLDisplay d, 
 	close(reader);
 	printf("HBUF-DISPLAY-PASS frames=%d slots=%d atomic=%d overlaps=%u identity=preserved\n",
 	       FRAMES, POOL, FRAMES - 1, overlaps);
+}
+
+/* A second producer never sees the pool device, its count or its slot
+ * indices. Mesa chooses the next BO through EGL's normal GBM swapchain. */
+static void window(void)
+{
+	int fd = drm_card("hosted");
+	CHECK(fd >= 0);
+	drmModeRes *res = drmModeGetResources(fd);
+	CHECK(res && res->count_crtcs == 1 && res->count_connectors == 1);
+	drmModeConnector *conn = drmModeGetConnector(fd, res->connectors[0]);
+	CHECK(conn && conn->count_modes == 1 && conn->connection == DRM_MODE_CONNECTED);
+	unsigned w = conn->modes[0].hdisplay, h = conn->modes[0].vdisplay;
+	uint32_t crtc = res->crtcs[0], front_fb = 0;
+	struct gbm_device *gbm = gbm_create_device(fd);
+	CHECK(gbm);
+	EGLDisplay d = eglGetPlatformDisplay(EGL_PLATFORM_GBM_KHR, gbm, NULL);
+	CHECK(d && eglInitialize(d, NULL, NULL) && eglBindAPI(EGL_OPENGL_ES_API));
+	EGLint attrs[] = { EGL_SURFACE_TYPE, EGL_WINDOW_BIT, EGL_RENDERABLE_TYPE,
+		EGL_OPENGL_ES2_BIT, EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8,
+		EGL_ALPHA_SIZE, 8, EGL_NONE };
+	EGLConfig configs[64], config = NULL;
+	EGLint count, visual;
+	CHECK(eglChooseConfig(d, attrs, configs, 64, &count));
+	for (int i = 0; i < count; i++) {
+		CHECK(eglGetConfigAttrib(d, configs[i], EGL_NATIVE_VISUAL_ID, &visual));
+		if (visual == GBM_FORMAT_ARGB8888) {
+			config = configs[i];
+			break;
+		}
+	}
+	CHECK(config);
+	struct gbm_surface *s = gbm_surface_create(gbm, w, h, GBM_FORMAT_ARGB8888,
+		GBM_BO_USE_SCANOUT | GBM_BO_USE_RENDERING);
+	CHECK(s);
+	EGLint ctx_args[] = { EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE };
+	EGLContext ctx = eglCreateContext(d, config, EGL_NO_CONTEXT, ctx_args);
+	EGLSurface surface = eglCreatePlatformWindowSurface(d, config, s, NULL);
+	CHECK(ctx && surface && eglMakeCurrent(d, surface, surface, ctx));
+	const char *renderer = (const char *)glGetString(GL_RENDERER);
+	CHECK(renderer && (!strncmp(renderer, "FD", 2) || strstr(renderer, "Adreno")));
+	printf("HBUF window renderer=%s\n", renderer);
+	glDisable(GL_DITHER);
+	glEnable(GL_SCISSOR_TEST);
+	struct gbm_bo *front = NULL;
+	uint32_t last = 0;
+	uint64_t prev_time = 0;
+	for (unsigned n = 0; n < SWAPS; n++) {
+		for (unsigned band = 0; band < 4; band++) {
+			unsigned char rgba[4];
+			window_color(n, band, rgba);
+			glScissor(band * w/4, 0, w/4, h);
+			glClearColor(rgba[0]/255.f, rgba[1]/255.f, rgba[2]/255.f, 1.f);
+			glClear(GL_COLOR_BUFFER_BIT);
+		}
+		CHECK(glGetError() == GL_NO_ERROR && eglSwapBuffers(d, surface));
+		struct gbm_bo *bo = gbm_surface_lock_front_buffer(s);
+		CHECK(bo && bo != front);
+		uint32_t handles[4] = {gbm_bo_get_handle(bo).u32}, pitches[4] = {gbm_bo_get_stride(bo)};
+		uint32_t offsets[4] = {0}, fb;
+		CHECK(!drmModeAddFB2(fd, w, h, gbm_bo_get_format(bo), handles, pitches, offsets, &fb, 0));
+		if (!front) {
+			CHECK(!drmModeSetCrtc(fd, crtc, fb, 0, 0, &conn->connector_id, 1, conn->modes));
+			drmVBlank wait = { .request = { .type = DRM_VBLANK_RELATIVE, .sequence = 1 } };
+			CHECK(!drmWaitVBlank(fd, &wait));
+			last = wait.reply.sequence;
+			CHECK(last);
+		} else {
+			CHECK(!drmModePageFlip(fd, crtc, fb, DRM_MODE_PAGE_FLIP_EVENT, (void *)(uintptr_t)n));
+			struct pollfd p = { .fd = fd, .events = POLLIN };
+			struct drm_event_vblank e;
+			CHECK(poll(&p, 1, 3000) == 1 && (p.revents & POLLIN));
+			CHECK(read(fd, &e, sizeof(e)) == sizeof(e));
+			CHECK(e.base.type == DRM_EVENT_FLIP_COMPLETE && e.user_data == n);
+			uint64_t stamp = e.tv_sec * 1000000ULL + e.tv_usec;
+			CHECK(e.sequence > last && stamp > prev_time);
+			last = e.sequence;
+			prev_time = stamp;
+			CHECK(!drmModeRmFB(fd, front_fb));
+			gbm_surface_release_buffer(s, front);
+		}
+		front_fb = fb;
+		front = bo;
+	}
+	CHECK(!drmModeSetCrtc(fd, crtc, 0, 0, 0, NULL, 0, NULL));
+	CHECK(!drmModeRmFB(fd, front_fb));
+	gbm_surface_release_buffer(s, front);
+	eglMakeCurrent(d, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+	eglDestroySurface(d, surface);
+	eglDestroyContext(d, ctx);
+	eglTerminate(d);
+	gbm_surface_destroy(s);
+	gbm_device_destroy(gbm);
+	drmModeFreeConnector(conn);
+	drmModeFreeResources(res);
+	close(fd);
+	printf("HBUF-WINDOW-PASS swaps=%u events=%u vblank=%u\n", SWAPS, SWAPS - 1, last);
 }
 
 static void render(int pool, int zink, int display)
@@ -720,6 +820,17 @@ int main(int argc, char **argv)
 	}
 	if (!strcmp(argv[1], "local-fd") || !strcmp(argv[1], "local-zink")) {
 		render(-1, !strcmp(argv[1], "local-zink"), 0);
+		return 0;
+	}
+	if (!strcmp(argv[1], "has-display")) {
+		int fd = drm_card("hosted");
+		if (fd < 0)
+			return 1;
+		close(fd);
+		return 0;
+	}
+	if (!strcmp(argv[1], "window")) {
+		window();
 		return 0;
 	}
 	if (!strcmp(argv[1], "display")) {

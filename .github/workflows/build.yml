@@ -43,7 +43,7 @@ jobs:
           sudo apt-get install -y libvulkan-dev glslang-tools spirv-tools libegl-dev libgles-dev libgbm-dev libdrm-dev pkg-config
           # Compile only. Real GPU tests require an opt-in KGSL machine.
           make -C tests/gpu
-          make -C guest/gbm
+          make -C guest/gbm check
           make -C vmm SLIRP=0 LDFLAGS=-static check
           make -C vmm SLIRP=1 LDFLAGS=-static check
           vmm/hosted --help

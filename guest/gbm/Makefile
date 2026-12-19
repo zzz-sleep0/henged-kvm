@@ -11,3 +11,13 @@ hosted_gbm.so: hosted.c ../../abi/hosted-drm.h
 
 clean:
 	$(RM) hosted_gbm.so
+
+.PHONY: check
+check: hosted_gbm.so
+	@set -e; t=$$(mktemp -d); trap 'rm -rf "$$t"' EXIT; \
+		cp hosted_gbm.so "$$t/"; \
+		$(CC) $(CPPFLAGS) $(CFLAGS) $(DRM_CFLAGS) -std=gnu11 -Wall -Wextra -Werror \
+			-DTEST_DRI -fPIC -shared test.c -o "$$t/dri_gbm.so"; \
+		$(CC) $(CPPFLAGS) $(CFLAGS) $(DRM_CFLAGS) -std=gnu11 -Wall -Wextra -Werror \
+			-Wl,-E test.c $(LDFLAGS) -lgbm -o "$$t/test"; \
+		unset GBM_BACKEND; GBM_BACKENDS_PATH="$$t" "$$t/test"

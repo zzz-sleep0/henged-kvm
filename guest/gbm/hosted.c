@@ -235,9 +235,10 @@ const struct gbm_backend *GBM_GET_BACKEND_PROC(const struct gbm_core *loader)
 			}
 		}
 	}
-	bool ok = loader == core && dri;
 	pthread_mutex_unlock(&lock);
-	return ok ? &hosted : NULL;
+	/* libgbm expects a descriptor even on an unsupported installation.
+	 * create_device() rejects a missing or incompatible DRI backend. */
+	return &hosted;
 }
 
 __attribute__((destructor)) static void unload(void)
