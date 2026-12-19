@@ -228,9 +228,9 @@ long hosted_io_gpu(struct hosted_io *io, u64 op, u64 gpa, u64 pages)
 		return -ENODEV;
 	if (op == HGPU_PROBE)
 		return !gpa && !pages ? HGPU_VERSION : -EINVAL;
-	if (op == HGPU_RESET || op > HGPU_DISPLAY_STATUS || irqs_disabled() || in_atomic())
+	if (op == HGPU_RESET || op > HGPU_SUBMIT_BATCH || irqs_disabled() || in_atomic())
 		return -EINVAL;
-	if (op >= HGPU_BUFFER_QUERY && !io->gpu_buffers)
+	if (op >= HGPU_BUFFER_QUERY && op <= HGPU_DISPLAY_STATUS && !io->gpu_buffers)
 		return -ENODEV;
 	mutex_lock(&exit_lock);
 	mutex_lock(&io->lock);

@@ -7,7 +7,8 @@
  * The allocation page list is a separate hostcall argument visible only to the
  * KO. Gaps in the opcode space are reserved. */
 #define HGPU_VERSION 1
-#define HGPU_MAX_IB 24U
+#define HGPU_MAX_IB 24U /* descriptors per 448-byte packet */
+#define HGPU_MAX_SUBMIT_IB 256U /* descriptors per native KGSL submission */
 #define HGPU_MAX_BO (32U << 20)
 #define HGPU_MAX_BYTES (128U << 20)
 #define HGPU_MAX_OBJECTS 512U
@@ -44,6 +45,10 @@ enum hgpu_op {
 	HGPU_DISPLAY_INFO = 15, /* -> id=width, context=height, size=pitch bytes */
 	HGPU_DISPLAY_FLIP = 16, /* addr=previous, value=next token (0=off) -> value=seq */
 	HGPU_DISPLAY_STATUS = 17, /* value=seq -> flags=HGPU_DISPLAY_READY or 0 */
+	/* One logical submission, contiguous fragments on the same session.
+	 * value=batch ID, size=total IBs, addr=first IB index, count=fragment IBs.
+	 * The last packet returns the single completion timestamp. */
+	HGPU_SUBMIT_BATCH = 18,
 };
 
 struct hgpu_pages {

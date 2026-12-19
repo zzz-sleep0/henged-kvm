@@ -18,6 +18,7 @@
 
 static int opens, maps, imports, destroys, commands, waits, flushes;
 static bool bad_info;
+static unsigned expect_ibs = 1;
 static bool coherent = true, mmu = true, timeout;
 static char mem[4096];
 
@@ -110,8 +111,9 @@ static int mock_ioctl(int fd, unsigned long cmd, void *arg)
 	case HK_SUBMIT: {
 		struct hk_submit *s = arg;
 		const struct hk_command *ib = (void *)(uintptr_t)s->cmdlist;
-		assert(s->context == 17 && s->numcmds == 1 && s->flags == HK_SUBMIT_IB);
-		assert(ib->id == 9 && ib->gpuaddr == 0x4000000ffc && ib->size == 4);
+		assert(s->context == 17 && s->numcmds == expect_ibs && s->flags == HK_SUBMIT_IB);
+		for (unsigned i = 0; i < expect_ibs; i++)
+			assert(ib[i].id == 9 && ib[i].gpuaddr == 0x4000000ffc && ib[i].size == 4);
 		s->timestamp = ++commands;
 		break;
 	}
@@ -268,6 +270,66 @@ static void guest_dmabuf_test(void)
 	puts("PASS Guest DMA-BUF mapping, coherence, command rejection and reset");
 }
 
+static struct hgpu_packet chunk(unsigned session, unsigned offset, unsigned total)
+{
+	struct hgpu_packet p = { .op = HGPU_SUBMIT_BATCH, .session = session,
+		.value = 41, .context = 17, .addr = offset, .size = total };
+	p.count = total - offset > HGPU_MAX_IB ? HGPU_MAX_IB : total - offset;
+	for (unsigned i = 0; i < p.count; i++)
+		p.ib[i] = (struct hgpu_ib){ 0x4000000ffc, 9, 4 };
+	return p;
+}
+
+static void batch_test(struct gpu_backend *g, unsigned session)
+{
+	int before = commands;
+	struct hgpu_packet p = chunk(session, 0, 66);
+	assert(!gpu_request(g, &p, 1) && commands == before);
+	p = chunk(session, 48, 66);
+	assert(gpu_request(g, &p, 2) == -ESTALE);
+	p = chunk(session, 0, 66);
+	assert(!gpu_request(g, &p, 3));
+	p = chunk(session, 24, 66);
+	p.value++;
+	assert(gpu_request(g, &p, 4) == -ESTALE);
+	p = chunk(session, 0, 66);
+	assert(!gpu_request(g, &p, 5));
+	p = chunk(session, 24, 66);
+	p.ib[10].id = 42;
+	assert(!gpu_request(g, &p, 6));
+	p = chunk(session, 48, 66);
+	assert(gpu_request(g, &p, 7) == -EINVAL && commands == before);
+	assert(gpu_request(g, &p, 8) == -ESTALE);
+	p = chunk(session, 0, HGPU_MAX_SUBMIT_IB + 1);
+	assert(gpu_request(g, &p, 9) == -EINVAL);
+	p = chunk(session, 0, 66);
+	p.count = 23;
+	assert(gpu_request(g, &p, 10) == -EINVAL);
+	p = chunk(session, 0, 66);
+	assert(!gpu_request(g, &p, 11));
+	p = (struct hgpu_packet){ .op = HGPU_PROPERTY, .session = session, .id = HK_DEVICE_INFO };
+	assert(!gpu_request(g, &p, 12));
+	p = chunk(session, 24, 66);
+	assert(gpu_request(g, &p, 13) == -ESTALE);
+	assert(commands == before);
+	unsigned totals[] = { 25, 48, 66, HGPU_MAX_SUBMIT_IB };
+	for (unsigned i = 0; i < sizeof(totals) / sizeof(totals[0]); i++) {
+		int prev = commands, waited = waits;
+		expect_ibs = totals[i];
+		for (unsigned j = 0; j < totals[i]; j += HGPU_MAX_IB) {
+			p = chunk(session, j, totals[i]);
+			p.value += i + 1;
+			assert(!gpu_request(g, &p, 14) && commands <= prev + 1);
+			if (j + p.count < totals[i])
+				assert(commands == prev && waits == waited && !p.timestamp);
+		}
+		assert(commands == prev + 1 && waits == waited + 1 && p.timestamp == (unsigned)commands);
+		assert(gpu_request(g, &p, 15) == -ESTALE);
+	}
+	expect_ibs = 1;
+	puts("PASS KGSL batch atomicity, 66/256 IBs, malformed and stale fragments");
+}
+
 int main(void)
 {
 	mmu = false;
@@ -311,6 +373,7 @@ int main(void)
 	assert(gpu_request(g, &p, 17) == -EINVAL && !commands);
 	p.count = 1;
 	assert(!gpu_request(g, &p, 17) && commands == 1 && waits == 1 && p.timestamp == 1);
+	batch_test(g, session);
 	p.op = HGPU_RESET;
 	assert(!gpu_request(g, &p, 18) && !opens && !maps && !imports && destroys == 1);
 	p = (struct hgpu_packet){ .op = HGPU_OPEN };

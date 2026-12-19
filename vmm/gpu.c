@@ -11,6 +11,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -31,7 +32,14 @@ struct gpu_buffer {
 	uint64_t token, mapping;
 };
 
+struct gpu_batch {
+	uint64_t id;
+	uint32_t context, wait_context, timestamp, used, total;
+	struct hgpu_ib ib[HGPU_MAX_SUBMIT_IB];
+};
+
 struct gpu_backend {
+	struct gpu_batch batch;
 	int transport, fd;
 	bool trace_scanout;
 	const struct buffer_table *buffers;
@@ -131,6 +139,7 @@ static void unmap_bo(struct gpu_backend *g, struct gpu_buffer *bo)
 
 static void close_client(struct gpu_backend *g)
 {
+	g->batch.used = 0;
 	if (g->fd < 0)
 		return;
 	unsigned contexts = 0, buffers = 0;
@@ -373,16 +382,17 @@ static int wait_timestamp(struct gpu_backend *g, uint32_t context,
 
 /* Synchronous first profile. No FREE, RESET or CLOSE can overtake the
  * GPU's completion. The regular Android KGSL driver owns the hardware. */
-static int submit(struct gpu_backend *g, struct hgpu_packet *p)
+static int submit(struct gpu_backend *g, struct hgpu_packet *p,
+		  const struct hgpu_ib *ibs, unsigned count)
 {
-	struct hk_command list[HGPU_MAX_IB];
+	struct hk_command list[HGPU_MAX_SUBMIT_IB];
 	struct hk_submit req = { .flags = HK_SUBMIT_IB, .context = p->context,
-		.cmdlist = (uintptr_t)list, .cmdsize = sizeof(list[0]), .numcmds = p->count };
+		.cmdlist = (uintptr_t)list, .cmdsize = sizeof(list[0]), .numcmds = count };
 
-	if (!p->count || p->count > HGPU_MAX_IB || !p->context || !find_ctx(g, p->context))
+	if (!count || count > HGPU_MAX_SUBMIT_IB || !p->context || !find_ctx(g, p->context))
 		return -EINVAL;
-	for (unsigned i = 0; i < p->count; i++) {
-		const struct hgpu_ib *ib = &p->ib[i];
+	for (unsigned i = 0; i < count; i++) {
+		const struct hgpu_ib *ib = &ibs[i];
 		const struct gpu_buffer *bo = find_bo(g, ib->id);
 
 		if (!bo || bo->source != NATIVE_BO || !ib->id || !ib->bytes ||
@@ -412,6 +422,37 @@ static int submit(struct gpu_backend *g, struct hgpu_packet *p)
 	}
 	g->retired++;
 	return 0;
+}
+
+/* One in-flight list per client. A new first packet supersedes any
+ * abandoned prefix. Only the final fragment may submit work or wait. */
+static int submit_batch(struct gpu_backend *g, struct hgpu_packet *p)
+{
+	struct gpu_batch *b = &g->batch;
+	unsigned offset = b->used;
+	b->used = 0;
+	if (!p->value || p->flags || p->size <= HGPU_MAX_IB || p->size > HGPU_MAX_SUBMIT_IB ||
+	    p->addr >= p->size || !p->count || p->count > HGPU_MAX_IB ||
+	    p->count > p->size - p->addr ||
+	    (p->count != HGPU_MAX_IB && p->addr + p->count != p->size))
+		return -EINVAL;
+	if (!p->addr) {
+		b->id = p->value;
+		b->total = p->size;
+		b->context = p->context;
+		b->wait_context = p->id;
+		b->timestamp = p->timestamp;
+		offset = 0;
+	} else if (p->addr != offset || b->id != p->value || b->total != p->size ||
+		   b->context != p->context || b->wait_context != p->id || b->timestamp != p->timestamp) {
+		return -ESTALE;
+	}
+	memcpy(b->ib + offset, p->ib, p->count * sizeof(*p->ib));
+	if (offset + p->count < b->total) {
+		b->used = offset + p->count;
+		return 0;
+	}
+	return submit(g, p, b->ib, b->total);
 }
 
 int gpu_request(struct gpu_backend *g, struct hgpu_packet *p, __u64 serial)
@@ -454,6 +495,9 @@ int gpu_request(struct gpu_backend *g, struct hgpu_packet *p, __u64 serial)
 	if (g->fd < 0 || p->session != g->serial)
 		return -ESTALE;
 
+	if (p->op == HGPU_SUBMIT_BATCH)
+		return submit_batch(g, p);
+	g->batch.used = 0;
 	switch (p->op) {
 	case HGPU_CLOSE:
 		close_client(g);
@@ -488,7 +532,7 @@ int gpu_request(struct gpu_backend *g, struct hgpu_packet *p, __u64 serial)
 		return 0;
 	}
 	case HGPU_SUBMIT:
-		return submit(g, p);
+		return p->count > HGPU_MAX_IB ? -EINVAL : submit(g, p, p->ib, p->count);
 	case HGPU_WAIT:
 		return wait_timestamp(g, p->context, p->timestamp, p->value);
 	case HGPU_TIMESTAMP: {

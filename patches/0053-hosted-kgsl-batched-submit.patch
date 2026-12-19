@@ -1,0 +1,120 @@
+diff --git a/arch/arm64/machine/kgsl.c b/arch/arm64/machine/kgsl.c
+index 184befc..3e74166 100644
+--- a/arch/arm64/machine/kgsl.c
++++ b/arch/arm64/machine/kgsl.c
+@@ -39,6 +39,7 @@ struct gpu_client {
+ 	struct xarray buffers;
+ 	struct hgpu_packet *page;
+ 	u32 session;
++	u64 batch;
+ 	size_t bytes;
+ 	unsigned int objects;
+ };
+@@ -474,6 +475,49 @@ static int export_completion(struct gpu_client *c, const struct hk_event *event)
+ 	return 0;
+ }
+ 
++static int encode_ib(struct hgpu_ib *dst, const struct hk_command *ib)
++{
++	if (ib->flags != HK_IB || ib->offset || !ib->size || ib->size > HGPU_MAX_BO)
++		return -EINVAL;
++	*dst = (struct hgpu_ib){ ib->gpuaddr, ib->id, ib->size };
++	return 0;
++}
++
++/* Keep the small shared page and the single KGSL submission. Snapshot the
++ * whole list before acquiring the client lock. No user faults under it. */
++static int submit_batch(struct gpu_client *c, struct hgpu_packet *p,
++			struct hk_command __user *list)
++{
++	unsigned int i, offset, count = p->count;
++	struct hk_command *cmds;
++	int ret = 0;
++
++	cmds = memdup_user(list, count * sizeof(*cmds));
++	if (IS_ERR(cmds))
++		return PTR_ERR(cmds);
++	mutex_lock(&c->lock);
++	p->op = HGPU_SUBMIT_BATCH;
++	p->value = ++c->batch;
++	p->size = count;
++	for (offset = 0; offset < count; offset += HGPU_MAX_IB) {
++		p->addr = offset;
++		p->count = min(count - offset, HGPU_MAX_IB);
++		memset(p->ib, 0, sizeof(p->ib));
++		for (i = 0; i < p->count; i++) {
++			ret = encode_ib(&p->ib[i], &cmds[offset + i]);
++			if (ret)
++				goto done;
++		}
++		ret = transact(c, p, NULL);
++		if (ret)
++			break;
++	}
++done:
++	mutex_unlock(&c->lock);
++	kfree(cmds);
++	return ret;
++}
++
+ static int submit(struct gpu_client *c, struct hk_submit *cmd)
+ {
+ 	struct hgpu_packet p = { .op = HGPU_SUBMIT, .context = cmd->context,
+@@ -484,7 +528,7 @@ static int submit(struct gpu_client *c, struct hk_submit *cmd)
+ 
+ 	if (cmd->flags != HK_SUBMIT_IB || cmd->numobjs || cmd->numsyncs > 1)
+ 		return -EOPNOTSUPP;
+-	if (!p.count || p.count > HGPU_MAX_IB || cmd->cmdsize != sizeof(*list))
++	if (!p.count || p.count > HGPU_MAX_SUBMIT_IB || cmd->cmdsize != sizeof(*list))
+ 		return -EINVAL;
+ 	if (cmd->numsyncs) {
+ 		struct hk_sync sync;
+@@ -509,14 +553,20 @@ static int submit(struct gpu_client *c, struct hk_submit *cmd)
+ 			return -EOPNOTSUPP;
+ 		}
+ 	}
++	if (p.count > HGPU_MAX_IB) {
++		ret = submit_batch(c, &p, list);
++		if (!ret)
++			cmd->timestamp = p.timestamp;
++		return ret;
++	}
+ 	for (i = 0; i < p.count; i++) {
+ 		struct hk_command ib;
+ 
+ 		if (copy_from_user(&ib, list + i, sizeof(ib)))
+ 			return -EFAULT;
+-		if (ib.flags != HK_IB || ib.offset || !ib.size || ib.size > HGPU_MAX_BO)
+-			return -EINVAL;
+-		p.ib[i] = (struct hgpu_ib){ ib.gpuaddr, ib.id, ib.size };
++		ret = encode_ib(&p.ib[i], &ib);
++		if (ret)
++			return ret;
+ 	}
+ 	ret = exchange(c, &p);
+ 	if (!ret)
+diff --git a/include/linux/hosted-gpu.h b/include/linux/hosted-gpu.h
+index 99002ef..fb770cc 100644
+--- a/include/linux/hosted-gpu.h
++++ b/include/linux/hosted-gpu.h
+@@ -7,7 +7,8 @@
+  * The allocation page list is a separate hostcall argument visible only to the
+  * KO. Gaps in the opcode space are reserved. */
+ #define HGPU_VERSION 1
+-#define HGPU_MAX_IB 24U
++#define HGPU_MAX_IB 24U /* descriptors per 448-byte packet */
++#define HGPU_MAX_SUBMIT_IB 256U /* descriptors per native KGSL submission */
+ #define HGPU_MAX_BO (32U << 20)
+ #define HGPU_MAX_BYTES (128U << 20)
+ #define HGPU_MAX_OBJECTS 512U
+@@ -44,6 +45,10 @@ enum hgpu_op {
+ 	HGPU_DISPLAY_INFO = 15, /* -> id=width, context=height, size=pitch bytes */
+ 	HGPU_DISPLAY_FLIP = 16, /* addr=previous, value=next token (0=off) -> value=seq */
+ 	HGPU_DISPLAY_STATUS = 17, /* value=seq -> flags=HGPU_DISPLAY_READY or 0 */
++	/* One logical submission, contiguous fragments on the same session.
++	 * value=batch ID, size=total IBs, addr=first IB index, count=fragment IBs.
++	 * The last packet returns the single completion timestamp. */
++	HGPU_SUBMIT_BATCH = 18,
+ };
+ 
+ struct hgpu_pages {
