@@ -143,8 +143,9 @@ producer runs out of free buffers it must wait. No slot order is assumed.
 The Guest polls completion in the commit worker. Each poll returns to
 the Guest, freeing the host exit path to serve other vCPUs. [Patch 0052](../patches/0052-hosted-vblank.patch)
 uses the DRM 60 Hz virtual vblank timer for wait requests, flip sequence
-numbers and timestamps. These are Guest times. If a tick elapsed while
-the commit waited for Android, the flip can complete on that tick.
+numbers and timestamps. These are Guest times. A modeset arms the event
+after enabling the CRTC so it gets the first valid timestamp. An ordinary
+flip can complete on a tick that elapsed while waiting for Android.
 The timer alone cannot authorize buffer reuse. The VMM stops the
 VM on lost ownership, an invalid fence or an unconfirmed flip after four
 seconds. A reset has a separate two-second drain budget. On failure,

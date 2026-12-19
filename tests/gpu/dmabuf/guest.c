@@ -24,6 +24,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 #include "../../../abi/hosted-drm.h"
 #include "../../../abi/hosted-dmabuf.h"
@@ -473,6 +474,50 @@ static int draw_frame(EGLDisplay d, unsigned n, GLuint *fb, GLint paint)
 	return render_fence(d);
 }
 
+static uint64_t clock_us(void)
+{
+	struct timespec now;
+	CHECK(!clock_gettime(CLOCK_MONOTONIC, &now));
+	return now.tv_sec * 1000000ULL + now.tv_nsec / 1000;
+}
+
+/* Include a page flip event on the initial modeset. A legacy SETCRTC
+ * followed by WAIT_VBLANK would hide a zero or pre-modeset timestamp. */
+static uint32_t first_frame(int fd, uint32_t crtc, drmModeConnector *conn, uint32_t fb)
+{
+	uint32_t plane = active_plane(fd, 0, 0);
+	uint32_t blob;
+	drmModeAtomicReq *req = drmModeAtomicAlloc();
+	CHECK(req && !drmModeCreatePropertyBlob(fd, conn->modes, sizeof(*conn->modes), &blob));
+#define SET(obj, type, name, value) \
+	CHECK(drmModeAtomicAddProperty(req, obj, property(fd, obj, DRM_MODE_OBJECT_##type, name), value) >= 0)
+	SET(conn->connector_id, CONNECTOR, "CRTC_ID", crtc);
+	SET(crtc, CRTC, "ACTIVE", 1);
+	SET(crtc, CRTC, "MODE_ID", blob);
+	SET(plane, PLANE, "CRTC_ID", crtc);
+	SET(plane, PLANE, "FB_ID", fb);
+	SET(plane, PLANE, "SRC_W", WIDTH << 16);
+	SET(plane, PLANE, "SRC_H", HEIGHT << 16);
+	SET(plane, PLANE, "CRTC_W", WIDTH);
+	SET(plane, PLANE, "CRTC_H", HEIGHT);
+#undef SET
+	uint64_t begin = clock_us();
+	CHECK(!drmModeAtomicCommit(fd, req, DRM_MODE_ATOMIC_ALLOW_MODESET |
+		DRM_MODE_PAGE_FLIP_EVENT | DRM_MODE_ATOMIC_NONBLOCK, NULL));
+	drmModeAtomicFree(req);
+	CHECK(!drmModeDestroyPropertyBlob(fd, blob));
+	struct pollfd p = { .fd = fd, .events = POLLIN };
+	struct drm_event_vblank e;
+	CHECK(poll(&p, 1, 4000) == 1 && (p.revents & POLLIN));
+	CHECK(read(fd, &e, sizeof(e)) == sizeof(e));
+	CHECK(e.base.type == DRM_EVENT_FLIP_COMPLETE && !e.user_data);
+	uint64_t stamp = e.tv_sec * 1000000ULL + e.tv_usec;
+	printf("HBUF first event sequence=%u stamp_us=%llu begin_us=%llu\n",
+	       e.sequence, (unsigned long long)stamp, (unsigned long long)begin);
+	CHECK(e.sequence && stamp >= begin && stamp <= clock_us());
+	return e.sequence;
+}
+
 /* Regular KMS user. No presentation, frame number or release side channel. */
 static void flips(int master, struct gbm_bo **bo, const int *fds, EGLDisplay d, GLuint *fb, GLint paint)
 {
@@ -499,7 +544,7 @@ static void flips(int master, struct gbm_bo **bo, const int *fds, EGLDisplay d, 
 				   handles, pitches, offsets, &rejected, 0) < 0);
 	}
 	completed(draw_frame(d, 0, fb, paint));
-	CHECK(!drmModeSetCrtc(master, crtc, fbs[sequence[0]], 0, 0, &conn->connector_id, 1, mode));
+	uint32_t last = first_frame(master, crtc, conn, fbs[sequence[0]]);
 	active_frame(reader, crtc, fbs[sequence[0]], fds[sequence[0]], SLOTS, 0);
 	uint32_t plane_id = active_plane(master, crtc, fbs[sequence[0]]);
 	uint32_t fb_id = property(master, plane_id, DRM_MODE_OBJECT_PLANE, "FB_ID");
@@ -507,7 +552,6 @@ static void flips(int master, struct gbm_bo **bo, const int *fds, EGLDisplay d, 
 	uint32_t out = property(master, crtc, DRM_MODE_OBJECT_CRTC, "OUT_FENCE_PTR");
 	int ready = -1;
 	unsigned overlaps = 0;
-	uint32_t last = 0;
 	for (unsigned n = 1; n < FRAMES; n++) {
 		unsigned i = sequence[n];
 		if (ready < 0)
