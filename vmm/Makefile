@@ -15,6 +15,9 @@ hosted: $(MANAGER) import.h navigation.h terminal.h profile.h image.h manager.h 
 
 check: hosted
 	@set -e; t=$$(mktemp); trap 'rm -f "$$t"' EXIT; \
+		$(CC) $(CFLAGS) -std=gnu11 -Wall -Wextra -Werror test-buffer.c buffer.c -Wl,--wrap=fstatfs,--wrap=ioctl $(LDFLAGS) -o "$$t"; \
+		"$$t"
+	@set -e; t=$$(mktemp); trap 'rm -f "$$t"' EXIT; \
 		$(CC) $(CFLAGS) -std=gnu11 -Wall -Wextra -Werror test-gpu.c $(LDFLAGS) -o "$$t"; \
 		"$$t"
 	@set -e; t=$$(mktemp); trap 'rm -f "$$t"' EXIT; \

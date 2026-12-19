@@ -39,7 +39,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y build-essential libssl-dev libext2fs-dev comerr-dev zlib1g-dev libslirp-dev libglib2.0-dev libpcre2-dev \
             e2fsprogs squashfs-tools libcrypt-dev libarchive-dev libsquashfs-dev libacl1-dev libattr1-dev libbz2-dev liblzma-dev liblz4-dev libzstd-dev
-          sudo apt-get install -y libvulkan-dev glslang-tools spirv-tools libegl-dev libgles-dev
+          sudo apt-get install -y libvulkan-dev glslang-tools spirv-tools libegl-dev libgles-dev libgbm-dev
           # Compile only. Real GPU tests require an opt-in KGSL machine.
           make -C tests/gpu
           make -C vmm SLIRP=0 LDFLAGS=-static check
@@ -193,7 +193,8 @@ jobs:
           python3 ../scripts/check-hosted-hardware.py arch/arm64/boot/Image System.map
           python3 ../scripts/audit-hosted-image.py arch/arm64/boot/Image System.map
           sha256sum arch/arm64/boot/Image System.map .config \
-            include/linux/hosted-abi.h include/linux/hosted-memory.h > SHA256SUMS
+            include/linux/hosted-abi.h include/linux/hosted-memory.h \
+            include/uapi/linux/hosted-dmabuf.h > SHA256SUMS
           sha256sum -c SHA256SUMS
           echo "=== ccache after build ==="
           ccache -s
@@ -210,6 +211,7 @@ jobs:
             linux/.config
             linux/include/linux/hosted-abi.h
             linux/include/linux/hosted-memory.h
+            linux/include/uapi/linux/hosted-dmabuf.h
             linux/SHA256SUMS
 
       - name: Collect guest diagnostics

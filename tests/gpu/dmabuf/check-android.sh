@@ -1,0 +1,115 @@
+#!/system/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Run only from a private, verified test bundle and only with the VM stopped.
+set -eu
+umask 077
+cd "$(dirname "$0")"
+fail() { echo "$*" >&2; exit 1; }
+[ "$(id -u)" = 0 ] || fail "root required"
+[ "$(stat -c '%u:%a' .)" = '0:700' ] || fail "private root directory required"
+exec 8>>test.lock
+flock -n 8 8>&8 || fail "test already running"
+sha256sum -c SHA256SUMS >/dev/null
+cd machine
+sha256sum -c SHA256SUMS >/dev/null
+[ -c /dev/kgsl-3d0 ] || fail "KGSL unavailable"
+ctl=/data/adb/modules/hosted_linux/ctl.sh
+ko=/sys/module/hosted_guest
+restore=0
+loaded=0
+finish() {
+	result=$?
+	trap - EXIT
+	trap '' INT TERM HUP
+	if [ "$loaded" = 1 ]; then
+		state=$(./hosted status) || fail "cannot determine VM state"
+		if ! echo "$state" | grep -qw vm=empty; then
+			echo "$state" | grep -qw state=done || fail "test backend busy; no forced unload"
+			./hosted release || fail "release failed"
+			./hosted status | grep -qw vm=empty || fail "VM still held"
+		fi
+		rmmod hosted_guest || fail "test KO still busy"
+	fi
+	if [ "$restore" = 1 ]; then
+		sh "$ctl" load >/dev/null && sh "$ctl" owned || fail "original KO restore failed"
+		echo "RESTORED original KO"
+	fi
+	exit "$result"
+}
+if [ -d "$ko" ]; then
+	[ -f "$ctl" ] && sh "$ctl" owned || fail "unknown owner of running KO"
+	./hosted status | grep -qw vm=empty || fail "VM in use"
+	[ "$(cat "$ko/refcnt")" = 0 ] || fail "KO has references"
+fi
+./owner probe >preflight.log
+grep -q '^AHB-PROBE-PASS' preflight.log || fail "AHB preflight"
+trap finish EXIT
+trap 'exit 130' INT TERM HUP
+if [ -d "$ko" ]; then
+	sh "$ctl" unload
+	restore=1
+fi
+insmod ./hosted_guest.ko
+loaded=1
+for i in $(seq 1 60); do
+	[ ! -c /dev/hkvm ] || break
+	sleep 0.1
+done
+[ -c /dev/hkvm ] || fail "missing hkvm device"
+test_run() {
+	label=$1
+	shift
+	echo "RUN $label"
+	if ! "$@" </dev/null >"$label.console" 2>"$label.log"; then
+		tail -28 "$label.console" | cut -c1-180
+		tail -16 "$label.log" | cut -c1-180
+		fail "$label failed"
+	fi
+	grep -E '^(HBUF|AHB-CROSS)' "$label.console" || true
+	grep -E '^(dmabuf:|kgsl: imports=)' "$label.log" || true
+	if ! ./hosted status | grep -qw vm=empty; then
+		./hosted release
+		./hosted status | grep -qw vm=empty || fail "VM still held"
+	fi
+}
+for mode in off kgsl; do
+	test_run "$mode" ./hosted run --firmware input --disk ../rootfs.squashfs \
+		--initrd none --memory 1024 --cpus 8 --gpu "$mode"
+done
+grep -q '^HBUF OFF' off.console && grep -q '^HBUF KGSL-ONLY' kgsl.console || fail "opt-in"
+# Android's KGSL may report a command processor error even when the driver
+# returned a valid fence and the pixels matched. Retain only GPU diagnostics.
+since=$(cut -d' ' -f1 /proc/uptime)
+test_run pool ./owner reset
+(
+	set -o pipefail
+	dmesg | awk -F'[][]' -v since="$since" '
+		($2 + 0) >= (since + 0) && tolower($0) ~ /kgsl|adreno|gpu fault|gmu fault/ {print}
+	' >pool.gpu.log
+) || fail "cannot check host GPU diagnostics"
+if grep -Ei 'bus error|fault|timeout|hang detected|device lost' pool.gpu.log; then
+	fail "host GPU diagnostic during test"
+fi
+if grep -Eq 'DEVICE_LOST|submit failed|GPU fault|HBUF fail|Kernel panic|Oops:' pool.console; then
+	fail "driver or Guest failure"
+fi
+[ "$(grep -c '^HBUF-LIFETIME-PASS' pool.console)" = 1 ] &&
+	grep -q '^kgsl: session=1 reclaimed_contexts=0 reclaimed_bos=1$' pool.log &&
+	grep -q '^kgsl: session=2 reclaimed_contexts=0 reclaimed_bos=1$' pool.log &&
+	grep -q '^HBUF-GBM-PASS engine=fd slots=6 identity=preserved' pool.console &&
+	grep -q '^HBUF-GBM-PASS engine=zink slots=6 identity=preserved' pool.console &&
+	grep -q '^HBUF-DRAW-COMPLETE engine=fd ' pool.console &&
+	grep -q '^HBUF-DRAW-COMPLETE engine=zink ' pool.console &&
+	grep -q '^HBUF COMPLETE' pool.console &&
+	grep -q '^AHB-CROSS-KERNEL-PASS slots=6 checked=393216' pool.console &&
+	awk '/^kgsl: imports=/ {
+		split($4, s, "=")
+		split($5, r, "=")
+		retired = s[2] > 0 && s[2] == r[2]
+	}
+	/^dmabuf: slots=6 / {
+		split($3, i, "=")
+		split($4, r, "=")
+		ok = i[2] >= 18 && i[2] == r[2] && $5 == "boots=2"
+	} END {exit !(ok && retired)}' pool.log || fail "incomplete DMA-BUF run"
+echo "PASS Guest DMA-BUF and Android pixel verification"

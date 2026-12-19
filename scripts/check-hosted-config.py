@@ -21,6 +21,9 @@ required = {
     "CONFIG_VT_CONSOLE": "n",
     "CONFIG_HVC_HOSTED": "y",
     "CONFIG_DEVTMPFS": "y",
+    # Hosted DMA-BUF proxies and native completion fences live in the Guest.
+    "CONFIG_DMA_SHARED_BUFFER": "y",
+    "CONFIG_SYNC_FILE": "y",
     "CONFIG_VIRTIO_HOSTED": "y",
     "CONFIG_VIRTIO_BLK": "y",
     "CONFIG_VIRTIO_NET": "y",

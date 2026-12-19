@@ -1,0 +1,316 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Guest-only test. Use the same dma-buf import path as Mesa. No host
+ * native handle, ioctl pointer, CPU mapping or GPU command stream here. */
+#define _GNU_SOURCE
+#include <EGL/egl.h>
+#include <EGL/eglext.h>
+#include <GLES3/gl3.h>
+#include <GLES2/gl2ext.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <gbm.h>
+#include <linux/dma-buf.h>
+#include <linux/sync_file.h>
+#include <poll.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include "../../../abi/hosted-dmabuf.h"
+#include "../../../abi/kgsl-native.h"
+#include "pattern.h"
+
+#define CHECK(x) do { if (!(x)) { fprintf(stderr, "HBUF fail line %d %s errno=%d\n", \
+	__LINE__, #x, errno); exit(1); } } while (0)
+#define GPU "/dev/kgsl-3d0"
+
+static int slot(int pool, unsigned index)
+{
+	struct hbuf_request r = { .index = index };
+	int fd = ioctl(pool, HBUF_GET_FD, &r);
+
+	CHECK(fd >= 0 && (fcntl(fd, F_GETFD) & FD_CLOEXEC));
+	return fd;
+}
+
+/* A child that opens the pool independently sends its reference back. */
+static int transfer(void)
+{
+	int sock[2], status;
+	char byte = 'D';
+	struct iovec io = { &byte, 1 };
+	union { struct cmsghdr hdr; char bytes[CMSG_SPACE(sizeof(int))]; } control = {0};
+	struct msghdr msg = { .msg_iov = &io, .msg_iovlen = 1,
+		.msg_control = control.bytes, .msg_controllen = sizeof(control.bytes) };
+	CHECK(!socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sock));
+	pid_t pid = fork();
+	CHECK(pid >= 0);
+	if (!pid) {
+		close(sock[0]);
+		int pool = open(HBUF_DEVICE, O_RDONLY | O_CLOEXEC);
+		CHECK(pool >= 0);
+		int fd = slot(pool, 0);
+		struct cmsghdr *c = CMSG_FIRSTHDR(&msg);
+		c->cmsg_level = SOL_SOCKET;
+		c->cmsg_type = SCM_RIGHTS;
+		c->cmsg_len = CMSG_LEN(sizeof(fd));
+		memcpy(CMSG_DATA(c), &fd, sizeof(fd));
+		CHECK(sendmsg(sock[1], &msg, MSG_NOSIGNAL) == 1);
+		_exit(0);
+	}
+	close(sock[1]);
+	CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status));
+	CHECK(recvmsg(sock[0], &msg, MSG_CMSG_CLOEXEC) == 1 && !(msg.msg_flags & MSG_CTRUNC));
+	struct cmsghdr *c = CMSG_FIRSTHDR(&msg);
+	CHECK(c && c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS &&
+	      c->cmsg_len == CMSG_LEN(sizeof(int)));
+	int fd;
+	memcpy(&fd, CMSG_DATA(c), sizeof(fd));
+	close(sock[0]);
+	return fd;
+}
+
+static void completed(int fd)
+{
+	struct pollfd p = { .fd = fd, .events = POLLIN };
+	struct sync_file_info sync = {0};
+
+	CHECK(fd >= 0 && poll(&p, 1, 3000) == 1 && (p.revents & POLLIN));
+	CHECK(!ioctl(fd, SYNC_IOC_FILE_INFO, &sync) && sync.status > 0);
+	close(fd);
+}
+
+static void negative_sync(int gpu, int fd)
+{
+	/* No commands are copied or submitted for an invalid dependency. */
+	struct hk_sync sync = { .priv = (uintptr_t)&fd, .size = sizeof(fd), .type = HK_SYNC_FENCE };
+	struct hk_submit cmd = { .flags = HK_SUBMIT_IB, .cmdsize = sizeof(struct hk_command),
+		.numcmds = 1, .syncsize = sizeof(sync), .numsyncs = 1, .synclist = (uintptr_t)&sync };
+	CHECK(ioctl(gpu, HK_SUBMIT, &cmd) < 0 && errno == EINVAL);
+	sync.size++;
+	CHECK(ioctl(gpu, HK_SUBMIT, &cmd) < 0 && errno == EOPNOTSUPP);
+	struct hk_event event = { .type = HK_EVENT_FENCE, .len = sizeof(fd), .priv = (uintptr_t)&fd };
+	CHECK(ioctl(gpu, HK_EVENT, &event) < 0 && errno == EINVAL);
+}
+
+static void lifetime(int pool)
+{
+	struct hbuf_request bad = { .index = SLOTS };
+	CHECK(ioctl(pool, HBUF_GET_FD, &bad) < 0 && errno == EINVAL);
+	bad = (struct hbuf_request){ .flags = 1 };
+	CHECK(ioctl(pool, HBUF_GET_FD, &bad) < 0 && errno == EINVAL);
+	int fd = transfer(), direct = slot(pool, 0), other = slot(pool, 1);
+	struct stat a, b, c;
+	CHECK(!fstat(fd, &a) && !fstat(direct, &b) && !fstat(other, &c));
+	CHECK(a.st_dev == b.st_dev && a.st_ino == b.st_ino && a.st_ino != c.st_ino);
+	CHECK(a.st_size == BYTES && lseek(fd, 0, SEEK_END) == BYTES);
+	CHECK(mmap(NULL, 4096, PROT_READ, MAP_SHARED, fd, 0) == MAP_FAILED);
+	struct dma_buf_sync sync = { .flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ };
+	CHECK(ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync) < 0 && errno == EOPNOTSUPP);
+	int gpu = open(GPU, O_RDWR | O_CLOEXEC);
+	CHECK(gpu >= 0);
+	negative_sync(gpu, fd);
+	struct dma_buf_export_sync_file ready = { .flags = DMA_BUF_SYNC_RW, .fd = -1 };
+	CHECK(!ioctl(fd, DMA_BUF_IOCTL_EXPORT_SYNC_FILE, &ready));
+	completed(ready.fd);
+	struct hk_import_dmabuf local = { .fd = pool };
+	struct hk_import imp = { .type = HK_DMABUF, .priv = (uintptr_t)&local,
+		.priv_len = sizeof(local) };
+	CHECK(ioctl(gpu, HK_IMPORT, &imp) < 0 && errno == EINVAL);
+	local.fd = fd;
+	imp.type = HK_USER_ADDR;
+	CHECK(ioctl(gpu, HK_IMPORT, &imp) < 0 && errno == EOPNOTSUPP);
+	imp.type = HK_DMABUF;
+	imp.flags = HK_COHERENT;
+	CHECK(ioctl(gpu, HK_IMPORT, &imp) < 0 && errno == EOPNOTSUPP);
+	imp.flags = 0;
+	int alias = dup(fd);
+	CHECK(alias >= 0);
+	close(fd);
+	close(direct);
+	close(other);
+	local.fd = alias;
+	/* copy_to_user fails after a successful import. The proxy must undo it. */
+	struct hk_import *ro = mmap(NULL, 4096, PROT_READ | PROT_WRITE,
+				     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	CHECK(ro != MAP_FAILED);
+	*ro = imp;
+	CHECK(!mprotect(ro, 4096, PROT_READ));
+	CHECK(ioctl(gpu, HK_IMPORT, ro) < 0 && errno == EFAULT);
+	CHECK(!munmap(ro, 4096));
+	CHECK(!ioctl(gpu, HK_IMPORT, &imp) && imp.id);
+	close(alias);
+	struct hk_info info = { .id = imp.id };
+	CHECK(!ioctl(gpu, HK_INFO, &info) && info.size == BYTES && info.gpuaddr);
+	CHECK(mmap(NULL, 4096, PROT_READ, MAP_SHARED, gpu, (off_t)imp.id * 4096) == MAP_FAILED);
+	struct hk_free release = { .id = imp.id };
+	CHECK(!ioctl(gpu, HK_FREE, &release));
+	CHECK(ioctl(gpu, HK_INFO, &info) < 0 && errno == ENOENT);
+	CHECK(ioctl(gpu, HK_FREE, &release) < 0 && errno == ENOENT);
+	local.fd = slot(pool, 1);
+	CHECK(!ioctl(gpu, HK_IMPORT, &imp));
+	close(local.fd);
+	/* The Android owner resets the first boot here, with the KGSL file
+	 * holding the last client reference. On the next boot, exercise close. */
+	puts("HBUF-RESET-WINDOW");
+	sleep(2);
+	close(gpu); /* deliberately leave a live import on the client */
+	puts("HBUF-LIFETIME-PASS dup SCM_RIGHTS import rollback mmap rejection reclaim");
+}
+
+static GLuint shader(GLenum type, const char *source)
+{
+	GLuint id = glCreateShader(type);
+	GLint compiled;
+	glShaderSource(id, 1, &source, NULL);
+	glCompileShader(id);
+	glGetShaderiv(id, GL_COMPILE_STATUS, &compiled);
+	CHECK(compiled);
+	return id;
+}
+
+/* Re-export through GBM, as a compositor would. Device/inode identity
+ * must survive this extra driver layer and the original fd's close. */
+static int plane(struct gbm_device *device, struct gbm_bo **bo, int fd)
+{
+	struct gbm_import_fd_modifier_data import = {
+		.width = SIDE, .height = SIDE, .format = GBM_FORMAT_ARGB8888,
+		.num_fds = 1, .fds = {fd}, .strides = {STRIDE}, .modifier = 0,
+	};
+	struct stat a, b;
+
+	*bo = gbm_bo_import(device, GBM_BO_IMPORT_FD_MODIFIER, &import, GBM_BO_USE_RENDERING);
+	CHECK(*bo && gbm_bo_get_stride(*bo) == STRIDE);
+	int re = gbm_bo_get_fd_for_plane(*bo, 0);
+	CHECK(re >= 0 && re != fd && !fstat(fd, &a) && !fstat(re, &b));
+	CHECK(a.st_dev == b.st_dev && a.st_ino == b.st_ino);
+	close(fd);
+	return re;
+}
+
+static void render(int pool, int zink)
+{
+	int card = open("/dev/dri/card0", O_RDWR | O_CLOEXEC);
+	CHECK(card >= 0);
+	struct gbm_device *device = gbm_create_device(card);
+	struct gbm_bo *bo[SLOTS];
+	CHECK(device);
+	printf("HBUF GBM backend=%s\n", gbm_device_get_backend_name(device));
+	EGLDisplay d = eglGetPlatformDisplay(EGL_PLATFORM_GBM_KHR, device, NULL);
+	EGLint ca[] = { EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE };
+	CHECK(d != EGL_NO_DISPLAY && eglInitialize(d, NULL, NULL));
+	CHECK(eglBindAPI(EGL_OPENGL_ES_API));
+	EGLContext ctx = eglCreateContext(d, EGL_NO_CONFIG_KHR, EGL_NO_CONTEXT, ca);
+	CHECK(ctx && eglMakeCurrent(d, EGL_NO_SURFACE, EGL_NO_SURFACE, ctx));
+	const char *renderer = (const char *)glGetString(GL_RENDERER);
+	CHECK(renderer);
+	printf("HBUF renderer=%s\n", renderer);
+	CHECK(zink ? (strstr(renderer, "zink") && strstr(renderer, "Adreno")) :
+	      (!strncmp(renderer, "FD", 2) || strstr(renderer, "Adreno")));
+	PFNEGLCREATEIMAGEKHRPROC create = (void *)eglGetProcAddress("eglCreateImageKHR");
+	PFNEGLDESTROYIMAGEKHRPROC destroy = (void *)eglGetProcAddress("eglDestroyImageKHR");
+	PFNGLEGLIMAGETARGETTEXTURE2DOESPROC bind = (void *)eglGetProcAddress("glEGLImageTargetTexture2DOES");
+	CHECK(create && destroy && bind);
+	EGLImageKHR image[SLOTS];
+	GLuint tex[SLOTS], fb[SLOTS];
+	glGenTextures(SLOTS, tex);
+	glGenFramebuffers(SLOTS, fb);
+	for (unsigned i = 0; i < SLOTS; i++) {
+		int fd = plane(device, &bo[i], slot(pool, i));
+		EGLint props[] = { EGL_WIDTH, SIDE, EGL_HEIGHT, SIDE,
+			EGL_IMAGE_PRESERVED_KHR, EGL_TRUE,
+			EGL_LINUX_DRM_FOURCC_EXT, GBM_FORMAT_ARGB8888,
+			EGL_DMA_BUF_PLANE0_FD_EXT, fd, EGL_DMA_BUF_PLANE0_OFFSET_EXT, 0,
+			EGL_DMA_BUF_PLANE0_PITCH_EXT, STRIDE,
+			EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT, 0,
+			EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT, 0, EGL_NONE };
+		image[i] = create(d, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, NULL, props);
+		if (!image[i])
+			fprintf(stderr, "HBUF image=%u EGL error=%#x\n", i, eglGetError());
+		CHECK(image[i]);
+		close(fd);
+		glBindTexture(GL_TEXTURE_2D, tex[i]);
+		bind(GL_TEXTURE_2D, image[i]);
+		glBindFramebuffer(GL_FRAMEBUFFER, fb[i]);
+		glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex[i], 0);
+		CHECK(glGetError() == GL_NO_ERROR &&
+		      glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
+	}
+	printf("HBUF-GBM-PASS engine=%s slots=%d identity=preserved\n", zink ? "zink" : "fd", SLOTS);
+	GLuint vs = shader(GL_VERTEX_SHADER, "#version 300 es\nvoid main(){gl_Position="
+		"vec4(gl_VertexID==1?3.:-1.,gl_VertexID==2?3.:-1.,0.,1.);}");
+	GLuint fs = shader(GL_FRAGMENT_SHADER, "#version 300 es\nprecision highp float; "
+		"uniform vec4 paint;out vec4 color;void main(){color=paint;}");
+	GLuint prog = glCreateProgram();
+	glAttachShader(prog, vs);
+	glAttachShader(prog, fs);
+	glLinkProgram(prog);
+	GLint linked;
+	glGetProgramiv(prog, GL_LINK_STATUS, &linked);
+	CHECK(linked);
+	glUseProgram(prog);
+	GLint paint = glGetUniformLocation(prog, "paint");
+	CHECK(paint >= 0);
+	glDisable(GL_DITHER);
+	glEnable(GL_SCISSOR_TEST);
+	glViewport(0, 0, SIDE, SIDE);
+	for (unsigned pass = zink ? 2 : 0; pass < (zink ? 3u : 2u); pass++) {
+		for (unsigned n = 0; n < SLOTS; n++) {
+			unsigned i = order[pass][n];
+			glBindFramebuffer(GL_FRAMEBUFFER, fb[i]);
+			glScissor(pass * SIDE/4, 0, SIDE/4, SIDE);
+			glUniform4f(paint, (32 + n)/255.f, (80 + i)/255.f, (112 + pass)/255.f, 1.f);
+			glDrawArrays(GL_TRIANGLES, 0, 3);
+			CHECK(glGetError() == GL_NO_ERROR);
+		}
+	}
+	PFNEGLCREATESYNCKHRPROC create_sync = (void *)eglGetProcAddress("eglCreateSyncKHR");
+	PFNEGLDESTROYSYNCKHRPROC destroy_sync = (void *)eglGetProcAddress("eglDestroySyncKHR");
+	PFNEGLDUPNATIVEFENCEFDANDROIDPROC dup_fence = (void *)eglGetProcAddress("eglDupNativeFenceFDANDROID");
+	CHECK(create_sync && destroy_sync && dup_fence);
+	EGLSyncKHR output = create_sync(d, EGL_SYNC_NATIVE_FENCE_ANDROID, NULL);
+	CHECK(output);
+	glFlush();
+	int ready = dup_fence(d, output);
+	CHECK(destroy_sync(d, output));
+	completed(ready);
+	glFinish();
+	CHECK(glGetError() == GL_NO_ERROR);
+	glDeleteFramebuffers(SLOTS, fb);
+	glDeleteTextures(SLOTS, tex);
+	for (unsigned i = 0; i < SLOTS; i++)
+		CHECK(destroy(d, image[i]));
+	glDeleteProgram(prog);
+	glDeleteShader(vs);
+	glDeleteShader(fs);
+	eglMakeCurrent(d, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+	eglDestroyContext(d, ctx);
+	eglTerminate(d);
+	for (unsigned i = 0; i < SLOTS; i++)
+		gbm_bo_destroy(bo[i]);
+	gbm_device_destroy(device);
+	close(card);
+	printf("HBUF-DRAW-COMPLETE engine=%s slots=%d draws=%u fence=signaled\n", zink ? "zink" : "fd",
+	       SLOTS, zink ? SLOTS : 2 * SLOTS);
+}
+
+int main(int argc, char **argv)
+{
+	setbuf(stdout, NULL);
+	int pool = open(HBUF_DEVICE, O_RDONLY | O_CLOEXEC);
+	CHECK(pool >= 0 && ioctl(pool, HBUF_COUNT) == SLOTS && argc == 2);
+	if (!strcmp(argv[1], "lifetime"))
+		lifetime(pool);
+	else {
+		CHECK(!strcmp(argv[1], "fd") || !strcmp(argv[1], "zink"));
+		render(pool, !strcmp(argv[1], "zink"));
+	}
+	close(pool);
+	return 0;
+}

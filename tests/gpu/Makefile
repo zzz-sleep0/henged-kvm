@@ -3,7 +3,7 @@ CC ?= cc
 CFLAGS ?= -O2
 WARN := -std=gnu11 -Wall -Wextra -Werror
 .PHONY: all clean
-all: compute vector.spv draw session info
+all: compute vector.spv draw session info dmabuf-test
 compute: compute.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) $< $(LDFLAGS) -lvulkan -o $@
 vector.spv: vector.comp
@@ -11,9 +11,11 @@ vector.spv: vector.comp
 	spirv-val $@
 draw: draw.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) $< $(LDFLAGS) -lEGL -lGLESv2 -o $@
+dmabuf-test: dmabuf/guest.c dmabuf/pattern.h ../../abi/hosted-dmabuf.h ../../abi/kgsl-native.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) $< $(LDFLAGS) -lEGL -lGLESv2 -lgbm -o $@
 session: session.c ../../abi/hosted-gpu.h ../../abi/kgsl-native.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) $< $(LDFLAGS) -o $@
 info: ../test-kgsl-info.c ../../abi/kgsl-info.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) $< $(LDFLAGS) -o $@
 clean:
-	$(RM) compute vector.spv draw session info
+	$(RM) compute vector.spv draw session info dmabuf-test
