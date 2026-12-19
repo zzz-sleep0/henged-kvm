@@ -49,6 +49,7 @@ enum hgpu_op {
 	 * value=batch ID, size=total IBs, addr=first IB index, count=fragment IBs.
 	 * The last packet returns the single completion timestamp. */
 	HGPU_SUBMIT_BATCH = 18,
+	HGPU_INPUT = 19, /* count events in ib[]: id=type, addr=a, bytes=b */
 };
 
 struct hgpu_pages {
