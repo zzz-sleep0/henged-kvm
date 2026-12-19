@@ -6,8 +6,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/utsname.h>
+#include <sys/ioctl.h>
+
 #include <unistd.h>
 #include "../abi/hosted-uapi.h"
+
+int __real_ioctl(int fd, unsigned long cmd, ...);
 
 int __wrap_uname(struct utsname *u)
 {
@@ -26,10 +30,11 @@ int __wrap_ioctl(int fd, unsigned long cmd, ...)
 	char *arg;
 	int rc;
 
-	(void)fd;
 	va_start(args, cmd);
 	arg = va_arg(args, void *);
 	va_end(args);
+	if (cmd == TIOCGWINSZ)
+		return __real_ioctl(fd, cmd, arg);
 	if (cmd == HKVM_STATUS) {
 		FILE *f = fopen("status", "r");
 

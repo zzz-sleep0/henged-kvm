@@ -13,6 +13,7 @@ struct launch {
 	const char *kernel, *initrd, *append;
 	bool kgsl;
 	struct buffer_table *buffers;
+	const char *vm_name;
 };
 
 struct snapshot {

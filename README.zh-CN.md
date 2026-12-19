@@ -11,9 +11,9 @@ Hosted Linux 可以在不依赖 EL2 的 Android ARM64 宿主上运行一个独�
 ## 在 KernelSU 中安装
 
 1. 使用包含 `Hosted-Linux.zip` 的新版本。直接在模块管理器安装这个 ZIP，按提示重启。安装器按宿主内核选择 Android 14 / 6.1 或 Android 15 / 6.6。6.6 仅做了离线验证。旧版 v0.1.0 请使用下方的手动安装方式。
-2. 打开 **Hosted Linux → WebUI → 手动加载 KO**。首次安装不会自动加载。加载成功后，可自行开启「开机加载内核模块」。此开关不会启动客体。宿主内核版本或运行包校验清单变化后，须重新手动加载并开启。
-3. 将可信的 ARM64 `rootfs.squashfs` 放在手机的 `Download` 目录，进入「磁盘」导入。ZIP 不含发行版根文件系统。默认写入在关机后丢失。要持久化，还需导入 `rootfs.ext4`，在「硬件」选择持久盘并保存。
-4. 在「概览」启动，进入「串口」查看输出。默认 1 vCPU、512 MiB、无网卡。需要联网时在「硬件」配置可达的 IPv4 DNS。WebUI 按行发送，密码等敏感输入请在 root 终端执行 `cd /data/adb/hosted/machine && ./hosted console` 后输入。
+2. 在 root 终端执行 `/data/adb/modules/hosted_linux/machine/hosted`。菜单检测不到 `/dev/hkvm` 时会加载模块。默认不开机加载。
+3. 选择「新建虚拟机」，下载可信 ARM64 rootfs，或从文件导入 rootfs 压缩包或 ext4 镜像。
+4. 选择虚拟机，进入「启动虚拟机 → 启动并连接串口」。单独输入 `.exit` 返回菜单。
 
 在客体内执行 `systemctl poweroff` 正常关机。KO 保持加载，直到手动卸载或重启手机。升级前先关机并卸载 KO。磁盘和配置在 `/data/adb/hosted/`，卸载管理模块时也会保留。原有 `/data/local/tmp/hl` 目录不会自动迁移。两个环境不能同时运行。
 

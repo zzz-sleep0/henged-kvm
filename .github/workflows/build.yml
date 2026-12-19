@@ -347,7 +347,6 @@ jobs:
           cmp "$a/input" "$b/input"
           cmp "$a/hosted" "$b/hosted"
           for f in module/*.sh; do sh -n "$f"; done
-          node --check module/webroot/app.js
           python3 scripts/package-module.py "$a" "$b" Hosted-Linux.zip
           sh scripts/test-module.sh Hosted-Linux.zip
           sha256sum Hosted-Linux.zip > Hosted-Linux.zip.sha256

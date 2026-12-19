@@ -6,7 +6,7 @@
 
 static bool screen, home_key, back;
 #define CLEAR_FRAME "\033[0m\033[H\033[2J"
-#define MINT "\033[0;30;48;5;157m"
+#define SKY "\033[0;30;48;5;153m"
 static char heading[16384];
 static size_t heading_len;
 
@@ -80,23 +80,107 @@ static int key(void)
 	return c;
 }
 
-static int select_row(const char *const *items, int count, int *pos)
+#define EDGE "\033[0;38;5;110m"
+#define TEXT "\033[0;38;5;153m"
+
+/* Termux uses UTF-8 even when the static binary runs in the C locale. */
+static void panel_text(const char *s, int cells)
 {
-	int limit = rows() - 12;
-	if (limit < 3)
-		limit = 3;
+	while (*s && *s != '\n') {
+		if (*s == '\033' && s[1] == '[') {
+			const char *end = s + 2 + strspn(s + 2, "0123456789;");
+			if (*end == 'm') {
+				fwrite(s, 1, end + 1 - s, stdout);
+				s = end + 1;
+				continue;
+			}
+		}
+		unsigned char c = *s;
+		int width = c >= 0xe3 ? 2 : 1;
+		if (cells < width)
+			break;
+		cells -= width;
+		if (c < 32 || c == 127) {
+			putchar('?');
+			s++;
+			continue;
+		}
+		do putchar(*s++); while ((*s & 192) == 128);
+	}
+}
+
+static void border(int y, int x, int width, bool top)
+{
+	printf(EDGE "\033[%d;%dH%s", y, x, top ? "╭" : "╰");
+	for (int i = 2; i < width; i++)
+		printf("─");
+	printf("%s", top ? "╮" : "╯");
+}
+
+static void draw_panel(const char *const *items, int count, int pos, bool compact)
+{
+	struct winsize ws = {0};
+	ioctl(0, TIOCGWINSZ, &ws);
+	int cols = ws.ws_col ? ws.ws_col : 80;
+	int height = rows(), width = cols > 42 ? cols - 4 : cols;
+	int max_width = compact ? 48 : 86;
+	if (width > max_width) width = max_width;
+	if (width < 10) width = 10;
+	int headers = 0;
+	for (const char *s = heading; *s; s++)
+		headers += *s == '\n';
+	if (heading_len && heading[heading_len - 1] != '\n') headers++;
+	if (headers > height - 6) headers = height > 6 ? height - 6 : 0;
+	int limit = height - headers - 4;
+	if (limit < 1) limit = 1;
+	if (limit > count) limit = count;
+	int first = pos < limit ? 0 : pos - limit + 1;
+	int lines = headers + limit + 4;
+	int x = cols > width ? (cols - width) / 2 + 1 : 1;
+	int y = height > lines ? (height - lines) / 2 + 1 : 1;
+	printf(CLEAR_FRAME "\033[?7l");
+	border(y, x, width, true);
+	const char *s = heading;
+	for (int i = 0; i < lines - 2; i++) {
+		int row = y + i + 1;
+		printf(EDGE "\033[%d;%dH│\033[%d;%dH│\033[%d;%dH", row, x, row,
+		       x + width - 1, row, x + 1);
+		if (i < headers) {
+			if (!i && !strncmp(s, "HOSTED  ", 8))
+				printf(SKY "%*s\033[%d;%dH", width - 2, "", row, x + 2);
+			else
+				printf(" " TEXT);
+			panel_text(s, width - 4);
+			s += strcspn(s, "\n");
+			if (*s) s++;
+		} else if (i < headers + limit) {
+			int j = first + i - headers;
+			if (j == pos)
+				printf(SKY "%*s\033[%d;%dH › ", width - 2, "", row, x + 1);
+			else
+				printf(TEXT "   ");
+			panel_text(items[j], width - 6);
+		} else if (i == headers + limit + 1) {
+			char help[128];
+			snprintf(help, sizeof(help), "%s  %d/%d",
+				 width >= 55 ? "↑↓ 选择  Enter 确定  Esc 返回  Ctrl+C 首页" :
+				 width >= 35 ? "↑↓ 选择  Enter 进入  Esc 返回" : "↑↓  Enter  Esc",
+				 pos + 1, count);
+			printf(" " EDGE);
+			panel_text(help, width - 4);
+		}
+	}
+	border(y + lines - 1, x, width, false);
+	printf("\033[0m\033[?7h");
+}
+
+static int choose_panel(const char *const *items, int count, int *pos, bool compact)
+{
 	if (*pos >= count)
 		*pos = 0;
 	printf("\033[?25l");
 	for (;;) {
-		int first = *pos >= limit ? *pos - limit + 1 : 0;
-		printf(CLEAR_FRAME "\033[?7l%s", heading);
-		for (int i = first; i < count && i < first + limit; i++)
-			printf("  %s  %s  %s  \033[K\033[0m\n",
-			       i == *pos ? "\033[1;30;106m" : "\033[36m", i == *pos ? "◆" : "·",
-			       items[i]);
-		printf("\033[?7h\033[2m↑↓ 选择  Enter 确定  Esc 返回  Ctrl+C 首页  %d/%d\033[0m",
-		       *pos + 1, count);
+		draw_panel(items, count, *pos, compact);
 		int c = key();
 		if (c == UP || c == DOWN)
 			*pos = (*pos + (c == UP ? -1 : 1) + count) % count;
@@ -111,6 +195,11 @@ static int select_row(const char *const *items, int count, int *pos)
 			return *pos + 1;
 		}
 	}
+}
+
+static int select_row(const char *const *items, int count, int *pos)
+{
+	return choose_panel(items, count, pos, false);
 }
 
 static int dialog(const char *message, bool save)
@@ -143,7 +232,7 @@ static int dialog(const char *message, bool save)
 	printf("\033[?25l\033[?7l");
 	for (;;) {
 		int r = y;
-		printf(CLEAR_FRAME MINT "\033[%d;%dH╭", r++, x);
+		printf(CLEAR_FRAME SKY "\033[%d;%dH╭", r++, x);
 		for (int i = 2; i < width; i++)
 			printf("─");
 		printf("╮");
@@ -168,7 +257,7 @@ static int dialog(const char *message, bool save)
 		printf("\033[%d;%dH│%*s│\033[%d;%dH", r, x, width - 2, "", r,
 		       x + (pad > 0 ? pad : 1));
 		for (int i = 0; i < count; i++)
-			printf("%s %s " MINT " ", pos == i ? "\033[1;97;48;5;22m" : MINT,
+			printf("%s %s " SKY " ", pos == i ? "\033[1;97;48;5;25m" : SKY,
 			       labels[i]);
 		printf("\033[%d;%dH╰", r + 1, x);
 		for (int i = 2; i < width; i++)

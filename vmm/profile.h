@@ -9,6 +9,9 @@ struct profile {
 	bool kgsl, vdrm;
 };
 
+int runtime_write(int fd, const char *name, const struct profile *p);
+int runtime_read(long owner, char name[66], struct profile *p);
+int runtime_import(long owner, const char *name, const struct profile *p);
 bool profile_references(const char *path);
 int profile_save(const char *name, const struct profile *p, bool replace);
 int profile_load(const char *name, struct profile *p);

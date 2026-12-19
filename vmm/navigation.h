@@ -1,11 +1,57 @@
 // SPDX-License-Identifier: GPL-2.0-only
 static void reset_password(struct menu *m);
 
+static void takeover(struct menu *m, const struct view *v, const struct profile *live)
+{
+	const char *actions[] = {"登录接管", "强制关机", "导入为可信客体", "取消"};
+	int pos = 0;
+	title("接管未知虚拟机");
+	heading_line(v->owner ? "仅连接已有会话，不会重新启动。" : "外部实例，未找到本地串口。");
+	int action = choose_panel(actions, 4, &pos, true);
+	if (!action || action == 4)
+		return;
+	if (action == 2 && !confirm("强制关机？未写盘的数据将丢失。"))
+		return;
+	char name[66];
+	if (action == 3) {
+		if (!live || !internal_disk(live->disk) || *live->kernel ||
+		    (*live->initrd && strcmp(live->initrd, "auto") && strcmp(live->initrd, "none"))) {
+			notice = "缺少可复用的本地启动记录，无法导入。";
+			return;
+		}
+		if (!line("新虚拟机名称 › ", name, sizeof(name)) ||
+		    !confirm("确认信任该客体并保存配置？将引用原盘。"))
+			return;
+	}
+	struct view now = inspect(m->next.device);
+	if (!now.busy || now.owner != v->owner || now.s.seq != v->s.seq) {
+		notice = "运行实例已变化，请重新选择。";
+		return;
+	}
+	if (action == 1) {
+		if (v->owner)
+			serial(m, v);
+		else
+			notice = "外部 VMM 未共享串口，请从原终端连接。";
+	} else if (action == 2) {
+		notice = invoke(m, v, "stop", NULL) ? "关机请求失败。" : "已提交关机请求。";
+	} else if (runtime_import(v->owner, name, live)) {
+		notice = "导入失败，请核对名称与运行状态。";
+	} else {
+		record_start(name);
+		notice = "配置已保存，下次可按名称启动。";
+	}
+}
+
 static int home_page(struct menu *m)
 {
 	int cursor = 0;
 	struct view v = inspect(m->next.device);
-	if (!v.busy)
+	char active[66] = {0};
+	struct profile live = {0};
+	bool recorded = v.busy && !runtime_read(v.owner, active, &live);
+	bool known = recorded && *active;
+	if (!v.busy && !v.owner && !v.error)
 		migrate_disks(m);
 	struct dirent **entries = NULL;
 	int count = scandir("../vms", &entries, NULL, alphasort);
@@ -37,7 +83,7 @@ static int home_page(struct menu *m)
 	}
 	if (v.busy) {
 		memmove(items + 1, items, n * sizeof(*items));
-		items[0] = "连接运行中的实例";
+		items[0] = known ? "管理运行中的虚拟机" : "接管未知虚拟机";
 		n++;
 	}
 	int create = n + 1;
@@ -45,7 +91,22 @@ static int home_page(struct menu *m)
 		items[n++] = "＋ 新建虚拟机";
 	items[n++] = "退出 Hosted";
 	title("虚拟机");
-	heading_line("  最近启动\n");
+	heading_print("%s后端  %s\033[0m\n",
+		      v.error ? "\033[91m" : !v.loaded ? "\033[93m" : "\033[92m", v.error ? "状态不可用" : !v.loaded ? "离线" :
+		      status_is(&v.s, "kgsl", "1") ? "就绪 · KGSL" : "就绪 · 未声明 KGSL");
+	heading_print("%s活跃虚拟机  %s\033[0m\n",
+		      v.busy ? (known ? "\033[92m" : "\033[93m") : "", v.error ? "无法查询" : !v.busy ? "无" :
+		      known ? active : "未知");
+	if (v.busy) {
+		show_state(&v);
+		if (recorded) {
+			heading_print("磁盘  %s · %s\n", strrchr(live.disk, '/') ?
+				      strrchr(live.disk, '/') + 1 : live.disk, live.rw ? "读写" : "只读");
+			heading_print("网络  %s   GPU  %s\n", *live.dns ? live.dns : "关闭",
+				      live.vdrm ? "KGSL + VDRM" : live.kgsl ? "KGSL" : "关闭");
+		}
+	}
+	heading_line("\n最近启动");
 	if (notice) {
 		heading_line(notice);
 		notice = NULL;
@@ -56,6 +117,11 @@ static int home_page(struct menu *m)
 		for (int i = 0; i < n; i++) {
 			labels[i] = items[i];
 			struct profile info;
+			if (known && i && !strcmp(items[i], active)) {
+				snprintf(cards[i], 128, "%s   ·   运行中", active);
+				labels[i] = cards[i];
+				continue;
+			}
 			if (i < create - 1 && !(v.busy && i == 0) &&
 			    !profile_load(items[i], &info)) {
 				int cpus = 1;
@@ -74,9 +140,13 @@ static int home_page(struct menu *m)
 	char name[66];
 	if (pick == n)
 		rc = 0;
-	else if (v.busy && pick == 1)
+	else if (v.busy && pick == 1 && !known)
+		takeover(m, &v, recorded ? &live : NULL);
+	else if (v.busy && known && (pick == 1 || (pick && !strcmp(items[pick - 1], active)))) {
+		if (load_vm(m, active))
+			strcpy(m->vm, active);
 		rc = 1;
-	else if (pick && v.busy)
+	} else if (pick && v.busy)
 		notice = "请先关闭当前实例再切换虚拟机。";
 	else if (pick == create) {
 		title("新建虚拟机");

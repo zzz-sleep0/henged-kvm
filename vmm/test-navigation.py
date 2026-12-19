@@ -18,7 +18,7 @@ with tempfile.TemporaryDirectory() as d:
             assert select.select([master], [], [], 3)[0], data[-800:].decode(errors='replace')
             data += os.read(master, 65536)
         if expect in ('保存配置更改', '删除外部原文件'):
-            assert b'\x1b[2J\x1b[0;30;48;5;157m' in data
+            assert b'\x1b[2J\x1b[0;30;48;5;153m' in data
             assert b'\x1b7' not in data and b'\x1b8' not in data
         time.sleep(0.06)
         while select.select([master], [], [], 0)[0]:

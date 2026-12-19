@@ -37,7 +37,50 @@ def wait_for(fd, token):
         chunk = os.read(fd, 4096)
         assert chunk, data[-600:]
         data += chunk
-    return data.decode()
+    return data.decode(errors="replace")
+
+
+def live_window(lock, vm, width, height):
+    lock.seek(0)
+    lock.truncate()
+    lock.write(f'{os.getpid()}\n{vm}\nhosted-v2 640 1 kgsl\n../disks/other\n1,0\n\n\n\n\n')
+    lock.flush()
+    master, slave = pty.openpty()
+    termios.tcsetwinsize(slave, (height, width))
+    p = subprocess.Popen(command, stdin=slave, stdout=slave, stderr=slave,
+                         env=dict(os.environ, TERM='xterm'))
+    try:
+        data = wait_for(master, '退出 Hosted')
+        assert '活跃虚拟机  ' + (vm or '未知') in data and '640 MiB' in data
+        assert f';{(width - min(width if width <= 42 else width - 4, 86)) // 2 + 1}H╭' in data
+        assert '48;5;153m' in data and '其他实例占用' not in data
+        if vm:
+            assert '管理运行中的虚拟机' in data
+        else:
+            os.write(master, b'\r')
+            wait_for(master, '导入为可信客体')
+            os.write(master, b'\x1b[B\r')
+            wait_for(master, '强制关机？')
+            os.write(master, b'\r')  # Cancel by default.
+            wait_for(master, '退出 Hosted')
+            os.write(master, b'\r')
+            wait_for(master, '导入为可信客体')
+            os.write(master, b'\x1b[B\x1b[B\r')
+            wait_for(master, '新虚拟机名称')
+            os.write(master, b'adopted\r')
+            wait_for(master, '确认信任')
+            os.write(master, b'\x1b[D\r')
+            wait_for(master, '配置已保存')
+            assert Path('../vms/adopted/config').read_text().startswith(
+                'hosted-v2 640 1 kgsl\n../disks/other\n1,0\n')
+        os.write(master, b'\x1b[A\r')
+        assert p.wait(timeout=3) == 0
+    finally:
+        if p.poll() is None:
+            p.kill()
+            p.wait()
+        os.close(master)
+        os.close(slave)
 
 
 def terminal(keys, control):
@@ -167,6 +210,10 @@ with tempfile.TemporaryDirectory() as t:
             assert 'hello' in output and 'blk=42' in output and 'seq=17' in output
             assert '\x1b' not in output and 'old-title' not in output
             terminal(keys, control)
+            live_window(lock, 'beta', 36, 28)
+            live_window(lock, '', 100, 20)
+            assert not select.select([control], [], [], 0)[0]
+            print('PASS live snapshot, narrow and wide panels, stop cancellation and trusted import')
         Path('status').write_text(running.replace('state=running', 'state=done'))
         script('6\n5\n4\n1\n0\n')
         assert select.select([control], [], [], 1)[0] and control.read(128) == b'v1 17 release\n'

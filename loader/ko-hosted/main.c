@@ -599,7 +599,7 @@ static ssize_t format_status(char *buf)
 			       "progress=%#llx trace1=%u host_irqs=%llu "
 			       "masked_calls=%llu last_guest_daif=%#llx "
 			       "fp_saves=%llu last_guest_cpacr=%#llx "
-			       "last_fp_saved=%u "
+			       "last_fp_saved=%u kgsl=1 "
 			       "hosted_uapi=" HOSTED_UAPI_VERSION " seq=%llu vm=%s vcpu=%s "
 			       "runs=%llu exit_reason=%s "
 			       "io=%s",

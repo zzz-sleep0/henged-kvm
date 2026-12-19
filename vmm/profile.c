@@ -30,7 +30,7 @@ static int directory(void)
 	return open(VMS, O_DIRECTORY | O_RDONLY | O_CLOEXEC);
 }
 
-static int read_spec(int dir, const char *name, struct profile *p)
+static int read_record(int dir, const char *name, struct profile *p, long owner, char *vm)
 {
 	int fd = openat(dir, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
 	if (fd < 0)
@@ -58,6 +58,15 @@ static int read_spec(int dir, const char *name, struct profile *p)
 	}
 	char header[80], tail;
 	int rc = 1;
+	if (owner) {
+		long pid;
+		if (!fgets(header, sizeof(header), f) || sscanf(header, "%ld%c", &pid, &tail) != 2 ||
+		    tail != '\n' || pid != owner || !fgets(vm, 66, f) || !strchr(vm, '\n'))
+			goto done;
+		vm[strcspn(vm, "\n")] = 0;
+		if (*vm && !valid(vm))
+			goto done;
+	}
 	if (!fgets(header, sizeof(header), f))
 		goto done;
 	/* Older profiles cannot enable a live device by accident. A v2
@@ -92,6 +101,31 @@ static int read_spec(int dir, const char *name, struct profile *p)
 done:
 	fclose(f);
 	return rc;
+}
+
+static int read_spec(int dir, const char *name, struct profile *p)
+{
+	return read_record(dir, name, p, 0, NULL);
+}
+
+static int write_spec(int fd, const struct profile *p)
+{
+	return dprintf(fd, "%s %u %u%s\n%s\n%s\n%s\n%s\n%s\n%s\n",
+			    p->vdrm ? "hosted-v3" : p->kgsl ? "hosted-v2" : "hosted-v1", p->ram, p->rw,
+			    p->vdrm ? " kgsl vdrm" : p->kgsl ? " kgsl" : "", p->disk, p->pins, p->dns,
+			    p->kernel, p->initrd, p->append);
+}
+
+/* The first line stays compatible with PID-only readers. The daemon holds
+ * the exclusive lock for the entire lifetime of the launch snapshot. */
+int runtime_write(int fd, const char *name, const struct profile *p)
+{
+	return dprintf(fd, "%s\n", name ? name : "") < 0 || write_spec(fd, p) < 0;
+}
+
+int runtime_read(long owner, char name[66], struct profile *p)
+{
+	return owner <= 0 || read_record(AT_FDCWD, "pid", p, owner, name);
 }
 
 static int scan(const char *path)
@@ -149,13 +183,22 @@ int profile_load(const char *name, struct profile *p)
 	return rc;
 }
 
-static int update(const char *name, const struct profile *p, bool replace)
+static int update(const char *name, const struct profile *p, bool replace, long owner)
 {
 	if (!valid(name))
 		return 1;
 	int dir = directory(), lock = open("pid", O_RDWR | O_CREAT | O_NOFOLLOW, 0600);
 	int rc = 1;
-	if (dir < 0 || lock < 0 || flock(lock, LOCK_EX | LOCK_NB))
+	if (dir < 0 || lock < 0)
+		goto done;
+	if (owner) {
+		/* Import only creates a new profile, never edits live resources. */
+		char vm[66];
+		struct profile live = {0};
+		if (!flock(lock, LOCK_SH | LOCK_NB) || errno != EWOULDBLOCK ||
+		    runtime_read(owner, vm, &live) || *vm || !p || replace)
+			goto done;
+	} else if (flock(lock, LOCK_EX | LOCK_NB))
 		goto done;
 	struct stat st;
 	bool exists = !fstatat(dir, name, &st, AT_SYMLINK_NOFOLLOW);
@@ -180,10 +223,7 @@ static int update(const char *name, const struct profile *p, bool replace)
 		int stage = open(tmp, O_DIRECTORY | O_RDONLY | O_NOFOLLOW);
 		int fd = openat(stage, "config", O_WRONLY | O_CREAT | O_EXCL, 0600);
 		if (fd >= 0 &&
-		    dprintf(fd, "%s %u %u%s\n%s\n%s\n%s\n%s\n%s\n%s\n",
-			    p->vdrm ? "hosted-v3" : p->kgsl ? "hosted-v2" : "hosted-v1", p->ram, p->rw,
-			    p->vdrm ? " kgsl vdrm" : p->kgsl ? " kgsl" : "", p->disk, p->pins, p->dns,
-			    p->kernel, p->initrd, p->append) > 0 &&
+		    write_spec(fd, p) > 0 &&
 		    !fsync(fd) && !fsync(stage)) {
 			/* Exchange a legacy flat file atomically on first save. */
 			if (sub >= 0)
@@ -219,10 +259,15 @@ done:
 
 int profile_save(const char *name, const struct profile *p, bool replace)
 {
-	return update(name, p, replace);
+	return update(name, p, replace, 0);
+}
+
+int runtime_import(long owner, const char *name, const struct profile *p)
+{
+	return owner <= 0 || update(name, p, false, owner);
 }
 
 int profile_remove(const char *name)
 {
-	return update(name, NULL, false);
+	return update(name, NULL, false, 0);
 }

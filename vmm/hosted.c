@@ -372,8 +372,30 @@ int main(int argc, char **argv)
 	if (len > 0) {
 		executable[len] = 0;
 		if (!strcmp(executable, "/data/adb/modules/hosted_linux/machine/hosted") &&
-		    chdir("/data/adb/hosted/machine"))
-			die("Open Hosted Linux WebUI once to initialize the data directory");
+		    chdir("/data/adb/hosted/machine")) {
+			/* The controller creates the private directory and package links
+			 * before processing any command, including on older installs. */
+			if (errno != ENOENT)
+				die("Open Hosted data directory");
+			pid_t child = fork();
+			if (child < 0)
+				die("fork");
+			if (!child) {
+				if (!freopen("/dev/null", "w", stdout))
+					_exit(1);
+				execl("/system/bin/sh", "sh", "/data/adb/modules/hosted_linux/ctl.sh",
+				      "status", NULL);
+				_exit(1);
+			}
+			int status;
+			while (waitpid(child, &status, 0) < 0)
+				if (errno != EINTR)
+					die("waitpid");
+			if (!WIFEXITED(status) || WEXITSTATUS(status))
+				fail("Cannot initialize Hosted data directory", NULL);
+			if (chdir("/data/adb/hosted/machine"))
+				die("Open Hosted data directory");
+		}
 	}
 
 	if (argc >= 2 && !strcmp(argv[1], "vm")) {
@@ -538,7 +560,7 @@ int main(int argc, char **argv)
 		fail("Unknown action. See hosted --help", NULL);
 	if (!topology(&cfg, pins))
 		fail("Expected 1-8 vCPUs and a distinct host CPU per vCPU", NULL);
-	struct launch opts_run = { cfg, device, input, path, dns, writable, kernel, initrd, append, kgsl, &buffers };
+	struct launch opts_run = { cfg, device, input, path, dns, writable, kernel, initrd, append, kgsl, &buffers, NULL };
 	int rc = hosted_action(&opts_run, action, prepared.seq ? &prepared : NULL);
 	display_close(buffers.display);
 	buffer_close(&buffers);
@@ -598,7 +620,24 @@ int hosted_action(const struct launch *options, const char *action, const struct
 	}
 	if (run && options->kgsl && gpu_probe_device())
 		die("KGSL unavailable on this host");
-	if (start) background_start(&device_fd, preloaded, writable || options->disk || path == selected);
+	if (start) {
+		struct profile live = {.ram = cfg.ram_mib, .rw = writable, .kgsl = options->kgsl,
+				       .vdrm = options->buffers && options->buffers->app_uid};
+		for (unsigned i = 0; i < cfg.count; i++)
+			sprintf(live.pins + strlen(live.pins), "%s%u", i ? "," : "", cfg.host_cpu[i]);
+		const char *fields[] = {path, dns, options->kernel, options->initrd, options->append};
+		char *out[] = {live.disk, live.dns, live.kernel, live.initrd, live.append};
+		size_t sizes[] = {sizeof(live.disk), sizeof(live.dns), sizeof(live.kernel),
+				  sizeof(live.initrd), sizeof(live.append)};
+		for (unsigned i = 0; i < 5; i++) {
+			if (!fields[i]) continue;
+			if (strlen(fields[i]) >= sizes[i] || strpbrk(fields[i], "\r\n"))
+				fail("Invalid launch field", NULL);
+			strcpy(out[i], fields[i]);
+		}
+		background_start(&device_fd, preloaded, writable || options->disk || path == selected,
+				 options->vm_name, &live);
+	}
 	device_fd = open(device, ((run || prepare) ? O_RDWR : status ? O_RDONLY : O_WRONLY)
 			 | O_CLOEXEC | O_NONBLOCK);
 	if (device_fd < 0 && errno == ENOENT && (status || stop) && !strcmp(device, HIO_DEVICE)) {

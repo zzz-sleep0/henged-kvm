@@ -8,7 +8,7 @@ case "$(uname -r)-" in
 esac
 [ ! -d /sys/module/hosted_guest ] || abort "请先关闭客体并卸载 hosted_guest"
 ui_print "- Hosted Linux · $kmi"
-unzip -o "$ZIPFILE" module.prop service.sh ctl.sh uninstall.sh 'webroot/*' 'common/*' "bin/$kmi/*" -d "$MODPATH" >&2 || abort "解包失败"
+unzip -o "$ZIPFILE" module.prop service.sh ctl.sh uninstall.sh 'common/*' "bin/$kmi/*" -d "$MODPATH" >&2 || abort "解包失败"
 mv "$MODPATH/common" "$MODPATH/machine" || abort "安装失败"
 mv "$MODPATH/bin/$kmi/"* "$MODPATH/machine/" || abort "安装失败"
 (cd "$MODPATH/machine" && sha256sum -c SHA256SUMS) || abort "校验失败"
@@ -17,4 +17,4 @@ set_perm "$MODPATH/machine/hosted" 0 0 0700
 set_perm "$MODPATH/ctl.sh" 0 0 0700
 set_perm "$MODPATH/service.sh" 0 0 0700
 set_perm "$MODPATH/uninstall.sh" 0 0 0700
-ui_print "- 安装不会加载 KO。重启后打开 WebUI，手动加载并导入可信镜像。"
+ui_print "- 安装不会加载 KO。重启后在 root 终端运行 /data/adb/modules/hosted_linux/machine/hosted。"

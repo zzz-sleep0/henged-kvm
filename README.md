@@ -11,9 +11,9 @@ Hosted Linux runs a separate, patched Linux kernel on an Android ARM64 host with
 ## Install with KernelSU
 
 1. Install **Hosted-Linux.zip** in the module manager and reboot when prompted. The installer selects Android 14 / 6.1 or Android 15 / 6.6 by host kernel. 6.6 has offline coverage only. For older releases such as v0.1.0 without this ZIP, use the manual installation below.
-2. Open **Hosted Linux → WebUI → 手动加载 KO** to load the backend manually. Boot loading is off by default. After a successful manual load, enable it with **开机加载内核模块** if desired. This never starts the guest. Repeat the manual step and opt in again after a host release or bundle manifest change.
-3. Place a trusted ARM64 `rootfs.squashfs` in the phone's `Download` folder and import it under **磁盘**. The ZIP excludes the distribution root filesystem. Writes are temporary by default. For persistence, also import `rootfs.ext4` and select it under **硬件**.
-4. Start from **概览** and view the line console under **串口**. Defaults are one vCPU, 512 MiB and no NIC. Save a reachable IPv4 DNS under **硬件** for networking. For passwords and other sensitive input use `cd /data/adb/hosted/machine && ./hosted console` in a root terminal.
+2. In a root terminal run `/data/adb/modules/hosted_linux/machine/hosted`. The menu loads the module if `/dev/hkvm` is missing. Boot loading stays off by default.
+3. Choose **新建虚拟机** and download a trusted ARM64 rootfs or import a local rootfs archive or ext4 image.
+4. Select the VM, then **启动虚拟机 → 启动并连接串口**. Enter `.exit` on its own line to detach.
 
 Run `systemctl poweroff` in the guest. The module stays loaded until manually unloaded or the phone reboots. Shut down and unload before upgrading. Disks and settings under `/data/adb/hosted/` survive uninstall. Existing CLI installations in `/data/local/tmp/hl` remain separate. Run only one instance at a time.
 

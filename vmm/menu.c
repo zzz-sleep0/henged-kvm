@@ -54,7 +54,7 @@ static void title(const char *name)
 {
 	if (screen) {
 		new_frame();
-		heading_print("\033[1;36m  HOSTED   ──   %s\033[0m\n\n", name);
+		heading_print("HOSTED  ·  %s\n\n", name);
 	} else if (color)
 		printf("\033[2J\033[H\033[1;36m%s\033[0m\n", name);
 	else
@@ -310,6 +310,12 @@ static void settings(struct menu *m)
 				       "联网与 DNS", "关闭网络",     "启动固件与参数",
 				       m->next.kgsl ? "关闭 GPU 加速" : "启用 GPU 加速（KGSL 实验）",
 				       m->vdrm ? "关闭 VDRM 显示与输入" : "启用 VDRM 显示与输入"};
+	struct view backend = inspect(m->next.device);
+	bool missing_gpu = backend.loaded && !status_is(&backend.s, "kgsl", "1");
+	if (missing_gpu && !m->next.kgsl)
+		settings_rows[6] = "GPU 加速 · 后端未声明支持";
+	if (missing_gpu && !m->vdrm)
+		settings_rows[7] = "VDRM 显示 · 需要 KGSL";
 	int rows = 7;
 #ifdef HOSTED_GRALLOC
 	rows++;
@@ -342,6 +348,10 @@ static void settings(struct menu *m)
 		printf("8  %s\n", settings_rows[7]);
 	puts("0  返回");
 	n = choice("选择 › ");
+	}
+	if (missing_gpu && ((n == 7 && !m->next.kgsl) || (n == 8 && !m->vdrm))) {
+		puts("请更新支持 KGSL 的配套模块。");
+		return;
 	}
 	switch (n) {
 	case 0: case -2: return;
@@ -1015,6 +1025,7 @@ static int invoke(struct menu *m, const struct view *v, const char *action, cons
 			}
 		} else {
 			struct launch o = m->next;
+			o.vm_name = m->vm;
 			struct buffer_table buffers = {0};
 			if (m->vdrm && (!strncmp(action, "start", 5) || !strcmp(action, "run"))) {
 				buffers.app_uid = viewer_uid();
@@ -1100,6 +1111,16 @@ static void start(struct menu *m, const struct view *v)
 		if (v->busy && v->owner) puts("本机正在运行，请选择连接串口。");
 		return;
 	}
+	if (m->next.kgsl && v->loaded && !status_is(&v->s, "kgsl", "1")) {
+		puts("后端未声明 KGSL 支持，请更新配套模块或关闭 GPU 加速。");
+		return;
+	}
+#ifndef HOSTED_GRALLOC
+	if (m->vdrm) {
+		puts("本版 VMM 未内置显示服务，请关闭 VDRM 显示与输入。");
+		return;
+	}
+#endif
 	title("启动虚拟机");
 	show_config(m);
 	if (!online(&m->next.cfg, false)) {
@@ -1361,6 +1382,14 @@ static bool vm_menu(struct menu *m, bool picker)
 	return true;
 }
 
+static void ensure_backend(struct menu *m)
+{
+	if (module_install && !strcmp(m->next.device, HIO_DEVICE) &&
+	    access(HIO_DEVICE, F_OK) && errno == ENOENT &&
+	    invoke(m, NULL, "load", NULL) && access(HIO_DEVICE, F_OK))
+		notice = "加载模块失败，仍可离线管理配置。";
+}
+
 static void initial_settings(struct menu *m)
 {
 	char cwd[256];
@@ -1390,6 +1419,7 @@ int vm_command(const char *action, const char *name)
 		return 0;
 	if (strcmp(action, "start") || !online(&m.next.cfg, false))
 		return 1;
+	ensure_backend(&m);
 	if (module_install && invoke(&m, NULL, "owned", NULL))
 		return 1;
 	int rc=invoke(&m,NULL,module_install?"start-loaded":"start",NULL);
@@ -1408,6 +1438,7 @@ int hosted_menu(const char *device)
 	color = tty && isatty(STDOUT_FILENO) && term && strcmp(term, "dumb") && !getenv("NO_COLOR");
 	setvbuf(stdin, NULL, _IONBF, 0);
 	initial_settings(&m);
+	ensure_backend(&m);
 	screen = tty && isatty(1) && (!term || strcmp(term, "dumb"));
 	if (screen)
 		return navigate(&m);

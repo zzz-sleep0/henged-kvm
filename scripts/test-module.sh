@@ -17,7 +17,7 @@ for release in 6.1.157-android14-11 6.6.127-android15-8; do
     mkdir "$MODPATH"
     sed -i "s|/sys/module/hosted_guest|$tmp/ko|g" customize.sh
     . ./customize.sh
-    test -f "$MODPATH/webroot/index.html"
+    test ! -e "$MODPATH/webroot"
     test -x "$MODPATH/machine/hosted"
     test "$(find "$MODPATH" -name '*.ko' | wc -l)" = 1
 done

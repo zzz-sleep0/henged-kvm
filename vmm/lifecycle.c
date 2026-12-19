@@ -164,7 +164,7 @@ static int local_file(const char *name, int flags)
 	return fd;
 }
 
-void background_start(int *device, int preloaded, int custom_disk)
+void background_start(int *device, int preloaded, int custom_disk, const char *name, const struct profile *profile)
 {
 	struct stat st;
 	int lock, ko, keys, out, err;
@@ -175,6 +175,7 @@ void background_start(int *device, int preloaded, int custom_disk)
 		reject("Start as root in a private root-owned machine directory");
 	lock = local_file("pid", O_RDWR | O_CREAT);
 	if (flock(lock, LOCK_EX | LOCK_NB)) error_exit("Instance busy");
+	if (ftruncate(lock, 0)) error_exit("clear stale launch record");
 	if (!preloaded && !access("/sys/module/hosted_guest", F_OK)) reject("Backend already loaded");
 	manifest(false, custom_disk && !access("SHA256SUMS", R_OK));
 	if (mkfifo("keys", 0600) && errno != EEXIST) error_exit("keys");
@@ -217,7 +218,8 @@ void background_start(int *device, int preloaded, int custom_disk)
 	close(out);
 	close(err);
 	signal(SIGHUP, SIG_IGN);
-	if (ftruncate(lock, 0) || dprintf(lock, "%d\n", getpid()) < 0) error_exit("pid");
+	if (dprintf(lock, "%d\n", getpid()) < 0) error_exit("pid");
+	if (runtime_write(lock, name, profile)) error_exit("launch record");
 }
 
 void wait_shutdown(void)
