@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Device-specific test allocator and verifier for a linear Qualcomm BGRA
  * layout. Keep the complete native handle in Android. Only pixel fds may
- * be inherited by the static VMM. No Surface or compositor is involved. */
+ * be inherited by the static VMM. The optional surface test also sends
+ * full handles to a separate Android SurfaceControl client. */
 #define _GNU_SOURCE
 #include <android/hardware_buffer.h>
 #include <EGL/egl.h>
@@ -12,6 +13,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -250,6 +252,28 @@ static int reset_once(int fd)
 	return ok;
 }
 
+/* The handles travel from the allocator to the Android consumer, before
+ * handing the other endpoint to the VMM. The VMM only sees the HELLO. */
+static pid_t start_surface(int *sock)
+{
+	char library[PATH_MAX], dex[PATH_MAX], fd[16];
+	CHECK(realpath("./libhosted_surface.so", library) && realpath("./HostedSurface.dex", dex));
+	snprintf(fd, sizeof(fd), "%d", sock[0]);
+	for (unsigned i = 0; i < POOL; i++)
+		CHECK(!AHardwareBuffer_sendHandleToUnixSocket(buffers[i], sock[1]));
+	pid_t pid = fork();
+	CHECK(pid >= 0);
+	if (!pid) {
+		if (fcntl(sock[0], F_SETFD, 0) || setenv("CLASSPATH", dex, 1))
+			_exit(126);
+		execl("/system/bin/app_process", "app_process", "/system/bin", "HostedSurface",
+		      library, fd, (char *)NULL);
+		_exit(127);
+	}
+	close(sock[0]);
+	return pid;
+}
+
 int main(int argc, char **argv)
 {
 	setbuf(stdout, NULL);
@@ -258,7 +282,9 @@ int main(int argc, char **argv)
 	handle = (void *)dlsym(RTLD_DEFAULT, "AHardwareBuffer_getNativeHandle");
 	CHECK(handle);
 	int probe = !strcmp(argv[1], "probe"), reset = !strcmp(argv[1], "reset");
-	int display = !strcmp(argv[1], "display");
+	int surface = !strcmp(argv[1], "surface");
+	int display = surface || !strcmp(argv[1], "display");
+	pid_t consumer = -1;
 	unsigned slots = display ? POOL : SLOTS;
 	int sock[2] = {-1, -1};
 	int out[2] = {-1, -1};
@@ -282,6 +308,8 @@ int main(int argc, char **argv)
 		snprintf(connection, sizeof(connection), "%d", sock[1]);
 		args[n++] = "--display-fd";
 		args[n++] = connection;
+		if (surface)
+			consumer = start_surface(sock);
 	}
 	if (probe) {
 		/* Validate real inherited fds, then require rejection of a
@@ -314,7 +342,8 @@ int main(int argc, char **argv)
 	int ok = 1;
 	if (display) {
 		close(sock[1]);
-		verify_egl(0, sock[0]);
+		if (!surface)
+			verify_egl(0, sock[0]);
 	}
 	if (reset) {
 		close(out[1]);
@@ -323,9 +352,12 @@ int main(int argc, char **argv)
 	int status;
 	CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == (probe ? EXIT_FAILURE : 0));
 	CHECK(ok);
-	if (display)
+	if (surface) {
+		CHECK(waitpid(consumer, &status, 0) == consumer && WIFEXITED(status) && !WEXITSTATUS(status));
+		puts("AHB-SURFACE-PASS frames=12 slots=3");
+	} else if (display) {
 		close(sock[0]);
-	else
+	} else
 		verify_egl(probe ? 0 : 7, -1);
 	for (unsigned i = 0; i < slots; i++) {
 		if (!display)

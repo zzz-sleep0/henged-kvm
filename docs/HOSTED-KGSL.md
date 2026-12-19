@@ -21,6 +21,7 @@ use the following command.
 | `--gpu off` | Linux system DMA heap |
 | `--gpu kgsl` | System heap and `/dev/kgsl-3d0` |
 | `--gpu kgsl --dmabuf-fd N` | Both devices plus `/dev/hosted-dmabuf` for the supplied slots |
+| Add `--display-fd N` to the foreground pool launch | An additional DRM/KMS card named `hosted` |
 
 The proxy nodes are root-only. Processes with access to the standard
 `/dev/dma_heap/system` node can allocate without an Android buffer owner.
@@ -28,8 +29,8 @@ A launcher that owns Android buffers can also pass one inherited pixel fd per sl
 **foreground** `run`. The background launcher returns before the VM exits,
 so it cannot provide the required handoff. Each number must refer
 to an actual open descriptor in the VMM process. Keep the native handles,
-metadata and layout in the owner and wait for foreground VMM completion
-before accessing the pixels again. Do not persist fd numbers in VM profiles.
+metadata and layout in the owner. Only the display protocol below permits
+access during a run. Do not persist fd numbers in VM profiles.
 
 ## Who owns storage
 
@@ -84,17 +85,67 @@ completed Guest sync file. These operations are synchronous. The Guest and
 Android reservation objects and fd tables remain separate.
 
 GPU completion alone gives no permission to overwrite a buffer still held
-by an Android consumer. This version requires exclusive handoff for the
-whole VM run. A display path will need per-buffer ownership, sequence
-numbers, Android release fences and damage history tied to each actual
-buffer.
+by Android. Without a display socket the owner waits for VMM exit before
+accessing the pixels. The original guest-only VKMS path remains available.
+VKMS cannot attach a proxy that has no Guest page list.
 
-The Guest can display its own buffers on the standard VKMS primary plane.
-The test uses atomic flips with plane input and CRTC output fences. This is
-a separate path from the Android buffers, which are only used as offscreen
-targets. VKMS cannot directly attach an Android proxy. A Guest DRM flip
-does not deliver a frame to SurfaceFlinger. No KWin changes are needed to
-exercise the kernel interfaces. The tests do not run a compositor.
+### Optional Hosted KMS output
+
+[Patch 0050](../patches/0050-hosted-scanout.patch) registers a separate DRM
+card named `hosted` only when the Android owner has explicitly supplied a
+display socket. Discover the card by driver name. The card number may vary.
+It has one fixed mode, one opaque primary and no cursor or overlay plane.
+All buffers must share the same dimensions and pitch. Use a linear
+XRGB8888 or ARGB8888 framebuffer with zero offset. Only the VM's own
+proxies are eligible. A renderer can import them via PRIME, use AddFB2 and
+flip them with the same atomic KMS interfaces used on other DRM devices.
+The GEM object retains the original DMA-BUF and its Guest reservation
+object even after the importing handle is closed.
+
+The owner creates a connected `AF_UNIX` `SOCK_SEQPACKET` socket pair and
+queues an [HD_HELLO](../abi/hosted-display.h) before exec. Pass the VMM
+endpoint as `--display-fd N` with at least two `--dmabuf-fd` arguments.
+The owner keeps the other endpoint and the complete native handles.
+It must validate that the gralloc allocation really uses linear BGRA8888
+with one pixel plane. File size alone cannot establish the layout.
+
+1. The DRM helpers wait for the producer's input fence before the commit
+   tail sends the actual framebuffer token. Test-only commits never send
+   frames. A repeated assignment of the current buffer keeps it on screen.
+2. The VMM sends `HD_PRESENT` with a strictly increasing serial and the
+   boot-scoped token. Zero denotes a blank. The Android owner presents
+   that AHardwareBuffer and sends `HD_LATCH` for this exact pair.
+3. The owner sends `HD_RELEASE` for the old presentation, including its
+   original serial. Either callback may arrive first. A valid fence travels
+   as one SCM_RIGHTS descriptor with `HD_FENCE`. A reply without a fence
+   asserts that the corresponding operation is complete.
+4. The VMM checks sync_file status. Both the new latch and the previous
+   release must succeed before KMS signals the page-flip event and output
+   fence. The new front remains reserved. A later blank retires it.
+   On reboot the VMM drains the old epoch before reusing the table.
+
+A nonblocking commit can overlap a draw to a free third buffer. If the
+producer runs out of free buffers it must wait. No slot order is assumed.
+The Guest polls completion in the commit worker. Each poll returns to
+the Guest, freeing the host exit path to serve other vCPUs. There is no
+fixed-rate hardware vblank source. Frame completion reflects both latch
+and retirement, so it can lag the physical present time. The VMM stops the
+VM on lost ownership, an invalid fence or an unconfirmed flip after four
+seconds. A reset has a separate two-second drain budget. On failure,
+discard the pool and allow Android to drop its references.
+
+The [Android consumer](../vmm/android/surface.c) uses
+[SurfaceControl per-buffer release callbacks](https://developer.android.com/ndk/reference/group/native-activity#asurfacetransaction_setbufferwithrelease)
+on API 36 and newer. It submits the same AHB without a staging image, CPU
+pixel transfer or Hosted GPU blit. Android may still perform normal system
+composition. The caller supplies a parent surface and controls placement.
+
+This is a cooperative interface. KMS clients must respect completion and
+preserve damage history per actual buffer. An existing writable GPU mapping
+cannot be revoked by a KMS event. The driver does not parse renderer
+command streams. The test producer explicitly selects pool buffers.
+Arbitrary GBM allocations on the Guest system heap cannot be scanned out
+by the Hosted card. The tests do not start a desktop compositor.
 
 ## Verification
 

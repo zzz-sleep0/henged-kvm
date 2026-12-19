@@ -5,6 +5,11 @@ set -eu
 umask 077
 cd "$(dirname "$0")"
 fail() { echo "$*" >&2; exit 1; }
+case "$#" in
+	0) surface=0 ;;
+	1) [ "$1" = --surface ] || fail "unknown option"; surface=1 ;;
+	*) fail "usage: sh check-android.sh [--surface]" ;;
+esac
 [ "$(id -u)" = 0 ] || fail "root required"
 [ "$(stat -c '%u:%a' .)" = '0:700' ] || fail "private root directory required"
 exec 8>>test.lock
@@ -12,6 +17,13 @@ flock -n 8 8>&8 || fail "test already running"
 sha256sum -c SHA256SUMS >/dev/null
 cd machine
 sha256sum -c SHA256SUMS >/dev/null
+if [ "$surface" = 1 ]; then
+	[ "$(getprop ro.build.version.sdk)" -ge 36 ] || fail "surface requires API 36+"
+	for asset in libhosted_surface.so HostedSurface.dex; do
+		awk -v f="$asset" '$2==f {found=1} END {exit !found}' SHA256SUMS ||
+			fail "missing verified $asset"
+	done
+fi
 [ -c /dev/kgsl-3d0 ] || fail "KGSL unavailable"
 ctl=/data/adb/modules/hosted_linux/ctl.sh
 ko=/sys/module/hosted_guest
@@ -82,7 +94,7 @@ test_run() {
 		fail "$label driver or Guest failure"
 	fi
 	if [ "$label" != off ]; then check_retired "$label"; fi
-	grep -E '^(HBUF|AHB-CROSS|AHB-EGL|AHB-DISPLAY|AHB Android)' "$label.console" || true
+	grep -E '^(HBUF|AHB-CROSS|AHB-EGL|AHB-DISPLAY|AHB-SURFACE|AHB Android)' "$label.console" || true
 	grep -E '^(dmabuf:|guest-dmabuf:|kgsl: imports=|scanout:)' "$label.log" || true
 	if ! ./hosted status | grep -qw vm=empty; then
 		./hosted release
@@ -145,3 +157,12 @@ grep -Eq '^HBUF-DISPLAY-PASS frames=12 slots=3 atomic=11 overlaps=[1-9][0-9]* id
 	grep -q '^scanout: latched=12 retired=12 fences=12 ignored=0 broken=0$' display.log ||
 	fail "incomplete fixed-pool scanout"
 echo "PASS three-buffer scanout, delayed release and overlap"
+if [ "$surface" = 1 ]; then
+	test_run surface ./owner surface
+	grep -Eq '^HBUF-DISPLAY-PASS frames=12 slots=3 atomic=11 overlaps=[1-9][0-9]* identity=preserved' surface.console &&
+		grep -q '^HBUF DISPLAY' surface.console &&
+		grep -q '^AHB-SURFACE-PASS frames=12 slots=3' surface.console &&
+		grep -Eq '^scanout: latched=12 retired=12 fences=[0-9]+ ignored=0 broken=0$' surface.log ||
+		fail "incomplete SurfaceFlinger scanout"
+	echo "PASS SurfaceFlinger page flips and releases"
+fi
