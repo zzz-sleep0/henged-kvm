@@ -176,7 +176,24 @@ void background_start(int *device, int preloaded, int custom_disk, const char *n
 	lock = local_file("pid", O_RDWR | O_CREAT);
 	if (flock(lock, LOCK_EX | LOCK_NB)) error_exit("Instance busy");
 	if (ftruncate(lock, 0)) error_exit("clear stale launch record");
-	if (!preloaded && !access("/sys/module/hosted_guest", F_OK)) reject("Backend already loaded");
+	if (!preloaded && !access("/sys/module/hosted_guest", F_OK)) {
+		/*
+		 * A crashed owner can leave the module loaded after the device
+		 * state has already returned to empty. Reclaim that orphan before
+		 * refusing a new owner. Active references still make unload fail,
+		 * which preserves the normal busy protection.
+		 */
+		for (int i = 0; i < 150; i++) {
+			if (!syscall(SYS_delete_module, "hosted_guest", O_NONBLOCK) ||
+			    errno == ENOENT)
+				break;
+			if (errno != EBUSY && errno != EAGAIN)
+				break;
+			usleep(100000);
+		}
+		if (!access("/sys/module/hosted_guest", F_OK))
+			reject("Backend already loaded");
+	}
 	(void)custom_disk;
 	if (mkfifo("keys", 0600) && errno != EEXIST) error_exit("keys");
 	keys = local_file("keys", O_RDWR | O_NONBLOCK);
