@@ -7,6 +7,22 @@
 #include <stdint.h>
 #include "../abi/hosted-gpu-ring.h"
 
+/* Predict the next idle gap, excluding dispatch and completion delivery.
+ * Grow on near misses, decay after shorter gaps, reset between bursts.
+ * All times are in ns. A single wake cannot start a long polling cycle.
+ */
+static inline unsigned gpu_poll_budget(unsigned previous, uint64_t gap)
+{
+	if (!previous || gap > 320000)
+		return 8000;
+	unsigned target = gap + gap / 4 + 8000;
+	if (target > 256000)
+		target = 256000;
+	if (target > previous)
+		return target < previous * 2 ? target : previous * 2;
+	return previous - (previous - target) / 4;
+}
+
 struct gpu_backend;
 struct gpu_ring_worker {
 	struct hgpu_ring *map;
@@ -15,6 +31,7 @@ struct gpu_ring_worker {
 	int transport, kick;
 	bool stop;
 	uint64_t generation, sequence;
+	uint64_t poll_hits, cpu_us;
 	uint64_t groups, wakeups, notifications, allocations;
 };
 

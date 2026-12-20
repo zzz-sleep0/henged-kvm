@@ -113,31 +113,37 @@ static void *ring_loop(void *arg)
 	struct gpu_ring_worker *w = arg;
 	struct hgpu_ring *r = w->map;
 	uint64_t last = 0, until = 0;
-	unsigned spins = 0;
+	unsigned spins = 0, budget = 0;
 	int rc = 0;
 
 	while (!__atomic_load_n(&w->stop, __ATOMIC_ACQUIRE)) {
 		uint32_t head = __atomic_load_n(&r->request_head, __ATOMIC_ACQUIRE);
 
 		if (head != (uint32_t)w->sequence) {
+			uint64_t arrival = monotonic_ns();
+			uint64_t gap = last && arrival >= last ? arrival - last : UINT64_MAX;
+
+			if (spins)
+				w->poll_hits++;
+			budget = gpu_poll_budget(budget, gap);
 			rc = consume(w, head);
 			if (!rc)
 				rc = notify_waiter(w);
 			if (rc)
 				break;
-			/* Keep short timestamp/property bursts on the same CPU.
-			 * Isolated requests get 8 us, an active stream up to 64 us.
-			 * Bound iterations as well, even if the clock stalls.
-			 */
-			uint64_t now = monotonic_ns();
-			until = now + (last && now - last < 250000 ? 64000 : 8000);
-			last = now;
-			spins = now ? 131072 : 0;
+			/* Also bound iterations if the clock stalls. */
+			last = monotonic_ns();
+			until = last + budget;
+			spins = last ? 524288 : 0;
 			continue;
 		}
 		if (spins) {
-			if (!(--spins & 255) && monotonic_ns() >= until)
-				spins = 0;
+			if (!(--spins & 255)) {
+				uint64_t now = monotonic_ns();
+
+				if (now >= until || now < last)
+					spins = 0;
+			}
 			continue;
 		}
 		__atomic_store_n(&r->sleeping, 1, __ATOMIC_RELEASE);
@@ -165,6 +171,10 @@ static void *ring_loop(void *arg)
 		__atomic_store_n(&r->error, rc, __ATOMIC_RELEASE);
 		notify_waiter(w);
 	}
+	/* Read once on exit, off the request path. Includes dispatch work. */
+	struct timespec cpu;
+	if (!clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cpu))
+		w->cpu_us = (uint64_t)cpu.tv_sec * 1000000 + cpu.tv_nsec / 1000;
 	return NULL;
 }
 
@@ -218,12 +228,13 @@ int gpu_ring_stop(struct gpu_ring_worker *w)
 		continue;
 	pthread_join(w->thread, NULL);
 	int rc = w->map->error ? -ESHUTDOWN : 0;
-	fprintf(stderr, "kgsl-ring: session=%u packets=%llu groups=%llu kicks=%llu wakeups=%llu notifications=%llu allocations=%llu error=%d\n",
+	fprintf(stderr, "kgsl-ring: session=%u packets=%llu groups=%llu kicks=%llu wakeups=%llu notifications=%llu allocations=%llu error=%d poll_hits=%llu cpu_us=%llu\n",
 		(unsigned)w->generation, (unsigned long long)w->sequence,
 		(unsigned long long)w->groups, (unsigned long long)w->map->kicks,
 		(unsigned long long)w->wakeups,
 		(unsigned long long)w->notifications, (unsigned long long)w->allocations,
-		w->map->error);
+		w->map->error, (unsigned long long)w->poll_hits,
+		(unsigned long long)w->cpu_us);
 	close(w->kick);
 	munmap(w->map, HGPU_RING_BYTES);
 	w->map = NULL;

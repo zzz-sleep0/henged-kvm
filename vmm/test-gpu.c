@@ -470,6 +470,20 @@ static struct hgpu_ring_completion publish(struct hgpu_ring *r, int kick,
 	return reply;
 }
 
+static void poll_budget_test(void)
+{
+	unsigned budget = gpu_poll_budget(0, UINT64_MAX);
+	assert(budget == 8000);
+	for (int i = 0; i < 8; i++)
+		budget = gpu_poll_budget(budget, 120000);
+	assert(budget == 158000);
+	assert(gpu_poll_budget(budget, 1000) < budget);
+	assert(gpu_poll_budget(budget, 300000) == 256000);
+	assert(gpu_poll_budget(budget, 1000000) == 8000);
+	assert(gpu_poll_budget(budget, UINT64_MAX) == 8000);
+	puts("PASS KGSL worker poll ramp, decay, cap and idle reset");
+}
+
 static void ring_test(bool sync)
 {
 	alarm(20);
@@ -717,6 +731,7 @@ int main(void)
 	external_test();
 	guest_dmabuf_test();
 	unsetenv("HOSTED_KGSL_RING");
+	poll_budget_test();
 	ring_test(false);
 	ring_test(true);
 	ring_fallback_test();
