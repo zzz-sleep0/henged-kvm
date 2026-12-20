@@ -119,7 +119,7 @@ struct gpu_backend *gpu_backend_new(int transport, const struct buffer_table *bu
 			return NULL;
 		}
 		if (!ring || strcmp(ring, "0")) {
-			g->features = HGPU_RING_FEATURE_BATCH;
+			g->features = HGPU_RING_FEATURE_BATCH | HGPU_RING_FEATURE_TRUSTED;
 			if (!async || strcmp(async, "0"))
 				g->features |= HGPU_RING_FEATURE_ASYNC;
 		}

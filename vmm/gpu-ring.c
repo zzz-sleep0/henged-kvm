@@ -54,19 +54,24 @@ static int consume(struct gpu_ring_worker *w, uint32_t head)
 	for (uint32_t i = 0; i < count; i++) {
 		unsigned slot = (tail + i) & HGPU_RING_MASK;
 		const struct hgpu_packet *in = &r->requests[slot].packet;
-		struct hgpu_packet p;
+		struct hgpu_packet local;
+		struct hgpu_packet *p = &local;
 		int rc = -EINVAL;
 
-		memcpy(&p, in, offsetof(struct hgpu_packet, ib));
+		if (w->trusted)
+			p = (struct hgpu_packet *)in;
+		else
+			memcpy(p, in, offsetof(struct hgpu_packet, ib));
 		/* The KO issues the mmap serial and publishes exactly one ALLOC.
 		 * A normal producer publication cannot authorize a mapping.
 		 */
-		if (hgpu_ring_op(p.op) && (p.op == HGPU_ALLOC) == !!serial &&
-		    (!serial || p.size == r->map_bytes) && p.session == (uint32_t)w->generation &&
-		    !p.status && !p.reserved && p.count <= HGPU_MAX_IB) {
-			if (p.op == HGPU_SUBMIT || p.op == HGPU_SUBMIT_BATCH)
-				memcpy(p.ib, in->ib, p.count * sizeof(*p.ib));
-			rc = gpu_ring_dispatch(w->client, &p, serial);
+		if ((w->trusted && !serial) ||
+		    (hgpu_ring_op(p->op) && (p->op == HGPU_ALLOC) == !!serial &&
+		    (!serial || p->size == r->map_bytes) && p->session == (uint32_t)w->generation &&
+		    !p->status && !p->reserved && p->count <= HGPU_MAX_IB)) {
+			if (!w->trusted && (p->op == HGPU_SUBMIT || p->op == HGPU_SUBMIT_BATCH))
+				memcpy(p->ib, in->ib, p->count * sizeof(*p->ib));
+			rc = gpu_ring_dispatch(w->client, p, serial);
 		}
 		if (rc == -ESHUTDOWN)
 			return rc;
@@ -77,9 +82,9 @@ static int consume(struct gpu_ring_worker *w, uint32_t head)
 		}
 		r->completions[slot] = (struct hgpu_ring_completion){
 			.sequence = w->sequence + i + 1, .status = rc,
-			.timestamp = p.timestamp, .id = p.id, .context = p.context,
-			.flags = p.flags, .size = p.size,
-			.value = p.op == HGPU_ALLOC ? p.addr : p.value,
+			.timestamp = p->timestamp, .id = p->id, .context = p->context,
+			.flags = p->flags, .size = p->size,
+			.value = p->op == HGPU_ALLOC ? p->addr : p->value,
 		};
 	}
 	w->sequence += count;
@@ -215,7 +220,8 @@ int gpu_ring_start(struct gpu_ring_worker *w, struct gpu_backend *client, int tr
 	rc = send_notice(transport, HIO_GPU_RING_BIND, serial, kick);
 	if (!rc) {
 		*w = (struct gpu_ring_worker){ .map = r, .client = client,
-			.transport = transport, .kick = kick, .generation = generation };
+			.transport = transport, .kick = kick, .generation = generation,
+			.trusted = !!(features & HGPU_RING_FEATURE_TRUSTED) };
 		rc = -pthread_create(&w->thread, NULL, ring_loop, w);
 		if (!rc)
 			return 0;
