@@ -1,5 +1,5 @@
 diff --git a/arch/arm64/machine/kgsl.c b/arch/arm64/machine/kgsl.c
-index 3e74166..a702235 100644
+index 3e74166..415542d 100644
 --- a/arch/arm64/machine/kgsl.c
 +++ b/arch/arm64/machine/kgsl.c
 @@ -6,6 +6,7 @@
@@ -10,7 +10,21 @@ index 3e74166..a702235 100644
  #include <linux/init.h>
  #include <linux/jiffies.h>
  #include <linux/ktime.h>
-@@ -38,12 +39,123 @@ struct gpu_client {
+@@ -34,16 +35,164 @@ struct gpu_bo {
+ 	struct hk_info info;
+ };
+ 
++struct retired_stamp {
++	u32 context, latest;
++	bool submitted, idle;
++};
++
+ struct gpu_client {
++	struct retired_stamp stamps[HGPU_MAX_CONTEXTS];
++	struct hgpu_packet device;
++	struct gpu_bo *deferred[32];
++	unsigned int queued;
++	size_t retained;
  	struct mutex lock;
  	struct xarray buffers;
  	struct hgpu_packet *page;
@@ -52,6 +66,32 @@ index 3e74166..a702235 100644
 +		bytes += p->count * sizeof(*p->ib);
 +	memcpy(&entry->packet, p, bytes);
 +	entry->packet.session = c->session;
++}
++
++/* A collision simply evicts a hint. Only exact confirmation of the
++ * newest submission can satisfy later queries on this file.
++ */
++static void remember_result(struct gpu_client *c, const struct hgpu_packet *p)
++{
++	struct retired_stamp *s = &c->stamps[p->context % HGPU_MAX_CONTEXTS];
++
++	switch (p->op) {
++	case HGPU_CREATE:
++	case HGPU_DESTROY:
++		*s = (struct retired_stamp){};
++		break;
++	case HGPU_SUBMIT:
++	case HGPU_SUBMIT_BATCH:
++		*s = (struct retired_stamp){ p->context, p->timestamp, true,
++			!(c->ring->features & HGPU_RING_FEATURE_ASYNC) };
++		break;
++	case HGPU_WAIT:
++	case HGPU_TIMESTAMP:
++		if ((p->op == HGPU_WAIT || p->value == 2) &&
++		    s->context == p->context && s->latest == p->timestamp)
++			s->idle = true;
++		break;
++	}
 +}
 +
 +/* A hot worker can finish before we leave the Guest. For an idle worker
@@ -121,6 +161,7 @@ index 3e74166..a702235 100644
 +			p->addr = done->addr;
 +		else
 +			p->value = done->value;
++		remember_result(c, p);
 +	}
 +	c->sequence += count;
 +	/* Release consumed slots only after copying all results. */
@@ -134,21 +175,37 @@ index 3e74166..a702235 100644
  /* No userspace access under this lock. In particular mmap holds mmap_lock. */
  static int transact(struct gpu_client *c, struct hgpu_packet *p,
  		    struct hgpu_pages *pages)
-@@ -51,6 +163,13 @@ static int transact(struct gpu_client *c, struct hgpu_packet *p,
+@@ -51,6 +200,29 @@ static int transact(struct gpu_client *c, struct hgpu_packet *p,
  	long ret;
  
  	lockdep_assert_held(&c->lock);
 +	if (c->ring && hgpu_ring_op(p->op)) {
++		struct retired_stamp *s = &c->stamps[p->context % HGPU_MAX_CONTEXTS];
++		bool info = p->op == HGPU_PROPERTY && p->id == HK_DEVICE_INFO;
++
 +		ret = ring_reserve(c);
 +		if (ret)
 +			return ret;
++		if (info && c->device.op) {
++			*p = c->device;
++			return 0;
++		}
++		if (s->submitted && s->idle && s->context == p->context &&
++		    ((p->op == HGPU_TIMESTAMP && p->value == 2) ||
++		     (p->op == HGPU_WAIT && p->timestamp == s->latest))) {
++			p->timestamp = s->latest;
++			return 0;
++		}
 +		ring_stage(c, p, 0);
-+		return ring_publish(c, p, 1, pages);
++		ret = ring_publish(c, p, 1, pages);
++		if (!ret && info)
++			c->device = *p;
++		return ret;
 +	}
  	p->session = c->session;
  	*c->page = *p;
  	ret = hosted_gpu_call(p->op, virt_to_phys(c->page),
-@@ -93,6 +212,7 @@ static int gpu_open(struct inode *inode, struct file *file)
+@@ -93,6 +265,7 @@ static int gpu_open(struct inode *inode, struct file *file)
  		return ret ?: -EIO;
  	}
  	c->session = p.session;
@@ -156,17 +213,47 @@ index 3e74166..a702235 100644
  	file->private_data = c;
  	return nonseekable_open(inode, file);
  }
-@@ -117,7 +237,9 @@ static int gpu_release(struct inode *inode, struct file *file)
+@@ -110,6 +283,27 @@ static void delete_bo(struct gpu_bo *bo)
+ 	kfree(bo);
+ }
+ 
++/* Keep pages charged and pinned through the normal worker drain.
++ * Under pressure the first FREE drains, the rest share that idle point.
++ */
++static int reap_buffers(struct gpu_client *c)
++{
++	while (c->queued) {
++		struct gpu_bo *bo = c->deferred[c->queued - 1];
++		struct hgpu_packet p = { .op = HGPU_FREE, .id = bo->info.id };
++		int ret = transact(c, &p, NULL);
++
++		if (ret)
++			return ret;
++		c->queued--;
++		c->retained -= bo->info.size;
++		c->bytes -= bo->info.size;
++		c->objects--;
++		delete_bo(bo);
++	}
++	return 0;
++}
++
+ static int gpu_release(struct inode *inode, struct file *file)
+ {
+ 	struct gpu_client *c = file->private_data;
+@@ -117,7 +311,11 @@ static int gpu_release(struct inode *inode, struct file *file)
  	struct gpu_bo *bo;
  	unsigned long index;
  
 +	/* CLOSE joins the worker and drains GPU commands before freeing RAM. */
  	exchange(c, &p);
 +	vfree(c->ring);
++	while (c->queued)
++		delete_bo(c->deferred[--c->queued]);
  	xa_for_each(&c->buffers, index, bo)
  		delete_bo(bo);
  	xa_destroy(&c->buffers);
-@@ -213,6 +335,46 @@ static struct hgpu_pages *page_chain(const struct gpu_bo *bo, size_t len)
+@@ -213,6 +411,46 @@ static struct hgpu_pages *page_chain(const struct gpu_bo *bo, size_t len)
  	return head;
  }
  
@@ -213,7 +300,55 @@ index 3e74166..a702235 100644
  static int create_bo(struct gpu_client *c, u64 size, u64 flags,
  		     struct dma_buf *import, struct hk_info *out)
  {
-@@ -435,7 +597,7 @@ static int wait_input_fence(u64 address)
+@@ -236,8 +474,14 @@ static int create_bo(struct gpu_client *c, u64 size, u64 flags,
+ 	}
+ 	p.size = PAGE_ALIGN(size);
+ 	mutex_lock(&c->lock);
+-	if (c->objects >= HGPU_MAX_OBJECTS || c->bytes + p.size > HGPU_MAX_BYTES)
+-		goto done;
++	if (c->objects >= HGPU_MAX_OBJECTS || c->bytes + p.size > HGPU_MAX_BYTES) {
++		ret = reap_buffers(c);
++		if (ret)
++			goto done;
++		ret = -ENOMEM;
++		if (c->objects >= HGPU_MAX_OBJECTS || c->bytes + p.size > HGPU_MAX_BYTES)
++			goto done;
++	}
+ 	bo = kzalloc(sizeof(*bo), GFP_KERNEL);
+ 	if (!bo)
+ 		goto done;
+@@ -298,14 +542,30 @@ static int free_bo(struct gpu_client *c, u32 id)
+ 	mutex_lock(&c->lock);
+ 	bo = xa_load(&c->buffers, id);
+ 	if (bo) {
++		if (c->ring && !bo->import && bo->info.size <= (8U << 20)) {
++			if (c->queued == ARRAY_SIZE(c->deferred) ||
++			    c->retained + bo->info.size > (8U << 20)) {
++				ret = reap_buffers(c);
++				if (ret)
++					goto out;
++			}
++			p.value = HGPU_FREE_TRY;
++		}
+ 		ret = transact(c, &p, NULL);
+ 		if (!ret) {
+ 			xa_erase(&c->buffers, id);
++			if (p.value == HGPU_FREE_DEFERRED) {
++				c->deferred[c->queued++] = bo;
++				c->retained += bo->info.size;
++				goto out;
++			}
+ 			c->bytes -= bo->info.size;
+ 			c->objects--;
+ 			delete_bo(bo);
++			ret = reap_buffers(c);
+ 		}
+ 	}
++out:
+ 	mutex_unlock(&c->lock);
+ 	return ret;
+ }
+@@ -435,7 +695,7 @@ static int wait_input_fence(u64 address)
  	return status ? 0 : -ETIMEDOUT;
  }
  
@@ -222,7 +357,7 @@ index 3e74166..a702235 100644
   * completed sync_file after the owning KGSL context confirms that timestamp.
   * This is GPU completion, never permission to reuse a displayed buffer.
   */
-@@ -488,7 +650,7 @@ static int encode_ib(struct hgpu_ib *dst, const struct hk_command *ib)
+@@ -488,7 +748,7 @@ static int encode_ib(struct hgpu_ib *dst, const struct hk_command *ib)
  static int submit_batch(struct gpu_client *c, struct hgpu_packet *p,
  			struct hk_command __user *list)
  {
@@ -231,7 +366,7 @@ index 3e74166..a702235 100644
  	struct hk_command *cmds;
  	int ret = 0;
  
-@@ -496,6 +658,11 @@ static int submit_batch(struct gpu_client *c, struct hgpu_packet *p,
+@@ -496,6 +756,11 @@ static int submit_batch(struct gpu_client *c, struct hgpu_packet *p,
  	if (IS_ERR(cmds))
  		return PTR_ERR(cmds);
  	mutex_lock(&c->lock);
@@ -243,7 +378,7 @@ index 3e74166..a702235 100644
  	p->op = HGPU_SUBMIT_BATCH;
  	p->value = ++c->batch;
  	p->size = count;
-@@ -508,10 +675,16 @@ static int submit_batch(struct gpu_client *c, struct hgpu_packet *p,
+@@ -508,10 +773,16 @@ static int submit_batch(struct gpu_client *c, struct hgpu_packet *p,
  			if (ret)
  				goto done;
  		}
@@ -265,10 +400,10 @@ index 3e74166..a702235 100644
  	kfree(cmds);
 diff --git a/include/linux/hosted-gpu-ring.h b/include/linux/hosted-gpu-ring.h
 new file mode 100644
-index 0000000..3b943a6
+index 0000000..d9873ae
 --- /dev/null
 +++ b/include/linux/hosted-gpu-ring.h
-@@ -0,0 +1,87 @@
+@@ -0,0 +1,93 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +#ifndef HOSTED_GPU_RING_H
 +#define HOSTED_GPU_RING_H
@@ -283,6 +418,12 @@ index 0000000..3b943a6
 +#define HGPU_RING_ENTRIES 256U
 +#define HGPU_RING_MASK (HGPU_RING_ENTRIES - 1)
 +#define HGPU_MAX_SESSIONS 12U
++/* FREE.value. Legacy workers echo TRY on immediate success. Only an
++ * explicit DEFERRED reply keeps the mapping until a second, normal FREE.
++ */
++#define HGPU_FREE_TRY 1U
++#define HGPU_FREE_DEFERRED 2U
++
 +#define HGPU_RING_FEATURE_BATCH  (1U << 0)
 +#define HGPU_RING_FEATURE_ASYNC  (1U << 1)
 +#define HGPU_RING_FEATURES (HGPU_RING_FEATURE_BATCH | HGPU_RING_FEATURE_ASYNC)

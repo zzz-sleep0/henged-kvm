@@ -566,8 +566,19 @@ static void ring_test(bool sync)
 	assert(publish(r, kick, &ts, 1).timestamp == (unsigned)commands);
 	assert(g->submits == g->retired);
 	assert(!publish(r, kick, &p, 1).status);
-	p = (struct hgpu_packet){ .op = HGPU_FREE, .id = 9, .session = session };
-	assert(!publish(r, kick, &p, 1).status && !maps && !imports);
+	struct hgpu_packet release = { .op = HGPU_FREE, .id = 9, .session = session,
+				       .value = HGPU_FREE_TRY };
+	waited = waits;
+	c = publish(r, kick, &release, 1);
+	assert(!c.status && waits == waited);
+	if (!sync) {
+		assert(c.value == HGPU_FREE_DEFERRED && maps && imports);
+		assert(publish(r, kick, &p, 1).status == -EINVAL);
+		release.value = 0;
+		assert(!publish(r, kick, &release, 1).status && waits == waited + 1);
+	}
+	assert(!maps && !imports);
+	assert(publish(r, kick, &release, 1).status == -ENOENT);
 	assert(g->submits == g->retired);
 	p = (struct hgpu_packet){ .op = sync ? HGPU_CLOSE : HGPU_RESET, .session = session };
 	assert(!gpu_request(g, &p, 99) && !g->ring.map && !opens);

@@ -12,6 +12,12 @@
 #define HGPU_RING_ENTRIES 256U
 #define HGPU_RING_MASK (HGPU_RING_ENTRIES - 1)
 #define HGPU_MAX_SESSIONS 12U
+/* FREE.value. Legacy workers echo TRY on immediate success. Only an
+ * explicit DEFERRED reply keeps the mapping until a second, normal FREE.
+ */
+#define HGPU_FREE_TRY 1U
+#define HGPU_FREE_DEFERRED 2U
+
 #define HGPU_RING_FEATURE_BATCH  (1U << 0)
 #define HGPU_RING_FEATURE_ASYNC  (1U << 1)
 #define HGPU_RING_FEATURES (HGPU_RING_FEATURE_BATCH | HGPU_RING_FEATURE_ASYNC)

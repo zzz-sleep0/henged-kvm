@@ -34,6 +34,7 @@ struct gpu_buffer {
 	uint64_t addr, size;
 	uint32_t id;
 	enum buffer_source source;
+	bool deferred;
 	uint64_t token, mapping;
 };
 
@@ -677,7 +678,7 @@ static int submit(struct gpu_backend *g, struct hgpu_packet *p,
 		const struct hgpu_ib *ib = &ibs[i];
 		const struct gpu_buffer *bo = find_bo(g, ib->id);
 
-		if (!bo || bo->source != NATIVE_BO || !ib->id || !ib->bytes ||
+		if (!bo || bo->deferred || bo->source != NATIVE_BO || !ib->id || !ib->bytes ||
 		    ((ib->addr | ib->bytes) & 3) ||
 		    ib->addr < bo->addr || ib->bytes > bo->size ||
 		    ib->addr - bo->addr > bo->size - ib->bytes)
@@ -759,6 +760,15 @@ static int client_request(struct gpu_backend *g, struct hgpu_packet *p, uint64_t
 		struct gpu_buffer *bo = find_bo(g, p->id);
 		if (!bo || !p->id)
 			return -ENOENT;
+		if (p->value == HGPU_FREE_TRY && g->ring.map && bo->source == NATIVE_BO) {
+			for (unsigned i = 0; i < HGPU_MAX_CONTEXTS; i++) {
+				if (!g->context[i].pending)
+					continue;
+				bo->deferred = true;
+				p->value = HGPU_FREE_DEFERRED;
+				return 0;
+			}
+		}
 		if (drain_client(g))
 			return -ESHUTDOWN;
 		int rc = drop_id(g->fd, bo->id);
