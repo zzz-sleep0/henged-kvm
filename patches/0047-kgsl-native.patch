@@ -129,6 +129,11 @@ index 0000000..33217ab
 +	struct gpu_client *c;
 +	int ret;
 +
++	/* GPU attach may arrive after device_initcall. Keep the misc node
++	 * stable and make availability a per-open transport check. */
++	if (hosted_gpu_call(HGPU_PROBE, 0, 0) != HGPU_VERSION)
++		return -ENODEV;
++
 +	c = kzalloc(sizeof(*c), GFP_KERNEL);
 +	if (!c)
 +		return -ENOMEM;
@@ -504,8 +509,6 @@ index 0000000..33217ab
 +static int __init gpu_init(void)
 +{
 +	BUILD_BUG_ON(sizeof(struct hgpu_pages) != PAGE_SIZE);
-+	if (hosted_gpu_call(HGPU_PROBE, 0, 0) != HGPU_VERSION)
-+		return 0;
 +	return misc_register(&gpu_device);
 +}
 +device_initcall(gpu_init);
