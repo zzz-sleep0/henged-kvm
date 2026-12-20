@@ -217,7 +217,7 @@ index 000000000..94f770b00
 +/* The loader and the guest both use 4 KiB pages. */
 +#define HOSTED_PAGE_SHIFT 12
 +#define HOSTED_PAGE_SIZE (1ULL << HOSTED_PAGE_SHIFT)
-+#define HOSTED_MAX_PAGES (1U << 19) /* 2 GiB */
++#define HOSTED_MAX_PAGES (1U << 20) /* 4 GiB */
 +#define HOSTED_MAX_MAP_SLOTS (1U << 20)
 +#define HOSTED_PA_LIMIT (1ULL << 48)
 +#define HOSTED_GPA_BASE (1ULL << 30)
