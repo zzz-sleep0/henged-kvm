@@ -91,6 +91,14 @@ static int consume(struct gpu_ring_worker *w, uint32_t head)
 
 static int notify_waiter(struct gpu_ring_worker *w)
 {
+	/*
+	 * The common path has no Guest waiter. Do the cheap acquire first and
+	 * pay for the full fence only when a waiter is actually publishing the
+	 * sleep handshake. This preserves the waiter-store/smp_mb pairing while
+	 * removing a global fence from every GPU group completion.
+	 */
+	if (!__atomic_load_n(&w->map->waiter, __ATOMIC_ACQUIRE))
+		return 0;
 	/* Pairs with the KO's waiter store followed by smp_mb(). */
 	__atomic_thread_fence(__ATOMIC_SEQ_CST);
 	if (!__atomic_load_n(&w->map->waiter, __ATOMIC_ACQUIRE))
