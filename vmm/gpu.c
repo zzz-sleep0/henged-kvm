@@ -587,7 +587,11 @@ static int submit(struct gpu_backend *g, struct hgpu_packet *p,
 		list[i] = (struct hk_command){ .gpuaddr = ib->addr, .size = ib->bytes,
 			.flags = HK_IB, .id = ib->id };
 	}
-	if (p->id) {
+	/* KGSL orders submissions within one context. The previous submission
+	 * is retired below, so waiting on the same context here only adds a
+	 * redundant ioctl and scheduler round trip. Keep the wait for cross-
+	 * context dependencies, where ordering is not implicit. */
+	if (p->id && p->id != p->context) {
 		int rc = wait_timestamp(g, p->id, p->timestamp, 500);
 		if (rc)
 			return rc;
