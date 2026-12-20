@@ -185,8 +185,6 @@ index 879c7005d..184befc96 100644
 +	int ret;
 +
  	BUILD_BUG_ON(sizeof(struct hgpu_pages) != PAGE_SIZE);
- 	if (hosted_gpu_call(HGPU_PROBE, 0, 0) != HGPU_VERSION)
- 		return 0;
 -	return misc_register(&gpu_device);
 +	ret = misc_register(&gpu_device);
 +	if (ret)
