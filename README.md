@@ -145,32 +145,27 @@ Skip the following build steps when using a machine package.
 
 1. **Guest** — Run [build-hosted](.github/workflows/build.yml) in GitHub Actions. The workflow applies the numbered patches to pinned Linux v7.4-rc5 on ARM64 with LLVM 18. Extract `guest-arm64-4k` and keep its directory layout, including `.config` and the ABI headers.
 2. **Host module** — Prepare a [matching Android kernel build tree](docs/LOCAL-KO-BUILD.md) with generated headers, symbol CRCs and the required BTF inputs. On native ARM64 Linux, set the paths below and use a fresh bundle directory.
-3. **VMM** — The default build runs offline tests without networking. For the network build, install development files and static libraries for libslirp, GLib and PCRE2. Disk conversion requires libarchive, libsquashfs, libext2fs and compression libraries. See the build workflow for the complete package list.
+3. **VMM** — One hosted executable includes networking, KGSL and VDRM. Install the static libraries from the workflow and the [Android tools](vmm/android/README.md). Use make -C vmm to iterate. The KO only needs KDIR. Guest patch changes trigger a full build.
 
 ```sh
 GUEST_DIR=/path/to/guest-arm64-4k
 KDIR=/path/to/host/kernel-build
-(cd "$GUEST_DIR" && sha256sum -c SHA256SUMS)
-python3 tools/check-system-state.py . "$GUEST_DIR"
-make -C loader/ko-hosted KDIR="$KDIR" GUEST_DIR="$GUEST_DIR" \
-  LLVM=-18 W=1 BUNDLE_DIR="$PWD/bundle" bundle
-(cd bundle && sha256sum -c SHA256SUMS)
-make -B -C vmm LDFLAGS=-static check
-# Optional network build
-make -B -C vmm SLIRP=1 LDFLAGS=-static check
+make -C vmm check
+make -C loader/ko-hosted KDIR="$KDIR" LLVM=-18 modules
+make -C loader/ko-hosted GUEST_DIR="$GUEST_DIR" prepare
 ```
 
 The build does not load a module. Passing offline checks cannot guarantee that a vendor kernel will accept the module or boot the guest.
 
 ## Android bundle layout
 
-Run `./hosted start` inside `/data/local/tmp/hl/machine`. It checks the bundle, loads the module, and starts a background VMM with 512 MiB of guest RAM. The first console output signals boot progress. Use `./hosted console` to follow it. Keep `machine/` private to root. Supply a compatible ARM64 guest root filesystem with systemd and a serial login on `hvc0` separately.
+Run `./hosted start` inside `/data/local/tmp/hl/machine`. It loads the module, and starts a background VMM with 512 MiB of guest RAM. The first console output signals boot progress. Use `./hosted console` to follow it. Keep `machine/` private to root. Supply a compatible ARM64 guest root filesystem with systemd and a serial login on `hvc0` separately.
 
 | File | Contents |
 |---|---|
 | `machine/hosted` | Executable built from `vmm/hosted` |
 | `machine/hosted_guest.ko` | Module from the verified bundle |
-| `machine/input` | Binary concatenation of `Image`, `System.map` and `guest.dtb`, in that order, from `bundle/hosted-linux-guest/` |
+| `machine/input` | `loader/ko-hosted/input` = Image + System.map + guest.dtb + hkvm_layout |
 | `machine/kernel` | Copy the package's KMI marker. For a local build against the exact host, use its full `uname -r` |
 | `machine/checksums` | From inside `machine/`, run `sha256sum hosted input hosted_guest.ko kernel ../rootfs.squashfs > checksums` after verifying the files |
 

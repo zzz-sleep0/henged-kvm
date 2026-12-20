@@ -21,7 +21,7 @@ case "$(uname -r)-:$kmi" in
     6.1.[0-9]*-android14-*:android14-6.1|6.6.[0-9]*-android15-*:android15-6.6) ;;
     *) fail "宿主 KMI 已变更，请重新安装" ;;
 esac
-fingerprint="$(uname -r) $(stat -c %i:%s:%Y hosted_guest.ko)"
+fingerprint="$(uname -r) $(stat -Lc %i:%s:%Y hosted_guest.ko)"
 matches() { [ -f "../$1" ] && [ "$(cat "../$1")" = "$fingerprint" ]; }
 record() { printf '%s\n' "$fingerprint" > "../$1.tmp"; mv "../$1.tmp" "../$1"; }
 approved() { matches manual && matches autoload; }
@@ -82,9 +82,6 @@ case "${1:-}" in
     chmod 600 ../import.tmp
     actual=$(od -An -tx1 -j "$offset" -N "$count" ../import.tmp | tr -d ' \n')
     [ "$actual" = "$magic" ] || fail "镜像格式不符"
-    if [ "$2" = squashfs ]; then
-        sha256sum ../import.tmp | sed 's|  ../import.tmp$|  ../rootfs.squashfs|' > disk.sha256
-    fi
     mv ../import.tmp "$dst" ;;
   config)
     [ "$#" = 6 ] || fail "参数数量不符"

@@ -4,17 +4,16 @@
 
 ## 构建
 
-在仓库根目录使用带对应 API 的 Android NDK 和 ARM64 Linux 静态构建环境。以下为 NDK 命令示例。默认构建不嵌入 Gralloc。
+在仓库根目录使用带对应 API 的 Android NDK 和 ARM64 Linux 静态构建环境。以下为 NDK 命令示例。构建时自动嵌入 Gralloc 和 Broker。
 
 ```sh
 # 将 javac、d8 和 NDK 的 clang 加入 PATH，设置 ANDROID_HOME
-vmm/android/build.sh /tmp/hosted-display
-make -C vmm GRALLOC=/tmp/hosted-display/gralloc SLIRP=1 LDFLAGS=-static hosted
+make -C vmm hosted
 ```
 
 ## 从虚拟机启动
 
-在 Gralloc 版 Hosted 中，进入虚拟机 → 硬件与启动 → 启用 VDRM 显示与输入，确认后返回并保存。开启显示会一起打开 KGSL。关闭显示可保留 GPU，关闭 GPU 会同时关闭显示。旧配置不自动启用显示。打开配套 VDRM Consumer 连接桌面，退出应用后仍可重新连接。
+在 Hosted 中，进入虚拟机 → 硬件与启动 → 启用 VDRM 显示与输入，确认后返回并保存。开启显示会一起打开 KGSL。关闭显示可保留 GPU，关闭 GPU 会同时关闭显示。旧配置不自动启用显示。打开配套 VDRM Consumer 连接桌面，退出应用后仍可重新连接。
 
 也可从 machine 目录用命令行启动已配置好桌面环境的可信客体。
 
@@ -46,7 +45,7 @@ VMM 启动的 app_process 持有事务、真实释放回调和显示池引用。
 
 Guest 的普通 DMA-BUF 不能直接扫描输出。KWin 尝试直接导入时可能记录 EXDEV，随后通过 GPU 合成到 Hosted 池。大批次 KGSL 提交依赖 0053 及配套 KO 和 VMM。
 
-诊断版构建增加 SCANOUT_TEST=1。仅在合成测试图下设置 HOSTED_SCANOUT_CAPTURE 为新文件路径，可用以下命令检查各帧的颜色、顺序和释放前一致性。正常版不读回像素。
+仅在合成测试图下设置 HOSTED_SCANOUT_CAPTURE 为新文件路径，可用以下命令检查各帧的颜色、顺序和释放前一致性。正常版不读回像素。
 
     tests/gpu/dmabuf/build-wayland.sh /tmp/wayland-test
     # 在 Guest 的 Wayland 会话中运行 wayland-test 240 30

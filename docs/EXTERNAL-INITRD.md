@@ -36,7 +36,7 @@ guestfish --ro -a noble-server-cloudimg-arm64.img -m /dev/sda16 \
 - `--disk` 覆盖本次启动的选盘，使用 VMM 已导入的磁盘。未指定 `--writable` 时只读。启动前确认该副本没有被挂载或在其他地方使用。
 - `--initrd` 接受不超过 128 MiB 的普通文件。只使用可信来源的启动文件。预留足够的解压和用户空间内存。重启会从本次上传的副本重新填充 Guest RAM。
 - `--append` 在平台参数后追加一行，最多 1023 字节。平台已有 `console=hvc0`。没有外部 initramfs 时默认运行 Hosted 内置的 /init。
-- `--kernel Image` 可选，核对指定 Image 与当前 input 中的内核是否逐字节相同。KO 仍校验配套的 Image、System.map 和 DTB。Ubuntu 自带的 vmlinuz 和对应的 .ko 无法直接替换 Hosted 内核及其内建驱动。
+- `--kernel INPUT` 可选，指定另一份完整的 Hosted 固件。旧版三段拼接文件需用对应 Image 和 System.map 重新打包。
 - `run --firmware input`、`start` 和 `start-loaded` 均支持上述启动文件参数。外部 /init 的启动日志应包含 `Loading, please wait...`，若出现 `hosted guest initramfs shell running` 则执行的是内置 /init。
 
 ## 真机回归范围

@@ -147,32 +147,27 @@ sha256sum ../rootfs.squashfs >> checksums
 
 1. **客体内核**　通过 GitHub Actions 运行 [build-hosted](.github/workflows/build.yml)。工作流在 ARM64 环境上按编号应用补丁，使用 LLVM 18 构建固定版本的 Linux v7.4-rc5。解压 `guest-arm64-4k`，保留目录结构、隐藏文件 `.config` 和 ABI 头文件。
 2. **宿主模块**　准备[与目标 Android 内核匹配的构建目录](docs/LOCAL-KO-BUILD.md)，包括生成的头文件、符号 CRC 和所需的 BTF 文件。在原生 ARM64 Linux 环境中设置下方路径，使用新的打包目录。
-3. **用户态 VMM**　默认构建可运行无需联网的离线测试。网络版还需安装 libslirp、GLib 和 PCRE2 的开发文件与静态库。 磁盘转换需要 libarchive、libsquashfs、libext2fs 及压缩库，完整依赖列表见构建工作流。
+3. **VMM**　同一个 hosted 支持网络、KGSL 和 VDRM，按运行参数启用。首次编译需要 libslirp、GLib、PCRE2、磁盘库及 [Android 工具链](vmm/android/README.md)。只改菜单时直接运行 make -C vmm。单改 KO 只需 KDIR。修改客体补丁或手动选择 full 才需要完整构建。
 
 ```sh
 GUEST_DIR=/path/to/guest-arm64-4k
 KDIR=/path/to/host/kernel-build
-(cd "$GUEST_DIR" && sha256sum -c SHA256SUMS)
-python3 tools/check-system-state.py . "$GUEST_DIR"
-make -C loader/ko-hosted KDIR="$KDIR" GUEST_DIR="$GUEST_DIR" \
-  LLVM=-18 W=1 BUNDLE_DIR="$PWD/bundle" bundle
-(cd bundle && sha256sum -c SHA256SUMS)
-make -B -C vmm LDFLAGS=-static check
-# 可选的网络版构建
-make -B -C vmm SLIRP=1 LDFLAGS=-static check
+make -C vmm check
+make -C loader/ko-hosted KDIR="$KDIR" LLVM=-18 modules
+make -C loader/ko-hosted GUEST_DIR="$GUEST_DIR" prepare
 ```
 
 构建过程不会加载内核模块。离线检查通过后，仍需在目标设备上验证厂商内核能否加载模块，以及客体能否正常启动。
 
 ## Android 部署目录
 
-在 `/data/local/tmp/hl/machine` 下运行 `./hosted start`，自动校验文件、加载模块并后台启动，默认内存 512 MiB。收到第一段串口输出后即可用 `./hosted console` 跟踪启动。将 `machine/` 设为仅 root 可访问。另行准备兼容的 ARM64 根文件系统，配置 systemd 和 `hvc0` 串口登录。
+在 `/data/local/tmp/hl/machine` 下运行 `./hosted start`，加载模块并后台启动，默认内存 512 MiB。收到第一段串口输出后即可用 `./hosted console` 跟踪启动。将 `machine/` 设为仅 root 可访问。另行准备兼容的 ARM64 根文件系统，配置 systemd 和 `hvc0` 串口登录。
 
 | 文件 | 内容 |
 |---|---|
 | `machine/hosted` | 构建生成的 `vmm/hosted`，需有执行权限 |
 | `machine/hosted_guest.ko` | 已校验启动包中的宿主模块 |
-| `machine/input` | 将 `bundle/hosted-linux-guest/` 中的 `Image`、`System.map` 和 `guest.dtb` 按此顺序二进制拼接 |
+| `machine/input` | `loader/ko-hosted/input` = Image + System.map + guest.dtb + hkvm_layout |
 | `machine/kernel` | 使用包内的 KMI 标记。针对当前宿主单独构建时可使用其完整的 `uname -r` |
 | `machine/checksums` | 确认文件正确后，在 `machine/` 内执行 `sha256sum hosted input hosted_guest.ko kernel ../rootfs.squashfs > checksums` |
 

@@ -42,7 +42,7 @@ once and the VMM issues one native submission for the assembled list.
   The worker sends a header-only wakeup if the KO has a waiter. Neither
   the main device loop nor the display RPC socket forwards these packets.
 * Native allocation and local DMA-BUF registration still require a validated
-  page list. The main loop checks Android buffer ownership on import and
+  page list. The KO passes a single-use mmap serial directly to the session worker and publishes the allocation. The main loop checks Android buffer ownership on import and
   controls display, input, session setup and teardown.
 
 The Guest waits for the result of the KGSL ioctl so it can return the real
@@ -67,7 +67,7 @@ foreground run. Set these variables on the VMM process before launch.
 | Default | Shared ring when negotiated | On demand and before lifetime transitions |
 
 A `kgsl-ring:` line reports requests, published groups, Guest kicks, eventfd
-wakeups and completion notices for each session. The difference between
+wakeups, completion notices and allocations for each session. The difference between
 `groups` and `kicks` counts groups completed entirely through shared memory.
 Check `error=0` and compare `submits`, `retired` and `waits` in the final
 `kgsl:` summary. A missing ring line means the run did not exercise the ring.

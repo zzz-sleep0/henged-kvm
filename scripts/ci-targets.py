@@ -14,8 +14,12 @@ for raw in sys.stdin:
         jobs.add('ko')
     elif path.startswith(('abi/hosted-uapi.', 'abi/hosted-io.', 'abi/hosted-pool.')):
         jobs.update(('ko', 'vmm'))
+    elif path.startswith(('module/', 'scripts/test-module.sh', 'scripts/package-module.py')):
+        jobs.add('package')
     elif path.startswith(('abi/', 'patches/', 'config/', 'initramfs/', 'scripts/', 'tools/', 'module/', '.github/')):
         jobs = {'full'}
         break
+if 'package' in jobs and len(jobs) > 1:
+    jobs = {'full'}
 for job in sorted(jobs):
     print(f'{job}=yes')

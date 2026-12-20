@@ -9,8 +9,7 @@ module BTF, which also uses the matching vmlinux and BTF resolver.
 
 ## KMI release builds
 
-The workflow prepares a common guest artifact and static ARM64 VMM, then
-builds independent modules for `android14-6.1` and `android15-6.6` using
+The workflow builds modules independently of the Guest and VMM for `android14-6.1` and `android15-6.6` using
 digest-pinned DDK images. The release configuration requires 4 KiB pages
 and 39-bit virtual addresses. The backend uses the same exported
 `on_each_cpu_mask` interface with the current worker removed from the peer
@@ -20,8 +19,8 @@ mask while preemption is disabled.
 validation and CRC generation enabled. The script copies the DDK config,
 kernel release, symbol versions and arm64 GKI snapshot for independent
 checks outside the container. `make check-prebuilt` rejects a wrong target,
-missing or incorrect CRCs (including module_layout), absent BTF, mismatched
-vermagic, and changes to the firmware paired with the module. Normal host
+missing or incorrect CRCs (including module_layout), absent BTF or mismatched
+vermagic. Normal host
 module loading and signature policy still apply.
 
 For a configured local KDIR with matching `gki-abi/gki-*` inputs, set
@@ -66,30 +65,24 @@ and 6.1.157 GKI ABI snapshots.
 python3 scripts/stage-ko-kdir.py
 ~~~~
 
-Supply GUEST_DIR as a patched guest build containing .config, Image,
-System.map and the byte-matched include/linux/hosted-abi.h and
-include/linux/hosted-memory.h. Extract the entire guest-arm64-4k artifact,
-including the hidden configuration and both headers. Check SHA256SUMS
-in the extracted directory. The packaging check compares the header bytes
-before accepting those files.
+Run the component you changed. Only firmware packing needs a Guest build.
 
 ~~~~sh
 export PATH=/path/to/clang/bin:$PATH
-GUEST_DIR=/path/to/patched-guest
 KDIR=/path/to/ddk/staged-ko-kdir-headers-6.1.166
-make -C loader/ko-hosted KDIR="$KDIR" GUEST_DIR="$GUEST_DIR" \
-  LLVM=-18 W=1 modules
-make -C loader/ko-hosted KDIR="$KDIR" GUEST_DIR="$GUEST_DIR" \
-  LLVM=-18 W=1 check
+make -C loader/ko-hosted KDIR="$KDIR" LLVM=-18 W=1 modules
+make -C loader/ko-hosted KDIR="$KDIR" LLVM=-18 W=1 check
+make -C loader/ko-hosted GUEST_DIR=/path/to/guest-arm64-4k prepare
 ~~~~
 
-modules prepares the embedded file hashes, compiles the external module and
-runs the offline ELF, vermagic, CRC, GKI ABI and BTF checks. check also runs
-the control, memory, RAM, DTB, guest preparation and bundle regression tests.
-The Makefile selects modpost-checked when it is present and discovers the
-staged GKI ABI snapshots automatically. Use make bundle
-BUNDLE_DIR=/path/to/new-bundle to publish a verified pair. The output directory
-must not already exist.
+Copy the generated input into the machine directory. Its 36-byte trailer
+contains three component sizes and six DTB offsets. Repack earlier raw
+concatenations with the matching Image and System.map before using them.
+Use trusted inputs. The KO no longer authenticates their contents.
+
+Pushes changing only the VMM or KO run just that component. Manual
+workflow targets include vmm, ko, android14-6.1, android15-6.6 and full.
+A full run combines the independent outputs into both machine packages.
 
 This is a local build against the available 6.1.166 DDK. The connected device
 has been reported as 6.1.157, and GKI STG CRC agreement does not prove
