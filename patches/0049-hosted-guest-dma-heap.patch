@@ -178,7 +178,7 @@ index 879c7005d..184befc96 100644
  		}
  	}
  	mutex_unlock(&c->lock);
-@@ -596,9 +676,18 @@ static struct miscdevice gpu_device = {
+@@ -596,9 +676,16 @@ static struct miscdevice gpu_device = {
  
  static int __init gpu_init(void)
  {
