@@ -31,7 +31,7 @@ On an Android ARM64 test device, Arch Linux ARM booted to a systemd login on `hv
 | [Kernel backend](loader/ko-hosted/) | VM and vCPU lifetime, guest RAM, CPU context, virtual time, IRQ handoff and device notifications. |
 | [Userspace VMM](vmm/) | VirtIO configuration, queue processing, disk image I/O and optional IPv4 networking through libslirp. |
 
-A single device `/dev/hkvm` provides [management ioctls](abi/hosted-uapi.h) and [device frames](abi/hosted-io.h). Update the KO, guest and VMM together.
+A single device `/dev/hkvm` provides [management ioctls](abi/hosted-uapi.h) and [device frames](abi/hosted-io.h). Components can be replaced independently when their interfaces agree. Repack old raw inputs with the original Image and System.map. Use trusted firmware only.
 
 In the numeric fallback menu, select a VM and use **4 → 3** to copy an ext4 or SquashFS image from an absolute path, **4 → 4** to populate sparse ext4 from a rootfs tarball, or **4 → 8** to export an offline disk as tar. Use **3 → 6** for per-VM boot settings with the packaged Hosted kernel. Use **5** to save settings in `vms/<name>/config`, then **1** to start one. Only one VM runs at a time. New QCOW2 imports are disabled. Existing linear Hosted copies can still be exported.
 

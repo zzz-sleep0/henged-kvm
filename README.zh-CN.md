@@ -31,7 +31,7 @@ Hosted Linux 可以在不依赖 EL2 的 Android ARM64 宿主上运行一个独�
 | [宿主内核模块](loader/ko-hosted/) | 管理 VM 和 vCPU 生命周期、客体内存、CPU 上下文、虚拟时间、中断交接和设备通知。 |
 | [用户态 VMM](vmm/) | 处理 VirtIO 配置、队列和磁盘镜像读写，可通过 libslirp 提供 IPv4 网络。 |
 
-通过单一设备 `/dev/hkvm` 提供[管理 ioctl](abi/hosted-uapi.h) 和[设备帧](abi/hosted-io.h)。请配套更新 KO、Guest 和 VMM。
+通过单一设备 `/dev/hkvm` 提供[管理 ioctl](abi/hosted-uapi.h) 和[设备帧](abi/hosted-io.h)。接口兼容时可单独替换组件。旧版三段拼接的 input 需用原 Guest 的 Image 和 System.map 重新打包，开发启动仅使用可信固件。
 
 数字兼容模式下进入虚拟机后，按 **4 → 3** 从绝对路径复制 ext4 或 SquashFS，或按 **4 → 4** 把 rootfs 压缩包写入稀疏 ext4。按 **4 → 8** 将离线盘导出为 tar。**3 → 6** 管理配套固件的启动选项。用 **5** 保存[命名虚拟机](vmm/README.md#磁盘库与命名虚拟机)，再选 **1** 启动。一次运行一台。已停止新导入 QCOW2，旧版 Hosted 线性副本仍可导出。
 
