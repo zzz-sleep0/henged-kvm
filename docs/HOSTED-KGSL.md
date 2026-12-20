@@ -78,10 +78,12 @@ provides no security boundary.
 
 ## Completion and display ownership
 
-The Guest resolves an input sync file in its own kernel. The VMM waits for
-the real KGSL timestamp on submission. If retirement cannot be confirmed,
-the backend stops the session. A successful timestamp event returns a
-completed Guest sync file. These operations are synchronous. The Guest and
+The Guest resolves an input sync file in its own kernel. With the
+[shared KGSL ring](HOSTED-KGSL-TRUSTED-PASSTHROUGH.md), a submission returns
+its real host timestamp as soon as KGSL accepts it. The VMM confirms retirement
+at explicit waits, before releasing storage and at display handoff. A failed
+retirement barrier stops the session. A timestamp event still waits for
+completion before returning a signaled Guest sync file. The Guest and
 Android reservation objects and fd tables remain separate.
 
 GPU completion alone gives no permission to overwrite a buffer still held

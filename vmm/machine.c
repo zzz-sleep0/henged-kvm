@@ -224,7 +224,10 @@ int machine_run(int fd, int disk, unsigned long long sequence, bool kgsl,
 	}
 	rc = run(&bus, gpu, fd, disk, sequence, buffers);
 	saved = errno;
-	gpu_backend_free(gpu);
+	if (gpu_backend_free(gpu) && !rc) {
+		saved = ESHUTDOWN;
+		rc = -1;
+	}
 	/* A stopped vCPU does not prove that the consumer has let go of the
 	 * final framebuffer. Propagate lost ownership to the foreground owner. */
 	if (buffers && display_drain(buffers->display) && !rc) {

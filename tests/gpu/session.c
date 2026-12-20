@@ -29,7 +29,7 @@ static void owner(int ready)
 	struct hk_alloc bad = { .size = HGPU_MAX_BO + 1 };
 	CHECK(ioctl(fd, HK_ALLOC, &bad) < 0 && errno == EINVAL);
 	struct hk_import unsupported = {};
-	CHECK(ioctl(fd, HK_IMPORT, &unsupported) < 0 && errno == ENOTTY);
+	CHECK(ioctl(fd, HK_IMPORT, &unsupported) < 0 && errno == EOPNOTSUPP);
 
 	/* More than two page-list nodes. Use one mapping for the lifetime of
 	 * the file and check that a second one aliases it in the Guest. */

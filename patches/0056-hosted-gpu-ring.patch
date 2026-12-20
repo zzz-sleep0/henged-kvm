@@ -1,0 +1,336 @@
+diff --git a/arch/arm64/machine/kgsl.c b/arch/arm64/machine/kgsl.c
+index 3e74166..3887897 100644
+--- a/arch/arm64/machine/kgsl.c
++++ b/arch/arm64/machine/kgsl.c
+@@ -6,6 +6,7 @@
+ #include <linux/dma-mapping.h>
+ #include <linux/fs.h>
+ #include <linux/hosted-gpu.h>
++#include <linux/hosted-gpu-ring.h>
+ #include <linux/init.h>
+ #include <linux/jiffies.h>
+ #include <linux/ktime.h>
+@@ -38,12 +39,102 @@ struct gpu_client {
+ 	struct mutex lock;
+ 	struct xarray buffers;
+ 	struct hgpu_packet *page;
++	struct hgpu_ring *ring;
++	u64 generation, sequence;
++	bool ring_failed;
+ 	u32 session;
+ 	u64 batch;
+ 	size_t bytes;
+ 	unsigned int objects;
+ };
+ 
++static void ring_attach(struct gpu_client *c, const struct hgpu_packet *open);
++
++/* c->lock covers staging through consumption. At most one group of
++ * requests is outstanding, including all fragments of a large submit.
++ */
++static int ring_reserve(struct gpu_client *c)
++{
++	struct hgpu_ring *r = c->ring;
++	u32 head = c->sequence;
++
++	lockdep_assert_held(&c->lock);
++	if (c->ring_failed || READ_ONCE(r->generation) != c->generation ||
++	    READ_ONCE(r->error) || READ_ONCE(r->request_tail) != head ||
++	    READ_ONCE(r->completion_tail) != head)
++		return -EIO;
++	return 0;
++}
++
++static void ring_stage(struct gpu_client *c, const struct hgpu_packet *p, u32 index)
++{
++	struct hgpu_ring_entry *entry;
++	size_t bytes = offsetof(struct hgpu_packet, ib);
++
++	entry = &c->ring->requests[(c->sequence + index) & HGPU_RING_MASK];
++	entry->sequence = c->sequence + index + 1;
++	if (p->op == HGPU_SUBMIT || p->op == HGPU_SUBMIT_BATCH)
++		bytes += p->count * sizeof(*p->ib);
++	memcpy(&entry->packet, p, bytes);
++	entry->packet.session = c->session;
++}
++
++/* A hot worker can finish before we leave the Guest. For an idle worker
++ * or a slow ioctl the KO rings the session eventfd and parks this vCPU.
++ * Never retry a published group on the compatibility transport.
++ */
++static int ring_publish(struct gpu_client *c, struct hgpu_packet *p, u32 count)
++{
++	struct hgpu_ring *r = c->ring;
++	u32 end = c->sequence + count;
++	struct hgpu_ring_completion *done;
++	unsigned int i;
++	int ret = 0;
++
++	/* Publish every fragment before the worker can see the group. */
++	smp_store_release(&r->request_head, end);
++	if (!READ_ONCE(r->sleeping)) {
++		for (i = 0; i < 1024; i++) {
++			/* Acquire the results written by the worker. */
++			if (smp_load_acquire(&r->completion_head) == end)
++				goto complete;
++			cpu_relax();
++		}
++	}
++	r->kicks++;
++	ret = hosted_gpu_call(HGPU_RING_KICK, c->generation, end);
++	/* A KO wake alone does not publish the result data. */
++	if (ret || smp_load_acquire(&r->completion_head) != end)
++		goto broken;
++complete:
++	if (READ_ONCE(r->error) || READ_ONCE(r->generation) != c->generation)
++		goto broken;
++	for (i = 0; i < count; i++) {
++		done = &r->completions[(c->sequence + i) & HGPU_RING_MASK];
++		if (done->sequence != c->sequence + i + 1 ||
++		    done->status > 0 || done->status < -MAX_ERRNO)
++			goto broken;
++		if (!ret)
++			ret = done->status;
++	}
++	if (!ret) {
++		done = &r->completions[(end - 1) & HGPU_RING_MASK];
++		p->timestamp = done->timestamp;
++		p->id = done->id;
++		p->context = done->context;
++		p->flags = done->flags;
++		p->size = done->size;
++		p->value = done->value;
++	}
++	c->sequence += count;
++	/* Release consumed slots only after copying all results. */
++	smp_store_release(&r->completion_tail, end);
++	return ret;
++broken:
++	c->ring_failed = true;
++	return -EIO;
++}
++
+ /* No userspace access under this lock. In particular mmap holds mmap_lock. */
+ static int transact(struct gpu_client *c, struct hgpu_packet *p,
+ 		    struct hgpu_pages *pages)
+@@ -51,6 +142,13 @@ static int transact(struct gpu_client *c, struct hgpu_packet *p,
+ 	long ret;
+ 
+ 	lockdep_assert_held(&c->lock);
++	if (c->ring && hgpu_ring_op(p->op)) {
++		ret = ring_reserve(c);
++		if (ret)
++			return ret;
++		ring_stage(c, p, 0);
++		return ring_publish(c, p, 1);
++	}
+ 	p->session = c->session;
+ 	*c->page = *p;
+ 	ret = hosted_gpu_call(p->op, virt_to_phys(c->page),
+@@ -93,6 +191,7 @@ static int gpu_open(struct inode *inode, struct file *file)
+ 		return ret ?: -EIO;
+ 	}
+ 	c->session = p.session;
++	ring_attach(c, &p);
+ 	file->private_data = c;
+ 	return nonseekable_open(inode, file);
+ }
+@@ -117,7 +216,9 @@ static int gpu_release(struct inode *inode, struct file *file)
+ 	struct gpu_bo *bo;
+ 	unsigned long index;
+ 
++	/* CLOSE joins the worker and drains GPU commands before freeing RAM. */
+ 	exchange(c, &p);
++	vfree(c->ring);
+ 	xa_for_each(&c->buffers, index, bo)
+ 		delete_bo(bo);
+ 	xa_destroy(&c->buffers);
+@@ -213,6 +314,46 @@ static struct hgpu_pages *page_chain(const struct gpu_bo *bo, size_t len)
+ 	return head;
+ }
+ 
++static void ring_attach(struct gpu_client *c, const struct hgpu_packet *open)
++{
++	struct hgpu_packet p = { .op = HGPU_RING_ATTACH, .size = HGPU_RING_BYTES,
++		.value = open->value };
++	struct hgpu_ring *r;
++	struct hgpu_pages *pages;
++	struct gpu_bo bo = {};
++	int ret;
++
++	BUILD_BUG_ON(HGPU_RING_ENTRIES & HGPU_RING_MASK);
++	BUILD_BUG_ON(DIV_ROUND_UP(HGPU_MAX_SUBMIT_IB, HGPU_MAX_IB) > HGPU_RING_ENTRIES);
++	if (open->id != HGPU_RING_VERSION || !(open->flags & HGPU_RING_FEATURE_BATCH) ||
++	    (open->flags & ~HGPU_RING_FEATURES) || !open->value ||
++	    (u32)open->value != c->session)
++		return;
++	r = vzalloc(HGPU_RING_BYTES);
++	if (!r)
++		return;
++	r->version = HGPU_RING_VERSION;
++	r->entries = HGPU_RING_ENTRIES;
++	r->features = open->flags;
++	r->generation = open->value;
++	bo.data = r;
++	pages = page_chain(&bo, HGPU_RING_BYTES);
++	if (pages) {
++		mutex_lock(&c->lock);
++		ret = transact(c, &p, pages);
++		mutex_unlock(&c->lock);
++		free_chain(pages);
++		if (!ret) {
++			c->generation = open->value;
++			c->ring = r;
++			return;
++		}
++		pr_warn_ratelimited("hosted-kgsl: ring unavailable (%d), using synchronous I/O\n",
++				    ret);
++	}
++	vfree(r);
++}
++
+ static int create_bo(struct gpu_client *c, u64 size, u64 flags,
+ 		     struct dma_buf *import, struct hk_info *out)
+ {
+@@ -435,7 +576,7 @@ static int wait_input_fence(u64 address)
+ 	return status ? 0 : -ETIMEDOUT;
+ }
+ 
+-/* The current backend retires every submission synchronously. Only report a
++/* A submit timestamp can still be in flight. Only report a
+  * completed sync_file after the owning KGSL context confirms that timestamp.
+  * This is GPU completion, never permission to reuse a displayed buffer.
+  */
+@@ -488,7 +629,7 @@ static int encode_ib(struct hgpu_ib *dst, const struct hk_command *ib)
+ static int submit_batch(struct gpu_client *c, struct hgpu_packet *p,
+ 			struct hk_command __user *list)
+ {
+-	unsigned int i, offset, count = p->count;
++	unsigned int i, offset, count = p->count, staged = 0;
+ 	struct hk_command *cmds;
+ 	int ret = 0;
+ 
+@@ -496,6 +637,11 @@ static int submit_batch(struct gpu_client *c, struct hgpu_packet *p,
+ 	if (IS_ERR(cmds))
+ 		return PTR_ERR(cmds);
+ 	mutex_lock(&c->lock);
++	if (c->ring) {
++		ret = ring_reserve(c);
++		if (ret)
++			goto done;
++	}
+ 	p->op = HGPU_SUBMIT_BATCH;
+ 	p->value = ++c->batch;
+ 	p->size = count;
+@@ -508,10 +654,16 @@ static int submit_batch(struct gpu_client *c, struct hgpu_packet *p,
+ 			if (ret)
+ 				goto done;
+ 		}
+-		ret = transact(c, p, NULL);
+-		if (ret)
+-			break;
++		if (c->ring) {
++			ring_stage(c, p, staged++);
++		} else {
++			ret = transact(c, p, NULL);
++			if (ret)
++				goto done;
++		}
+ 	}
++	if (staged)
++		ret = ring_publish(c, p, staged);
+ done:
+ 	mutex_unlock(&c->lock);
+ 	kfree(cmds);
+diff --git a/include/linux/hosted-gpu-ring.h b/include/linux/hosted-gpu-ring.h
+new file mode 100644
+index 0000000..3149508
+--- /dev/null
++++ b/include/linux/hosted-gpu-ring.h
+@@ -0,0 +1,73 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef HOSTED_GPU_RING_H
++#define HOSTED_GPU_RING_H
++#include <linux/types.h>
++#include "hosted-gpu.h"
++
++/* OPEN replies advertise version in id, features in flags and a unique
++ * (boot epoch, session) pair in value. Zero means synchronous transport.
++ * CLOSE/RESET stop the consumer before either side releases the pages.
++ */
++#define HGPU_RING_VERSION 2U
++#define HGPU_RING_ENTRIES 256U
++#define HGPU_RING_MASK (HGPU_RING_ENTRIES - 1)
++#define HGPU_MAX_SESSIONS 12U
++#define HGPU_RING_FEATURE_BATCH  (1U << 0)
++#define HGPU_RING_FEATURE_ASYNC  (1U << 1)
++#define HGPU_RING_FEATURES (HGPU_RING_FEATURE_BATCH | HGPU_RING_FEATURE_ASYNC)
++
++/* Only operations on the live KGSL client can bypass the main loop.
++ * Allocation needs a checked page list, Android imports need display
++ * ownership checks, and lifecycle operations must join the worker.
++ */
++static inline int hgpu_ring_op(__u32 op)
++{
++	switch (op) {
++	case HGPU_PROPERTY:
++	case HGPU_FREE:
++	case HGPU_CREATE:
++	case HGPU_DESTROY:
++	case HGPU_SUBMIT:
++	case HGPU_SUBMIT_BATCH:
++	case HGPU_WAIT:
++	case HGPU_TIMESTAMP:
++	case HGPU_BUFFER_FLUSH:
++		return 1;
++	default:
++		return 0;
++	}
++}
++
++struct hgpu_ring_entry {
++	__u64 sequence;
++	struct hgpu_packet packet;
++};
++
++struct hgpu_ring_completion {
++	__u64 sequence;
++	__s32 status;
++	__u32 timestamp;
++	__u32 id, context;
++	__u64 flags, size, value;
++};
++
++/* One producer (Guest client mutex), one consumer (KGSL worker). Both
++ * counters wrap modulo 2^32. Publish a whole batch with release stores
++ * to request_head / completion_head and acquire before reading slots.
++ * sleeping and waiter implement the two sides of the idle handshake.
++ */
++struct hgpu_ring {
++	__u32 version, entries, features, sleeping;
++	__u32 request_head, request_tail;
++	__u32 completion_head, completion_tail;
++	__u64 generation;
++	__u32 waiter;
++	__s32 error;
++	__u64 kicks; /* Guest groups that needed a KO hostcall */
++	struct hgpu_ring_entry requests[HGPU_RING_ENTRIES];
++	struct hgpu_ring_completion completions[HGPU_RING_ENTRIES];
++};
++
++#define HGPU_RING_BYTES \
++	((sizeof(struct hgpu_ring) + HGPU_PAGE_SIZE - 1) & ~(HGPU_PAGE_SIZE - 1UL))
++#endif
+diff --git a/include/linux/hosted-gpu.h b/include/linux/hosted-gpu.h
+index 892b812..c842aae 100644
+--- a/include/linux/hosted-gpu.h
++++ b/include/linux/hosted-gpu.h
+@@ -50,6 +50,8 @@ enum hgpu_op {
+ 	 * The last packet returns the single completion timestamp. */
+ 	HGPU_SUBMIT_BATCH = 18,
+ 	HGPU_INPUT = 19, /* count events in ib[]: id=type, addr=a, bytes=b */
++	HGPU_RING_ATTACH = 20, /* size = ring bytes, value = OPEN generation */
++	HGPU_RING_KICK = 21, /* register arguments: generation, request head */
+ };
+ 
+ struct hgpu_pages {

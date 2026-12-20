@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #define CHECK(cond) do { if (!(cond)) { fprintf(stderr, "%s failed at %d (EGL %x GL %x)\n", \
 	#cond, __LINE__, eglGetError(), glGetError()); exit(1); } } while (0)
 enum { SIDE = 256 };
@@ -96,6 +97,30 @@ int main(int argc, char **argv)
 				      p[2] == (inside ? 0 : 255) && p[3] == 255);
 				verified++;
 			}
+		}
+	}
+	if (getenv("HGPU_BENCH")) {
+		/* Time a burst without readback per frame. Include final retirement
+		 * and verify the color after each burst, outside the timed window.
+		 */
+		enum { BATCH = 128 };
+		for (unsigned sample = 0; sample < 6; sample++) {
+			struct timespec a, b;
+			CHECK(!clock_gettime(CLOCK_MONOTONIC, &a));
+			for (unsigned i = 0; i < BATCH; i++) {
+				glUniform1f(green, (sample + i) & 1);
+				glClear(GL_COLOR_BUFFER_BIT);
+				glDrawArrays(GL_TRIANGLES, 0, 3);
+				glFlush();
+			}
+			glFinish();
+			CHECK(!clock_gettime(CLOCK_MONOTONIC, &b));
+			glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+			CHECK(glGetError() == GL_NO_ERROR && pixels[0][0][0] == 255 &&
+			      pixels[0][0][1] == ((sample & 1) ? 0 : 255));
+			long long ns = (b.tv_sec - a.tv_sec) * 1000000000LL + b.tv_nsec - a.tv_nsec;
+			if (sample)
+				printf("GLES-BURST frames=%u ns_per_frame=%lld\n", BATCH, ns / BATCH);
 		}
 	}
 	glDeleteProgram(prog);

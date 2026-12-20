@@ -8,5 +8,5 @@ struct gpu_backend;
 int gpu_probe_device(void);
 struct gpu_backend *gpu_backend_new(int transport, const struct buffer_table *buffers);
 int gpu_request(struct gpu_backend *gpu, struct hgpu_packet *p, __u64 serial);
-void gpu_backend_free(struct gpu_backend *gpu);
+int gpu_backend_free(struct gpu_backend *gpu);
 #endif

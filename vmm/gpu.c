@@ -21,6 +21,7 @@
 #include <unistd.h>
 
 #include "gpu.h"
+#include "gpu-ring.h"
 #include "display.h"
 #include "buffer.h"
 #include "../abi/kgsl-info.h"
@@ -36,11 +37,12 @@ struct gpu_buffer {
 	uint64_t token, mapping;
 };
 
-enum { GPU_WORKERS = 12 };
+enum { GPU_WORKERS = HGPU_MAX_SESSIONS };
 struct gpu_worker {
 	pid_t pid;
 	int sock;
-	uint32_t id;
+	uint32_t id, slots;
+	bool ring;
 	uint64_t bytes;
 };
 
@@ -50,17 +52,28 @@ struct gpu_batch {
 	struct hgpu_ib ib[HGPU_MAX_SUBMIT_IB];
 };
 
+struct gpu_context {
+	uint32_t id, latest;
+	uint64_t pending;
+	bool submitted;
+};
+
 struct gpu_backend {
+	pthread_mutex_t lock;
+	struct gpu_ring_worker ring;
+	uint32_t features;
 	struct gpu_batch batch;
 	struct gpu_worker workers[GPU_WORKERS];
 	int transport, fd;
-	bool trace_scanout;
+	bool trace_scanout, failed;
 	const struct buffer_table *buffers;
 	uint32_t epoch;
 	uint64_t next_mapping, external_imports, external_releases;
 	uint64_t guest_imports, guest_releases;
-	uint32_t serial, context[HGPU_MAX_CONTEXTS];
+	uint32_t serial;
+	struct gpu_context context[HGPU_MAX_CONTEXTS];
 	uint64_t bytes, peak, imports, submits, retired, waits;
+	struct gpu_buffer *lookup[256];
 	struct gpu_buffer bo[HGPU_MAX_OBJECTS];
 };
 
@@ -96,6 +109,19 @@ struct gpu_backend *gpu_backend_new(int transport, const struct buffer_table *bu
 
 	if (g) {
 		const char *trace = getenv("HOSTED_TRACE_SCANOUT");
+		const char *ring = getenv("HOSTED_KGSL_RING");
+		const char *async = getenv("HOSTED_KGSL_ASYNC");
+		int err = pthread_mutex_init(&g->lock, NULL);
+		if (err) {
+			free(g);
+			errno = err;
+			return NULL;
+		}
+		if (!ring || strcmp(ring, "0")) {
+			g->features = HGPU_RING_FEATURE_BATCH;
+			if (!async || strcmp(async, "0"))
+				g->features |= HGPU_RING_FEATURE_ASYNC;
+		}
 		g->trace_scanout = trace && trace[0] == '1' && !trace[1];
 		g->fd = -1;
 		g->transport = transport;
@@ -107,16 +133,26 @@ struct gpu_backend *gpu_backend_new(int transport, const struct buffer_table *bu
 
 static struct gpu_buffer *find_bo(struct gpu_backend *g, uint32_t id)
 {
-	for (unsigned i = 0; i < HGPU_MAX_OBJECTS; i++)
-		if (g->bo[i].id == id)
+	/* KGSL IDs can be sparse. Slots never move, and unmap clears the
+	 * recorded ID, so hit validation also handles release and reuse.
+	 */
+	struct gpu_buffer **cached = &g->lookup[id % (sizeof(g->lookup) / sizeof(*g->lookup))];
+	if (id && *cached && (*cached)->id == id)
+		return *cached;
+	for (unsigned i = 0; i < HGPU_MAX_OBJECTS; i++) {
+		if (g->bo[i].id == id) {
+			if (id)
+				*cached = &g->bo[i];
 			return &g->bo[i];
+		}
+	}
 	return NULL;
 }
 
-static uint32_t *find_ctx(struct gpu_backend *g, uint32_t id)
+static struct gpu_context *find_ctx(struct gpu_backend *g, uint32_t id)
 {
 	for (unsigned i = 0; i < HGPU_MAX_CONTEXTS; i++)
-		if (g->context[i] == id)
+		if (g->context[i].id == id)
 			return g->context + i;
 	return NULL;
 }
@@ -150,17 +186,23 @@ static void unmap_bo(struct gpu_backend *g, struct gpu_buffer *bo)
 	*bo = (struct gpu_buffer){0};
 }
 
-static void close_client(struct gpu_backend *g)
+static int drain_client(struct gpu_backend *g);
+
+static int close_client(struct gpu_backend *g)
 {
+	int rc = gpu_ring_stop(&g->ring);
+	if (drain_client(g))
+		rc = -ESHUTDOWN;
+	g->failed = false;
 	g->batch.used = 0;
 	if (g->fd < 0)
-		return;
+		return rc;
 	unsigned contexts = 0, buffers = 0;
 	for (unsigned i = 0; i < HGPU_MAX_CONTEXTS; i++) {
-		if (g->context[i]) {
-			struct hk_destroy req = { .context = g->context[i] };
+		if (g->context[i].id) {
+			struct hk_destroy req = { .context = g->context[i].id };
 			ioctl(g->fd, HK_DESTROY, &req);
-			g->context[i] = 0;
+			g->context[i] = (struct gpu_context){0};
 			contexts++;
 		}
 	}
@@ -175,6 +217,7 @@ static void close_client(struct gpu_backend *g)
 	g->fd = -1;
 	fprintf(stderr, "kgsl: session=%u reclaimed_contexts=%u reclaimed_bos=%u\n",
 		g->serial, contexts, buffers);
+	return rc;
 }
 
 /* A KGSL address space belongs to a process. A compositor may open the
@@ -234,7 +277,16 @@ static void worker_loop(struct gpu_backend *parent, int sock)
 	g->serial = parent->serial;
 	struct gpu_rpc rpc;
 	while (rpc_transfer(sock, &rpc, false)) {
-		rpc.result = gpu_request(g, &rpc.packet, rpc.serial);
+		/* Only the parent presents buffers. A flip RPC here is a
+		 * retirement barrier for a token imported by this client.
+		 */
+		if (rpc.packet.op == HGPU_DISPLAY_FLIP) {
+			pthread_mutex_lock(&g->lock);
+			rpc.result = drain_client(g);
+		} else {
+			rpc.result = gpu_request(g, &rpc.packet, rpc.serial);
+			pthread_mutex_lock(&g->lock);
+		}
 		rpc.bytes = g->bytes;
 		/* Forward deltas. Object identities and mapping IDs stay monotonic. */
 #define TAKE(field) do { rpc.field = g->field; g->field = 0; } while (0)
@@ -247,11 +299,11 @@ static void worker_loop(struct gpu_backend *parent, int sock)
 		TAKE(guest_imports);
 		TAKE(guest_releases);
 #undef TAKE
-		if (!rpc_transfer(sock, &rpc, true) || g->fd < 0)
+		pthread_mutex_unlock(&g->lock);
+		if (!rpc_transfer(sock, &rpc, true) || g->fd < 0 || rpc.result == -ESHUTDOWN)
 			break;
 	}
-	close_client(g);
-	_exit(0);
+	_exit(close_client(g) ? 1 : 0);
 }
 
 static int reap_worker(struct gpu_worker *w)
@@ -274,6 +326,10 @@ static int worker_call(struct gpu_backend *g, struct gpu_worker *w, struct hgpu_
 		return -ESHUTDOWN;
 	}
 	*p = rpc.packet;
+	if (!rpc.result && p->op == HGPU_RING_ATTACH)
+		w->ring = true;
+	if (!rpc.result && p->op == HGPU_BUFFER_IMPORT)
+		w->slots |= 1U << ((uint32_t)p->value - 1);
 	g->bytes = g->bytes - w->bytes + rpc.bytes;
 	w->bytes = rpc.bytes;
 	if (g->bytes > g->peak)
@@ -346,12 +402,13 @@ static int route_client(struct gpu_backend *g, struct hgpu_packet *p, uint64_t s
 	return -ESTALE;
 }
 
-void gpu_backend_free(struct gpu_backend *g)
+int gpu_backend_free(struct gpu_backend *g)
 {
 	if (!g)
-		return;
-	close_workers(g);
-	close_client(g);
+		return 0;
+	int rc = close_workers(g);
+	if (close_client(g))
+		rc = -ESHUTDOWN;
 	fprintf(stderr, "kgsl: imports=%llu peak_bytes=%llu submits=%llu retired=%llu waits=%llu\n",
 		(unsigned long long)g->imports, (unsigned long long)g->peak,
 		(unsigned long long)g->submits, (unsigned long long)g->retired,
@@ -363,7 +420,9 @@ void gpu_backend_free(struct gpu_backend *g)
 		fprintf(stderr, "dmabuf: slots=%u imports=%llu released=%llu boots=%u\n",
 			g->buffers->count, (unsigned long long)g->external_imports,
 			(unsigned long long)g->external_releases, g->epoch);
+	pthread_mutex_destroy(&g->lock);
 	free(g);
+	return rc;
 }
 
 static int get_property(struct gpu_backend *g, struct hgpu_packet *p)
@@ -535,7 +594,7 @@ fail:
 
 static int create_context(struct gpu_backend *g, struct hgpu_packet *p)
 {
-	uint32_t *slot = find_ctx(g, 0);
+	struct gpu_context *slot = find_ctx(g, 0);
 	struct hk_create req = { .flags = HK_NORMAL_CONTEXT };
 
 	if (p->flags != HK_NORMAL_CONTEXT)
@@ -546,26 +605,64 @@ static int create_context(struct gpu_backend *g, struct hgpu_packet *p)
 		return -errno;
 	if (!req.context)
 		return -EIO;
-	*slot = req.context;
+	slot->id = req.context;
 	p->context = req.context;
 	p->flags = req.flags;
 	return 0;
+}
+
+static void retire(struct gpu_backend *g, struct gpu_context *ctx, uint32_t timestamp)
+{
+	/* A successful wait on the newest timestamp retires the whole ordered
+	 * prefix. Equality also works across 32-bit KGSL timestamp wrap.
+	 */
+	if (ctx->latest == timestamp) {
+		g->retired += ctx->pending;
+		ctx->pending = 0;
+	}
 }
 
 static int wait_timestamp(struct gpu_backend *g, uint32_t context,
 			  uint32_t timestamp, uint64_t timeout)
 {
 	struct hk_wait req = { context, timestamp, timeout > 1500 ? 1500 : timeout };
-	if (!context || !find_ctx(g, context))
+	struct gpu_context *ctx = find_ctx(g, context);
+	if (!context || !ctx)
 		return -ENOENT;
+	if (ctx->submitted && !ctx->pending && ctx->latest == timestamp)
+		return 0;
 	if (ioctl(g->fd, HK_WAIT, &req))
 		return -errno;
 	g->waits++;
+	retire(g, ctx, timestamp);
 	return 0;
 }
 
-/* Synchronous first profile. No FREE, RESET or CLOSE can overtake the
- * GPU's completion. The regular Android KGSL driver owns the hardware. */
+static int drain_context(struct gpu_backend *g, struct gpu_context *ctx)
+{
+	if (!ctx->pending)
+		return 0;
+	int rc = wait_timestamp(g, ctx->id, ctx->latest, 1500);
+	if (!rc)
+		return 0;
+	fprintf(stderr, "kgsl: context=%u completion failed (%d), stopping VM\n", ctx->id, rc);
+	g->failed = true;
+	return -ESHUTDOWN;
+}
+
+/* Commands may reference more than their top-level IBs. Without decoding
+ * them a BO release or scanout must cover all contexts in the owner.
+ */
+static int drain_client(struct gpu_backend *g)
+{
+	if (g->failed)
+		return -ESHUTDOWN;
+	for (unsigned i = 0; i < HGPU_MAX_CONTEXTS; i++)
+		if (drain_context(g, &g->context[i]))
+			return -ESHUTDOWN;
+	return 0;
+}
+
 static int submit(struct gpu_backend *g, struct hgpu_packet *p,
 		  const struct hgpu_ib *ibs, unsigned count)
 {
@@ -573,7 +670,8 @@ static int submit(struct gpu_backend *g, struct hgpu_packet *p,
 	struct hk_submit req = { .flags = HK_SUBMIT_IB, .context = p->context,
 		.cmdlist = (uintptr_t)list, .cmdsize = sizeof(list[0]), .numcmds = count };
 
-	if (!count || count > HGPU_MAX_SUBMIT_IB || !p->context || !find_ctx(g, p->context))
+	struct gpu_context *ctx = find_ctx(g, p->context);
+	if (!count || count > HGPU_MAX_SUBMIT_IB || !p->context || !ctx)
 		return -EINVAL;
 	for (unsigned i = 0; i < count; i++) {
 		const struct hgpu_ib *ib = &ibs[i];
@@ -587,10 +685,9 @@ static int submit(struct gpu_backend *g, struct hgpu_packet *p,
 		list[i] = (struct hk_command){ .gpuaddr = ib->addr, .size = ib->bytes,
 			.flags = HK_IB, .id = ib->id };
 	}
-	/* KGSL orders submissions within one context. The previous submission
-	 * is retired below, so waiting on the same context here only adds a
-	 * redundant ioctl and scheduler round trip. Keep the wait for cross-
-	 * context dependencies, where ordering is not implicit. */
+	/* KGSL orders submissions within one context. Cross-context
+	 * dependencies must be resolved before a new submit.
+	 */
 	if (p->id && p->id != p->context) {
 		int rc = wait_timestamp(g, p->id, p->timestamp, 500);
 		if (rc)
@@ -600,16 +697,12 @@ static int submit(struct gpu_backend *g, struct hgpu_packet *p,
 		return -errno;
 	g->submits++;
 	p->timestamp = req.timestamp;
-	int rc = wait_timestamp(g, p->context, req.timestamp, 1500);
-	if (rc) {
-		/* Completion is unknown. Close the client and signal a fatal
-		 * transport error, distinct from a guest's ordinary WAIT. */
-		fprintf(stderr, "kgsl: completion failed (%d), stopping VM\n", rc);
-		close_client(g);
-		return -ESHUTDOWN;
-	}
-	g->retired++;
-	return 0;
+	ctx->submitted = true;
+	ctx->latest = req.timestamp;
+	ctx->pending++;
+	if (g->ring.map && (g->features & HGPU_RING_FEATURE_ASYNC))
+		return 0;
+	return drain_context(g, ctx);
 }
 
 /* One in-flight list per client. A new first packet supersedes any
@@ -643,6 +736,84 @@ static int submit_batch(struct gpu_backend *g, struct hgpu_packet *p)
 	return submit(g, p, b->ib, b->total);
 }
 
+/* Slow control operations and the ring worker share the process-local BO
+ * and context tables. No KGSL callback may unmap or join its own ring.
+ */
+static int client_request(struct gpu_backend *g, struct hgpu_packet *p, uint64_t serial)
+{
+	if (p->op == HGPU_SUBMIT_BATCH)
+		return submit_batch(g, p);
+	g->batch.used = 0;
+	switch (p->op) {
+	case HGPU_PROPERTY:
+		return get_property(g, p);
+	case HGPU_BUFFER_IMPORT:
+		return import_external(g, p);
+	case HGPU_BUFFER_FLUSH:
+		if (drain_client(g))
+			return -ESHUTDOWN;
+		return flush_external(g, p);
+	case HGPU_ALLOC:
+		return import_bo(g, p, serial);
+	case HGPU_FREE: {
+		struct gpu_buffer *bo = find_bo(g, p->id);
+		if (!bo || !p->id)
+			return -ENOENT;
+		if (drain_client(g))
+			return -ESHUTDOWN;
+		int rc = drop_id(g->fd, bo->id);
+		if (!rc)
+			unmap_bo(g, bo);
+		return rc;
+	}
+	case HGPU_CREATE:
+		return create_context(g, p);
+	case HGPU_DESTROY: {
+		struct gpu_context *slot = find_ctx(g, p->context);
+		struct hk_destroy req = { .context = p->context };
+		if (!slot || !p->context)
+			return -ENOENT;
+		if (drain_context(g, slot))
+			return -ESHUTDOWN;
+		if (ioctl(g->fd, HK_DESTROY, &req))
+			return -errno;
+		*slot = (struct gpu_context){0};
+		return 0;
+	}
+	case HGPU_SUBMIT:
+		return p->count > HGPU_MAX_IB ? -EINVAL : submit(g, p, p->ib, p->count);
+	case HGPU_WAIT:
+		return wait_timestamp(g, p->context, p->timestamp, p->value);
+	case HGPU_TIMESTAMP: {
+		struct hk_timestamp t = { .context = p->context, .type = p->value };
+		struct gpu_context *ctx = find_ctx(g, p->context);
+		if (!p->context || !ctx || p->value < 1 || p->value > 3)
+			return -EINVAL;
+		if (ioctl(g->fd, HK_TIMESTAMP, &t))
+			return -errno;
+		if (t.type == 2) /* KGSL_TIMESTAMP_RETIRED */
+			retire(g, ctx, t.timestamp);
+		p->timestamp = t.timestamp;
+		return 0;
+	}
+	default:
+		return -EOPNOTSUPP;
+	}
+}
+
+static int dispatch_client(struct gpu_backend *g, struct hgpu_packet *p, uint64_t serial)
+{
+	pthread_mutex_lock(&g->lock);
+	int rc = g->failed ? -ESHUTDOWN : client_request(g, p, serial);
+	pthread_mutex_unlock(&g->lock);
+	return rc;
+}
+
+int gpu_ring_dispatch(struct gpu_backend *g, struct hgpu_packet *p)
+{
+	return dispatch_client(g, p, 0);
+}
+
 int gpu_request(struct gpu_backend *g, struct hgpu_packet *p, __u64 serial)
 {
 	if (!g)
@@ -651,7 +822,8 @@ int gpu_request(struct gpu_backend *g, struct hgpu_packet *p, __u64 serial)
 	if (p->op == HGPU_RESET) {
 		if (close_workers(g))
 			return -ESHUTDOWN;
-		close_client(g);
+		if (close_client(g))
+			return -ESHUTDOWN;
 		if (display_drain(display))
 			return -ESHUTDOWN;
 		if (g->epoch == UINT32_MAX)
@@ -661,6 +833,21 @@ int gpu_request(struct gpu_backend *g, struct hgpu_packet *p, __u64 serial)
 	}
 	if (p->op == HGPU_BUFFER_QUERY)
 		return query_buffer(g, p);
+	if (display && p->op == HGPU_DISPLAY_FLIP && p->value) {
+		uint32_t index = (uint32_t)p->value - 1;
+		if (index >= g->buffers->count)
+			return -ESTALE;
+		pthread_mutex_lock(&g->lock);
+		int rc = drain_client(g);
+		pthread_mutex_unlock(&g->lock);
+		if (rc)
+			return rc;
+		for (unsigned i = 0; i < GPU_WORKERS; i++) {
+			struct gpu_worker *w = &g->workers[i];
+			if (w->ring && (w->slots & (1U << index)) && worker_call(g, w, p, 0))
+				return -ESHUTDOWN;
+		}
+	}
 	if (g->trace_scanout && p->op == HGPU_DISPLAY_FLIP) {
 		uint64_t token = p->value;
 		int rc = display_request(display, g->epoch, p);
@@ -682,61 +869,24 @@ int gpu_request(struct gpu_backend *g, struct hgpu_packet *p, __u64 serial)
 		if (g->fd < 0)
 			return -errno;
 		p->session = ++g->serial;
+		p->id = g->features ? HGPU_RING_VERSION : 0;
+		p->flags = g->features;
+		p->value = g->features ? ((uint64_t)g->epoch << 32) | g->serial : 0;
 		return 0;
 	}
 	if (g->fd < 0 || p->session != g->serial)
 		return -ESTALE;
 
-	if (p->op == HGPU_SUBMIT_BATCH)
-		return submit_batch(g, p);
-	g->batch.used = 0;
-	switch (p->op) {
-	case HGPU_CLOSE:
-		close_client(g);
-		return 0;
-	case HGPU_PROPERTY:
-		return get_property(g, p);
-	case HGPU_BUFFER_IMPORT:
-		return import_external(g, p);
-	case HGPU_BUFFER_FLUSH:
-		return flush_external(g, p);
-	case HGPU_ALLOC:
-		return import_bo(g, p, serial);
-	case HGPU_FREE: {
-		struct gpu_buffer *bo = find_bo(g, p->id);
-		if (!bo || !p->id)
-			return -ENOENT;
-		int rc = drop_id(g->fd, bo->id);
-		if (!rc)
-			unmap_bo(g, bo);
-		return rc;
-	}
-	case HGPU_CREATE:
-		return create_context(g, p);
-	case HGPU_DESTROY: {
-		uint32_t *slot = find_ctx(g, p->context);
-		struct hk_destroy req = { .context = p->context };
-		if (!slot || !p->context)
-			return -ENOENT;
-		if (ioctl(g->fd, HK_DESTROY, &req))
-			return -errno;
-		*slot = 0;
-		return 0;
-	}
-	case HGPU_SUBMIT:
-		return p->count > HGPU_MAX_IB ? -EINVAL : submit(g, p, p->ib, p->count);
-	case HGPU_WAIT:
-		return wait_timestamp(g, p->context, p->timestamp, p->value);
-	case HGPU_TIMESTAMP: {
-		struct hk_timestamp t = { .context = p->context, .type = p->value };
-		if (!p->context || !find_ctx(g, p->context) || p->value < 1 || p->value > 3)
+	if (p->op == HGPU_CLOSE)
+		return close_client(g);
+	if (p->op == HGPU_RING_ATTACH) {
+		uint64_t generation = ((uint64_t)g->epoch << 32) | g->serial;
+		if (!g->features || p->size != HGPU_RING_BYTES || p->value != generation)
 			return -EINVAL;
-		if (ioctl(g->fd, HK_TIMESTAMP, &t))
-			return -errno;
-		p->timestamp = t.timestamp;
-		return 0;
+		return gpu_ring_start(&g->ring, g, g->transport, serial, generation, g->features);
 	}
-	default:
-		return -EOPNOTSUPP;
-	}
+	int rc = dispatch_client(g, p, serial);
+	if (rc == -ESHUTDOWN)
+		close_client(g);
+	return rc;
 }

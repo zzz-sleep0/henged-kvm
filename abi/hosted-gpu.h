@@ -50,6 +50,8 @@ enum hgpu_op {
 	 * The last packet returns the single completion timestamp. */
 	HGPU_SUBMIT_BATCH = 18,
 	HGPU_INPUT = 19, /* count events in ib[]: id=type, addr=a, bytes=b */
+	HGPU_RING_ATTACH = 20, /* size = ring bytes, value = OPEN generation */
+	HGPU_RING_KICK = 21, /* register arguments: generation, request head */
 };
 
 struct hgpu_pages {

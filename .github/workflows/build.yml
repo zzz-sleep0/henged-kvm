@@ -149,6 +149,7 @@ jobs:
           cmp ../abi/hosted-abi.h include/linux/hosted-abi.h
           cmp ../abi/hosted-memory.h include/linux/hosted-memory.h
           cmp ../abi/hosted-gpu.h include/linux/hosted-gpu.h
+          cmp ../abi/hosted-gpu-ring.h include/linux/hosted-gpu-ring.h
           cmp ../abi/hosted-drm.h include/uapi/drm/hosted_drm.h
           cmp ../abi/hosted-dmabuf.h include/uapi/linux/hosted-dmabuf.h
           cmp ../abi/kgsl-native.h include/linux/kgsl-native.h
@@ -197,6 +198,7 @@ jobs:
           python3 ../scripts/audit-hosted-image.py arch/arm64/boot/Image System.map
           sha256sum arch/arm64/boot/Image System.map .config \
             include/linux/hosted-abi.h include/linux/hosted-memory.h \
+            include/linux/hosted-gpu.h include/linux/hosted-gpu-ring.h \
             include/uapi/drm/hosted_drm.h include/uapi/linux/hosted-dmabuf.h > SHA256SUMS
           sha256sum -c SHA256SUMS
           echo "=== ccache after build ==="
@@ -214,6 +216,8 @@ jobs:
             linux/.config
             linux/include/linux/hosted-abi.h
             linux/include/linux/hosted-memory.h
+            linux/include/linux/hosted-gpu.h
+            linux/include/linux/hosted-gpu-ring.h
             linux/include/uapi/drm/hosted_drm.h
             linux/include/uapi/linux/hosted-dmabuf.h
             linux/SHA256SUMS

@@ -59,6 +59,9 @@ the guest-side execution-trap and hardware-state layers are integrated into
 | `0045-hosted-gpu-model.patch` | Optional per-open snapshot of the Android GPU model |
 | `0046-kgsl-info.patch` | Read-only KGSL device property probe |
 | `0047-kgsl-native.patch` | [Live KGSL](HOSTED-KGSL.md) operations, Guest-owned buffer pages, mmap and submission |
+| `0048`–`0052` | Guest DMA-BUF, DMA heap, scanout, allocation and vblank |
+| `0053`–`0055` | Batched KGSL submissions, input and allocation limits |
+| `0056-hosted-gpu-ring.patch` | [Shared KGSL ring](HOSTED-KGSL-TRUSTED-PASSTHROUGH.md) negotiation, group publication and completion |
 
 Numbers 0026 and 0035 remain unused after retiring the private block and
 network drivers. Apply all remaining patches in filename order.

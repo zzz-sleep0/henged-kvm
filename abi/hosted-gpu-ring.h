@@ -4,13 +4,41 @@
 #include <linux/types.h>
 #include "hosted-gpu.h"
 
-#define HGPU_RING_VERSION 1U
+/* OPEN replies advertise version in id, features in flags and a unique
+ * (boot epoch, session) pair in value. Zero means synchronous transport.
+ * CLOSE/RESET stop the consumer before either side releases the pages.
+ */
+#define HGPU_RING_VERSION 2U
 #define HGPU_RING_ENTRIES 256U
+#define HGPU_RING_MASK (HGPU_RING_ENTRIES - 1)
+#define HGPU_MAX_SESSIONS 12U
 #define HGPU_RING_FEATURE_BATCH  (1U << 0)
 #define HGPU_RING_FEATURE_ASYNC  (1U << 1)
+#define HGPU_RING_FEATURES (HGPU_RING_FEATURE_BATCH | HGPU_RING_FEATURE_ASYNC)
+
+/* Only operations on the live KGSL client can bypass the main loop.
+ * Allocation needs a checked page list, Android imports need display
+ * ownership checks, and lifecycle operations must join the worker.
+ */
+static inline int hgpu_ring_op(__u32 op)
+{
+	switch (op) {
+	case HGPU_PROPERTY:
+	case HGPU_FREE:
+	case HGPU_CREATE:
+	case HGPU_DESTROY:
+	case HGPU_SUBMIT:
+	case HGPU_SUBMIT_BATCH:
+	case HGPU_WAIT:
+	case HGPU_TIMESTAMP:
+	case HGPU_BUFFER_FLUSH:
+		return 1;
+	default:
+		return 0;
+	}
+}
 
 struct hgpu_ring_entry {
-	__u32 op, flags;
 	__u64 sequence;
 	struct hgpu_packet packet;
 };
@@ -19,15 +47,27 @@ struct hgpu_ring_completion {
 	__u64 sequence;
 	__s32 status;
 	__u32 timestamp;
+	__u32 id, context;
+	__u64 flags, size, value;
 };
 
+/* One producer (Guest client mutex), one consumer (KGSL worker). Both
+ * counters wrap modulo 2^32. Publish a whole batch with release stores
+ * to request_head / completion_head and acquire before reading slots.
+ * sleeping and waiter implement the two sides of the idle handshake.
+ */
 struct hgpu_ring {
-	__u32 version, entries;
-	__u32 features, reserved;
+	__u32 version, entries, features, sleeping;
 	__u32 request_head, request_tail;
 	__u32 completion_head, completion_tail;
 	__u64 generation;
+	__u32 waiter;
+	__s32 error;
+	__u64 kicks; /* Guest groups that needed a KO hostcall */
 	struct hgpu_ring_entry requests[HGPU_RING_ENTRIES];
 	struct hgpu_ring_completion completions[HGPU_RING_ENTRIES];
 };
+
+#define HGPU_RING_BYTES \
+	((sizeof(struct hgpu_ring) + HGPU_PAGE_SIZE - 1) & ~(HGPU_PAGE_SIZE - 1UL))
 #endif

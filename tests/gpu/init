@@ -30,6 +30,12 @@ if [ ! -e /dev/kgsl-3d0 ]; then
 	finish OFF
 fi
 run info --guest || finish FAIL
+case " $(cat /proc/cmdline) " in
+	*" hosted.gpu_bench=1 "*)
+		run info --bench || finish FAIL
+		export HGPU_BENCH=1
+		;;
+esac
 if [ "$(cat /sys/block/vda/ro)" = 0 ] && [ ! -e /rebooted ]; then
 	echo "HGPU reboot with a live KGSL session"
 	touch /rebooted || finish FAIL

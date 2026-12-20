@@ -12,6 +12,7 @@
 #include <linux/slab.h>
 #include <linux/uaccess.h>
 #include "hosted-gpu.h"
+#include "gpu-ring.h"
 #include "io.h"
 #include "virtio.h"
 
@@ -24,6 +25,8 @@ struct hosted_io {
 	struct hosted_bus bus;
 	struct hosted_gpu_info gpu;
 	bool gpu_valid, gpu_enabled, gpu_buffers, gpu_exit, gpu_mapped, gpu_broken;
+	struct hosted_gpu_ring_state rings[HGPU_MAX_SESSIONS];
+	struct hosted_gpu_ring_state *attaching;
 	struct hgpu_packet gpu_msg;
 	u64 gpu_pages;
 	struct hvi_exit access;
@@ -164,7 +167,7 @@ static struct page *gpu_page(const struct hosted_map *map, u64 gpa)
 	return phys_to_page(phys);
 }
 
-/* Only a single mapping of the exact page list, while ALLOC is outstanding.
+/* Only a single mapping of the exact page list during ALLOC or RING_ATTACH.
  * vm_insert_page takes references. No PFN, GPA or general RAM mapping is
  * selected by the userspace offset: it is just this transaction's serial. */
 static int io_mmap(struct file *file, struct vm_area_struct *vma)
@@ -180,7 +183,8 @@ static int io_mmap(struct file *file, struct vm_area_struct *vma)
 		return -EACCES;
 	mutex_lock(&io->lock);
 	if (!io->live || !io->gpu_exit || io->phase != IO_SENT ||
-	    vma->vm_pgoff != io->serial || io->gpu_msg.op != HGPU_ALLOC ||
+	    vma->vm_pgoff != io->serial ||
+	    (io->gpu_msg.op != HGPU_ALLOC && !io->attaching) ||
 	    io->gpu_mapped || vma->vm_end - addr != io->gpu_msg.size)
 		goto done;
 	map = &io->vm->files.ram;
@@ -201,6 +205,13 @@ static int io_mmap(struct file *file, struct vm_area_struct *vma)
 			page = gpu_page(map, READ_ONCE(vec->gpa[i]));
 			if (!page)
 				goto done;
+			/* Use the very page inserted into the worker, never a
+			 * second address supplied alongside the page list.
+			 */
+			if (io->attaching && addr == vma->vm_start &&
+			    hosted_gpu_ring_init(io->attaching, page_address(page),
+						 io->gpu_msg.value))
+				goto done;
 			err = vm_insert_page(vma, addr, page);
 			if (err) {
 				rc = err;
@@ -219,8 +230,52 @@ done:
 	return rc;
 }
 
+/* A zero session selects a free slot. A kick or notification additionally
+ * needs the complete boot generation, so stale traffic cannot wake a peer.
+ */
+static struct hosted_gpu_ring_state *gpu_slot(struct hosted_io *io, u32 session)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(io->rings); i++) {
+		if ((u32)io->rings[i].generation == session)
+			return &io->rings[i];
+	}
+	return NULL;
+}
+
+static void gpu_reset_rings(struct hosted_io *io)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(io->rings); i++)
+		hosted_gpu_ring_reset(&io->rings[i]);
+}
+
+static long gpu_kick(struct hosted_io *io, u64 generation, u64 head)
+{
+	struct hosted_gpu_ring_state *state;
+	long rc = -ESTALE;
+
+	mutex_lock(&io->lock);
+	state = gpu_slot(io, (u32)generation);
+	if (io->gpu_broken)
+		rc = -ESHUTDOWN;
+	else if (io->gpu_exit && io->gpu_msg.op == HGPU_CLOSE &&
+		 io->gpu_msg.session == (u32)generation)
+		rc = -ESTALE;
+	else if (io->live && generation && state && state->generation == generation &&
+		 head <= U32_MAX)
+		rc = hosted_gpu_ring_kick(state, &io->lock, head);
+	if (rc == -ESHUTDOWN)
+		io->gpu_broken = true;
+	mutex_unlock(&io->lock);
+	return rc;
+}
+
 long hosted_io_gpu(struct hosted_io *io, u64 op, u64 gpa, u64 pages)
 {
+	struct hosted_gpu_ring_state *state = NULL;
 	struct page *page;
 	long rc = -EINVAL;
 
@@ -228,8 +283,10 @@ long hosted_io_gpu(struct hosted_io *io, u64 op, u64 gpa, u64 pages)
 		return -ENODEV;
 	if (op == HGPU_PROBE)
 		return !gpa && !pages ? HGPU_VERSION : -EINVAL;
-	if (op == HGPU_RESET || op > HGPU_INPUT || irqs_disabled() || in_atomic())
+	if (op == HGPU_RESET || op > HGPU_RING_KICK || irqs_disabled() || in_atomic())
 		return -EINVAL;
+	if (op == HGPU_RING_KICK)
+		return gpu_kick(io, gpa, pages);
 	if (op >= HGPU_BUFFER_QUERY && op <= HGPU_DISPLAY_STATUS && !io->gpu_buffers)
 		return -ENODEV;
 	mutex_lock(&exit_lock);
@@ -240,17 +297,45 @@ long hosted_io_gpu(struct hosted_io *io, u64 op, u64 gpa, u64 pages)
 	memcpy(&io->gpu_msg, page_address(page), sizeof(io->gpu_msg));
 	if (io->gpu_msg.op != op || io->gpu_msg.reserved || io->gpu_msg.status)
 		goto out;
-	if (op == HGPU_ALLOC) {
+	if (op == HGPU_ALLOC || op == HGPU_RING_ATTACH) {
 		if (!pages || !io->gpu_msg.size || io->gpu_msg.size > HGPU_MAX_BO ||
 		    !IS_ALIGNED(io->gpu_msg.size, PAGE_SIZE))
 			goto out;
 	} else if (pages) {
 		goto out;
 	}
+	if (op == HGPU_RING_ATTACH) {
+		if (!io->gpu_msg.session || (u32)io->gpu_msg.value != io->gpu_msg.session ||
+		    io->gpu_msg.size != HGPU_RING_BYTES || gpu_slot(io, io->gpu_msg.session))
+			goto out;
+		state = gpu_slot(io, 0);
+		if (!state)
+			goto out;
+		io->attaching = state;
+	} else if (op == HGPU_CLOSE && io->gpu_msg.session) {
+		state = gpu_slot(io, io->gpu_msg.session);
+		if (state && state->waiting)
+			goto out;
+	}
 	io->gpu_pages = pages;
 	io->gpu_mapped = false;
 	io->slot = 0;
 	rc = exchange_exit(io, true);
+	if (io->attaching) {
+		if (rc)
+			hosted_gpu_ring_reset(state);
+		else
+			state->generation = io->gpu_msg.value;
+		io->attaching = NULL;
+	} else if (state) {
+		/* A failed close cannot authorize reuse of the shared pages. */
+		if (rc) {
+			io->gpu_broken = true;
+			rc = -ESHUTDOWN;
+		} else {
+			hosted_gpu_ring_reset(state);
+		}
+	}
 	/* KMS has already swapped state. It cannot return an ordinary errno
 	 * and let userspace reuse a frame which Android may still own. */
 	if (rc && (op == HGPU_DISPLAY_FLIP || op == HGPU_DISPLAY_STATUS)) {
@@ -276,6 +361,7 @@ int hosted_io_reset(struct hosted_io *io)
 		io->gpu_msg = (struct hgpu_packet){ .op = HGPU_RESET };
 		io->slot = 0;
 		rc = exchange_exit(io, true);
+		gpu_reset_rings(io);
 	}
 	kfifo_reset(&io->rx);
 	atomic_set(&io->rx_kick, 0);
@@ -291,6 +377,7 @@ void hosted_io_end(struct hosted_io *io)
 {
 	mutex_lock(&io->lock);
 	io->live = false;
+	gpu_reset_rings(io);
 	if (!io->opened)
 		hvi_release(&io->bus);
 	if (io->dropped)
@@ -447,6 +534,19 @@ static ssize_t io_write(struct file *file, const char __user *buf, size_t count,
 			rc = hvi_attach(&io->bus, h.slot, h.id) ?: count;
 	} else if (!io->live) {
 		rc = -EPIPE;
+	} else if (h.type == HIO_GPU_RING_BIND) {
+		if (!io->attaching || !io->gpu_exit || io->phase != IO_SENT ||
+		    !io->gpu_mapped || h.len || h.id != io->serial)
+			rc = -ESTALE;
+		else
+			rc = hosted_gpu_ring_bind(io->attaching, h.slot) ?: count;
+	} else if (h.type == HIO_GPU_RING_DONE) {
+		struct hosted_gpu_ring_state *state = gpu_slot(io, (u32)h.id);
+
+		if (h.len || h.slot || !h.id || !state || state->generation != h.id)
+			rc = -ESTALE;
+		else
+			wake_up(&state->wait);
 	} else if (h.type == HIO_GPU_REPLY) {
 		struct hgpu_packet *reply = payload;
 
@@ -454,8 +554,11 @@ static ssize_t io_write(struct file *file, const char __user *buf, size_t count,
 			rc = -ESTALE;
 		else if (h.len != sizeof(*reply) || reply->op != io->gpu_msg.op ||
 			 reply->status > 0 || reply->status < -MAX_ERRNO ||
-			 (reply->op == HGPU_ALLOC && !reply->status &&
-			  (!io->gpu_mapped || reply->size != io->gpu_msg.size)))
+			 ((reply->op == HGPU_ALLOC || io->attaching) && !reply->status &&
+			  (!io->gpu_mapped || reply->size != io->gpu_msg.size)) ||
+			 (io->attaching && !reply->status &&
+			  (!io->attaching->kick || reply->value != io->gpu_msg.value ||
+			   reply->session != io->gpu_msg.session)))
 			rc = -EINVAL;
 		else {
 			io->gpu_msg = *reply;
@@ -611,6 +714,10 @@ struct device *hosted_device(void)
 
 int hosted_io_register(struct hosted_vm *vm)
 {
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(backend.rings); i++)
+		init_waitqueue_head(&backend.rings[i].wait);
 	backend.vm = vm;
 	mutex_init(&backend.lock);
 	init_waitqueue_head(&backend.poll);
