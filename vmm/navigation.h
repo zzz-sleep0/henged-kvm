@@ -3,7 +3,8 @@ static void reset_password(struct menu *m);
 
 static void takeover(struct menu *m, const struct view *v, const struct profile *live)
 {
-	const char *actions[] = {"登录接管", "强制关机", "导入为可信客体", "取消"};
+	const char *actions[] = {v->owner ? "登录接管" : "登录不可用 · 串口未共享",
+				 "强制关机", "导入为可信客体", "取消"};
 	int pos = 0;
 	title("接管未知虚拟机");
 	heading_line(v->owner ? "仅连接已有会话，不会重新启动。" : "外部实例，未找到本地串口。");
@@ -31,8 +32,13 @@ static void takeover(struct menu *m, const struct view *v, const struct profile 
 	if (action == 1) {
 		if (v->owner)
 			serial(m, v);
-		else
-			notice = "外部 VMM 未共享串口，请从原终端连接。";
+		else {
+			title("无法连接串口");
+			heading_line("该实例没有提供本地串口。");
+			heading_line("请在原终端操作。下次从菜单启动即可接管。");
+			const char *ok[] = {"返回首页"};
+			choose_panel(ok, 1, &pos, true);
+		}
 	} else if (action == 2) {
 		notice = invoke(m, v, "stop", NULL) ? "关机请求失败。" : "已提交关机请求。";
 	} else if (runtime_import(v->owner, name, live)) {

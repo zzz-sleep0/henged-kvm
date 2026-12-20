@@ -223,7 +223,7 @@ with tempfile.TemporaryDirectory() as t:
     print('PASS interactive PTY, console return, log view, ownership, confirmation and stale controls')
 
     Path('status').write_text(idle)
-    output = script('3\n1\n1\n3\n3\n768\n3\n2\n0\n3\n2\n0,0\n3\n1\n9\n3\n3\n159\n3\n3\n2049\n0\n')
+    output = script('3\n1\n1\n3\n3\n768\n3\n2\n0\n3\n2\n0,0\n3\n1\n9\n3\n3\n159\n3\n3\n4097\n0\n')
     assert '下次  1 vCPU  ·  768 MiB' in output and '不重复' in output
     assert output.count('超出范围') == 3 and '下次  1 vCPU  ·  768 MiB' in output.rsplit('Hosted Linux', 1)[1]
     if Path('/sys/devices/system/cpu/cpu1').exists():

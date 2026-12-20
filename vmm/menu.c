@@ -425,7 +425,7 @@ static void settings(struct menu *m)
 			return;
 		}
 	} else if (n == 1 || n == 3) {
-		const char *prompt = n == 1 ? "vCPU 数量 (1–8) › " : "内存 (160–2048 MiB) › ";
+		const char *prompt = n == 1 ? "vCPU 数量 (1–8) › " : "内存 (160–4096 MiB) › ";
 		if (!line(prompt, buf, sizeof(buf)) || !*buf) return;
 		unsigned long val = strtoul(buf, NULL, 10);
 		if (buf[strspn(buf, "0123456789")] ||

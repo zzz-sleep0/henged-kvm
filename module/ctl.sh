@@ -92,7 +92,7 @@ case "${1:-}" in
     [ "$#" = 6 ] || fail "参数数量不符"
     case "$2" in [1-8]) ;; *) fail "CPU 数量应为 1–8" ;; esac
     case "$3" in ''|*[!0-9]*) fail "内存格式错误" ;; esac
-    [ "$3" -ge 160 ] && [ "$3" -le 2048 ] || fail "内存范围 160–2048 MiB"
+    [ "$3" -ge 160 ] && [ "$3" -le 4096 ] || fail "内存范围 160–4096 MiB"
     case "$4" in *[!0-9,]*) fail "绑核格式错误" ;; esac
     case "$5" in *[!0-9.]*) fail "DNS 格式错误" ;; esac
     case "$6" in ext4|squashfs) ;; *) fail "磁盘类型错误" ;; esac

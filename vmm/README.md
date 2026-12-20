@@ -70,7 +70,7 @@ reset 异步接受，在同一 VMM 内重新加载内存。stop 终止 Guest 并
 
 加载配套 KO 后可直接执行 `./hosted run --firmware input --disk ../rootfs.squashfs --cpus 3 --pin 6,2,4`。标准输入输出连接 hvc0。用 `./hosted --help` 查看命令。默认 512 MiB、8 核、只读盘、无网卡。
 
-`./hosted start` 同样接受 `--memory MiB`、`--cpus N` 和 `--pin LIST`。只指定列表时按列表长度启动，只指定核数时从宿主 CPU 0 顺序分配。列表按 vCPU 编号排列，要求宿主核在线且互不重复。客体通过 maxcpus 限制启动核数，设备树仍描述八个可能的 CPU。运行中不支持改绑或热插拔。
+`./hosted start` 同样接受 `--memory MiB`、`--cpus N` 和 `--pin LIST`。内存范围为 160–4096 MiB。Guest RAM 索引按 4 GiB 上限构建，实际可用容量仍受宿主页分配、Android 内存压力和设备策略影响。只指定列表时按列表长度启动，只指定核数时从宿主 CPU 0 顺序分配。列表按 vCPU 编号排列，要求宿主核在线且互不重复。客体通过 maxcpus 限制启动核数，设备树仍描述八个可能的 CPU。运行中不支持改绑或热插拔。
 
 ## 运行边界
 
