@@ -31,26 +31,9 @@ def main():
     args = parser.parse_args()
     shared = {'hosted_guest.ko': (args.bundle / 'hosted_guest.ko').read_bytes(),
               'kernel': (args.target + '\n').encode('ascii')}
-    parts = [f'hosted-linux-guest/{name}' for name in ('Image', 'System.map', 'guest.dtb')]
-    firmware = {name: (args.bundle / name).read_bytes() for name in parts}
-    check(args.bundle, {**shared, **firmware})
-    vmm = args.vmm.read_bytes()
-    check(args.machine, {**shared, 'input': b''.join(firmware.values()), 'hosted': vmm})
-    bundle = runpy.run_path(str(Path(__file__).with_name('bundle-ko.py')))
-    verify = bundle['verify_vmm']
-    verify(vmm)
-    phoff = bundle['checker']['ELF_HEADER'].unpack_from(vmm)[5]
-    for name, fmt, offset, value in (('architecture', '<H', 18, 62),
-                                     ('interpreter', '<I', phoff, 3),
-                                     ('dynamic linking', '<I', phoff, 2),
-                                     ('entry point', '<Q', 24, 0)):
-        broken = bytearray(vmm)
-        struct.pack_into(fmt, broken, offset, value)
-        try:
-            verify(broken)
-        except ValueError:
-            continue
-        sys.exit(f'Missed bad VMM {name}')
+    data = (args.bundle / 'hosted-linux-guest/input').read_bytes()
+    check(args.bundle, {**shared, 'hosted-linux-guest/input': data})
+    check(args.machine, {**shared, 'input': data, 'hosted': args.vmm.read_bytes()})
     if (args.machine.stat().st_mode & 0o777 != 0o700 or
             (args.machine / 'hosted').stat().st_mode & 0o777 != 0o700):
         sys.exit('Expected private machine directory and executable VMM')

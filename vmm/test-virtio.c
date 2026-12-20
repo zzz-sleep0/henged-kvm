@@ -173,7 +173,6 @@ static void check_ranges(void)
 	puts("PASS split DISCARD and WRITE_ZEROES, range bounds, flags, sync and sparse fallback");
 }
 
-#ifdef HOSTED_SLIRP
 static void check_arp(struct vio_bus *bus, int fd)
 {
 	static const unsigned char arp[60] = {
@@ -215,7 +214,6 @@ static void check_arp(struct vio_bus *bus, int fd)
 	net_close(bus->net);
 	puts("PASS virtio-net split TX through libslirp into split RX");
 }
-#endif
 
 int main(void)
 {
@@ -334,8 +332,6 @@ int main(void)
 	assert(!memcmp(ram + 24576, "0123456789abcdef", 16));
 	assert(ring->done[0].len == 28);
 	assert(vio_receive(&bus, "0123456789abcdef", 16) < 0);
-#ifdef HOSTED_SLIRP
 	check_arp(&bus, pair[1]);
-#endif
 	puts("PASS split rings, bounds, cycles, reset, index wrap, partial sector, RO/RW disks, write-through, FLUSH errors and network RX");
 }

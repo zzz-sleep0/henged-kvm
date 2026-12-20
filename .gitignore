@@ -9,6 +9,7 @@
 /loader/ko-hosted/Module.symvers
 /loader/ko-hosted/modules.order
 /loader/ko-hosted/guest-files.h
+/loader/ko-hosted/input
 /loader/ko-hosted/guest.dtb
 
 /bundle/
@@ -16,3 +17,4 @@
 /loader/ko-hosted/kallrecon/.*.cmd
 
 /vmm/hosted
+/vmm/.build/

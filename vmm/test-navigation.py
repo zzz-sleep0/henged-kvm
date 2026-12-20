@@ -53,15 +53,14 @@ with tempfile.TemporaryDirectory() as d:
     step(b'\x03', '保存配置更改')
     step(b'\x1b[C\r', '退出 Hosted')
     assert '768' in (root / 'vms/demo/config').read_text()
-    vdrm = os.environ.get('TEST_VDRM') == '1'
     # A GPU-only edit must trigger the same save/discard flow. Cursor on
-    # memory persists, wrap from the top to avoid assuming a SLIRP build.
+    # memory persists, wrap from the top to the GPU setting.
     cfg = root / 'vms/demo/config'
     old_profile = cfg.read_text()
     assert old_profile.startswith('hosted-v1 ')
     step(enter, '硬件与启动')
     step(down * 2 + enter, '启用 GPU 加速')
-    step(b'\x1b[A' * (3 + vdrm) + enter, '允许可信客体')
+    step(b'\x1b[A' * 4 + enter, '允许可信客体')
     step(enter, '启用 GPU 加速')  # default cancel
     step(enter, '允许可信客体')
     step(b'\x1b[D\r', '关闭 GPU 加速')
@@ -71,17 +70,16 @@ with tempfile.TemporaryDirectory() as d:
     step(esc, '退出 Hosted')
     step(enter, '使用宿主 GPU')
     step(down * 2 + enter, '关闭 GPU 加速')
-    if vdrm:
-        step(down + enter, '启用 VDRM 显示、输入')
-        step(b'\x1b[D\r', '关闭 VDRM 显示与输入')
-        step(esc, '保存配置更改')
-        step(enter, '硬件与启动')
-        assert cfg.read_text().startswith('hosted-v3 768 1 kgsl vdrm\n')
-        step(esc, '退出 Hosted')
-        step(enter, '显示  VDRM')
-        step(down * 2 + enter, '关闭 VDRM 显示与输入')
-        step(b'\x1b[A', '关闭 GPU 加速')
-        print('PASS VDRM save and reload')
+    step(down + enter, '启用 VDRM 显示、输入')
+    step(b'\x1b[D\r', '关闭 VDRM 显示与输入')
+    step(esc, '保存配置更改')
+    step(enter, '硬件与启动')
+    assert cfg.read_text().startswith('hosted-v3 768 1 kgsl vdrm\n')
+    step(esc, '退出 Hosted')
+    step(enter, '显示  VDRM')
+    step(down * 2 + enter, '关闭 VDRM 显示与输入')
+    step(b'\x1b[A', '关闭 GPU 加速')
+    print('PASS VDRM save and reload')
     step(enter, '启用 GPU 加速')
     step(esc, '保存配置更改')
     step(enter, '硬件与启动')

@@ -809,9 +809,9 @@ static int dispatch_client(struct gpu_backend *g, struct hgpu_packet *p, uint64_
 	return rc;
 }
 
-int gpu_ring_dispatch(struct gpu_backend *g, struct hgpu_packet *p)
+int gpu_ring_dispatch(struct gpu_backend *g, struct hgpu_packet *p, uint64_t serial)
 {
-	return dispatch_client(g, p, 0);
+	return dispatch_client(g, p, serial);
 }
 
 int gpu_request(struct gpu_backend *g, struct hgpu_packet *p, __u64 serial)

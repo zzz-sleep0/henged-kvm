@@ -8,7 +8,6 @@ checks=${2:?expected new verification directory}
 root=$(cd "$(dirname "$0")"/.. && pwd)
 src=$(realpath "$KDIR/source")
 mod="$src/scripts/mod"
-test -s "$root/loader/ko-hosted/guest-files.h"
 test -s "$src/android/abi_gki_aarch64.stg"
 test -s "$KDIR/Module.symvers"
 if [[ "$(basename "$KDIR")" != "$target" ]]; then

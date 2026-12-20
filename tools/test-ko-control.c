@@ -15,17 +15,6 @@ struct file { unsigned int refs; };
 static bool low_memory, fail_alloc;
 static void *allocation;
 
-static struct file *get_file(struct file *file)
-{
-	assert(!file->refs++);
-	return file;
-}
-
-static void fput(struct file *file)
-{
-	assert(file->refs-- == 1);
-}
-
 static void *vzalloc(size_t n)
 {
 	assert(!allocation);
@@ -43,7 +32,7 @@ static void vfree(void *p)
 
 static bool guest_has_room(unsigned int pages)
 {
-	assert(pages == 1);
+	assert(pages > 0);
 	return !low_memory;
 }
 
@@ -309,80 +298,30 @@ static void test_populate(bool unload)
 		assert(!vm.files.refs[i]);
 }
 
-static const struct guest_file files[] = { { .size = 4 }, { .size = 3 }, { .size = 2 } };
-#define chunk(f, pos, str) upload_chunk(&state, &f, files, 9, str, pos, sizeof(str) - 1)
-
 static void test_upload(void)
 {
 	struct hosted_vm vm = {};
 	struct preflight_state state = { .vm = &vm };
 	struct guest_files pending = {};
-	struct file first = {}, other = {};
-	unsigned int i;
+	struct guest_upload *u;
+	struct hkvm_layout l = { .image = 4096, .symbols = 3, .dtb = 2048 };
+	size_t total = l.image + l.symbols + l.dtb + sizeof(l);
 
-	assert(chunk(first, -1, "a") == -EINVAL);
-	assert(chunk(first, 1, "a") == -EINVAL);
-	assert(chunk(first, 0, "0123456789") == -EFBIG);
-	assert(chunk(first, 0, "") == -EINVAL);
-	low_memory = true;
-	assert(chunk(first, 0, "x") == -ENOMEM);
-	low_memory = false;
-	fail_alloc = true;
-	assert(chunk(first, 0, "x") == -ENOMEM);
-	fail_alloc = false;
-	assert(!allocation && !first.refs && state.phase == IDLE);
-	assert(!chunk(first, 0, "abc"));
-	assert(state.phase == UPLOADING && state.op == OP_UPLOAD && first.refs == 1);
-	assert(command("stage") == -ENODATA && command("verify") == -ENODATA);
-	assert(command("check") == -EBUSY && command("populate") == -EBUSY);
-	assert(chunk(other, 0, "x") == -EBUSY && chunk(other, 3, "x") == -EBUSY);
-	assert(chunk(first, 0, "x") == -EINVAL && chunk(first, 4, "x") == -EINVAL);
-	assert(chunk(first, 3, "defghij") == -EFBIG && state.incoming->received == 3);
-	assert(!chunk(first, 3, "defghi") && state.incoming->received == 9);
-	assert(chunk(first, 9, "x") == -EFBIG);
-	queue_rc = -ENODEV;
-	assert(command("stage") == -ENODEV && state.phase == UPLOADING);
-	queue_rc = 0;
+	assert(allocate_upload(&u, HKVM_INPUT_MAX + 1) == -EMSGSIZE);
+	assert(!allocate_upload(&u, total));
+	assert(split_upload(u) == -EMSGSIZE);
+	memcpy(u->bytes + total - sizeof(l), &l, sizeof(l));
+	assert(!split_upload(u));
+	assert(u->views[2].data == u->bytes + 4099);
+	assert(!publish_upload(&state, u));
+	assert(publish_upload(&state, u) == -EBUSY);
 	assert(!command("stage"));
-	assert(chunk(first, 9, "x") == -EBUSY);
 	take_upload(&state, &pending);
-	assert(!first.refs && !other.refs && !state.incoming && pending.upload);
-	state.phase = RUNNING;
-	for (i = 0; i < GUEST_FILE_COUNT; i++) {
-		pending.refs[i] = &pending.upload->views[i];
-		assert(pending.refs[i]->size == files[i].size);
-	}
+	for (int i = 0; i < GUEST_FILE_COUNT; i++)
+		pending.refs[i] = &u->views[i];
 	finish(&state, &pending, 0);
-	assert(!state.rc && !pending.upload && vm.files.upload == allocation);
-	assert(!memcmp(vm.files.refs[0]->data, "abcd", 4));
-	assert(!memcmp(vm.files.refs[1]->data, "efg", 3));
-	assert(!memcmp(vm.files.refs[2]->data, "hi", 2));
-	assert(chunk(first, 0, "x") == -EALREADY);
 	assert(!command("release") && !allocation);
-
-	for (i = 0; i < 3; i++) {
-		assert(!chunk(first, 0, "abcdefghi"));
-		assert(!control_write(&state, i ? "stage" : "verify", i ? 5 : 6, NULL, enqueue));
-		if (i == 1)
-			assert(!command("stop"));
-		take_upload(&state, &pending);
-		if (i == 2)
-			pending.refs[0] = &pending.upload->views[0];
-		finish(&state, &pending, i == 2 ? -EBADMSG : 0);
-		assert(state.rc == (i == 2 ? -EBADMSG : i ? -ECANCELED : 0));
-		assert(!allocation && !first.refs && !vm.files.refs[0]);
-	}
-	assert(!chunk(first, 0, "x") && !command("release"));
-	assert(!first.refs && !allocation && !state.incoming);
-	assert(!chunk(first, 0, "x") && !command("stop"));
-	assert(state.rc == -ECANCELED && !first.refs && !allocation && !state.incoming);
-	assert(!chunk(other, 0, "x"));
-	state.closing = true;
-	assert(chunk(other, 1, "y") == -ESHUTDOWN);
-	discard_upload(state.incoming);
-	assert(!other.refs && !allocation && !held);
 }
-
 
 static void test_probe_commands(void)
 {

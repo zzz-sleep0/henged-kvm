@@ -54,6 +54,9 @@ ctl load
 ctl enable
 ctl unload
 echo upgrade >>machine/input
+ctl boot
+ctl unload
+echo upgrade >>machine/hosted_guest.ko
 (cd machine && sha256sum hosted input hosted_guest.ko kernel >SHA256SUMS)
 reject boot
 test ! -d "$tmp/ko"

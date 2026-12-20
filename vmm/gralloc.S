@@ -11,7 +11,7 @@
 \name\()_size:
 .quad 1b - \name
 .endm
-asset hk_gralloc, HOSTED_GRALLOC
-asset hk_broker, HOSTED_BROKER
-asset hk_broker_dex, HOSTED_BROKER_DEX
+asset hk_gralloc, ".build/android/gralloc"
+asset hk_broker, ".build/android/libhosted_broker.so"
+asset hk_broker_dex, ".build/android/broker.dex"
 .section .note.GNU-stack,"",%progbits

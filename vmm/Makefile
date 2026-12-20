@@ -1,56 +1,63 @@
 # SPDX-License-Identifier: GPL-2.0-only
 CFLAGS ?= -O2
 LDLIBS += -lcrypt -lext2fs -lcom_err -Wl,--gc-sections -larchive -lsquashfs -lacl -lattr -llzma -llz4 -lzstd -lbz2 -lz -pthread
-ifeq ($(SLIRP),1)
-CFLAGS += -DHOSTED_SLIRP
-LDLIBS += -lslirp -lglib-2.0 -lpcre2-8 -pthread -lm
-endif
-# A single compile step depends on the requested link mode and SLIRP setting.
-.PHONY: all check hosted
+LDFLAGS ?= -static
+LDLIBS += -lslirp -lglib-2.0 -lpcre2-8 -lm
+WARN = -std=gnu11 -Wall -Wextra -Werror
+MANAGER = image.c profile.c account.c rootfs.c hosted.c menu.c lifecycle.c console.c machine.c gpu.c gpu-ring.c display.c buffer.c net.c virtio.c pool.c
+OBJECTS = $(MANAGER:%.c=.build/%.o) .build/gralloc.o
+ASSETS = .build/android/gralloc .build/android/broker.dex .build/android/libhosted_broker.so
+
+.PHONY: all check clean FORCE
 all: hosted
 
-ifneq ($(GRALLOC),)
-POOL_FLAGS = -DHOSTED_GRALLOC='"$(abspath $(GRALLOC))"'
-POOL_FLAGS += -DHOSTED_BROKER='"$(abspath $(dir $(GRALLOC)))/libhosted_broker.so"'
-POOL_FLAGS += -DHOSTED_BROKER_DEX='"$(abspath $(dir $(GRALLOC)))/broker.dex"'
-ifeq ($(SCANOUT_TEST),1)
-POOL_FLAGS += -DHOSTED_SCANOUT_TEST
-endif
-POOL_SRC = pool.c gralloc.S
-endif
-MANAGER = image.c profile.c account.c rootfs.c hosted.c menu.c lifecycle.c console.c machine.c gpu.c gpu-ring.c display.c buffer.c net.c virtio.c
-hosted: $(MANAGER) import.h navigation.h terminal.h profile.h image.h manager.h lifecycle.h machine.h gpu.h gpu-ring.h ../abi/hosted-gpu-ring.h display.h ../abi/hosted-display.h buffer.h ../abi/hosted-dmabuf.h ../abi/hosted-gpu.h ../abi/kgsl-native.h ../abi/kgsl-info.h net.h virtio.h ../abi/hosted-virtio.h ../abi/hosted-io.h ../abi/hosted-uapi.h
-	$(CC) $(CFLAGS) -std=gnu11 -Wall -Wextra -Werror $(POOL_FLAGS) $(MANAGER) $(POOL_SRC) $(LDFLAGS) $(LDLIBS) -o $@ -lcrypto
+# One executable. Android objects are private link inputs. Changing a menu
+# or device option does not require an SDK rebuild.
+$(ASSETS) &: android/gralloc.c android/Broker.java android/broker.c android/surface.c android/surface.h android/build.sh ../abi/hosted-display.h ../abi/hosted-pool.h
+	android/build.sh "$(CURDIR)/.build/android" embedded
+
+.build/flags: FORCE
+	@mkdir -p .build
+	@printf '%s\n' '$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) $(LDFLAGS) $(LDLIBS)' | cmp -s - $@ || \
+		printf '%s\n' '$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) $(LDFLAGS) $(LDLIBS)' >$@
+
+.build/gralloc.o: gralloc.S $(ASSETS) .build/flags
+	$(CC) $(CPPFLAGS) -c $< -o $@
+
+.build/%.o: %.c .build/flags
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) -MMD -MP -c $< -o $@
+
+-include $(OBJECTS:.o=.d)
+hosted: $(OBJECTS)
+	$(CC) $(CFLAGS) $(OBJECTS) $(LDFLAGS) $(LDLIBS) -o $@ -lcrypto
+
+clean:
+	rm -rf .build hosted
 
 check: hosted
 	@set -e; t=$$(mktemp); trap 'rm -f "$$t"' EXIT; \
-		$(CC) $(CFLAGS) -std=gnu11 -Wall -Wextra -Werror test-display.c display.c -Wl,--wrap=ioctl $(LDFLAGS) -o "$$t"; \
+		$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) test-display.c display.c -Wl,--wrap=ioctl $(LDFLAGS) -lz -o "$$t"; \
 		"$$t"
 	@set -e; t=$$(mktemp); trap 'rm -f "$$t"' EXIT; \
-		$(CC) $(CFLAGS) -std=gnu11 -Wall -Wextra -Werror test-buffer.c buffer.c -Wl,--wrap=fstatfs,--wrap=ioctl $(LDFLAGS) -o "$$t"; \
+		$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) test-buffer.c buffer.c -Wl,--wrap=fstatfs,--wrap=ioctl $(LDFLAGS) -lz -o "$$t"; \
 		"$$t"
 	@set -e; t=$$(mktemp); trap 'rm -f "$$t"' EXIT; \
-		$(CC) $(CFLAGS) -std=gnu11 -Wall -Wextra -Werror test-gpu.c gpu-ring.c display.c -pthread $(LDFLAGS) -o "$$t"; \
+		$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) test-gpu.c gpu-ring.c display.c -pthread $(LDFLAGS) -lz -o "$$t"; \
 		"$$t"
 	@set -e; t=$$(mktemp); trap 'rm -f "$$t"' EXIT; \
-		$(CC) $(CFLAGS) -std=gnu11 -Wall -Wextra -Werror -DHOSTED_GRALLOC test-gpu.c gpu-ring.c display.c -pthread $(LDFLAGS) -o "$$t"; \
+		$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) test-virtio.c net.c -Wl,--wrap=ioctl,--wrap=fdatasync,--wrap=fallocate $(LDFLAGS) $(LDLIBS) -o "$$t"; \
 		"$$t"
 	@set -e; t=$$(mktemp); trap 'rm -f "$$t"' EXIT; \
-		$(CC) $(CFLAGS) -std=gnu11 -Wall -Wextra -Werror test-virtio.c net.c -Wl,--wrap=ioctl,--wrap=fdatasync,--wrap=fallocate $(LDFLAGS) $(LDLIBS) -o "$$t"; \
-		"$$t"
-	@set -e; t=$$(mktemp); trap 'rm -f "$$t"' EXIT; \
-		$(CC) $(CFLAGS) -std=gnu11 -Wall -Wextra -Werror $(MANAGER) test-ioctl.c -Wl,--wrap=ioctl,--wrap=uname $(LDFLAGS) $(LDLIBS) -o "$$t" -lcrypto; \
+		$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) $(OBJECTS) test-ioctl.c -Wl,--wrap=ioctl,--wrap=uname $(LDFLAGS) $(LDLIBS) -o "$$t" -lcrypto; \
 		python3 test-manager.py "$$t"; \
-		python3 test-menu.py "$$t" "$(SLIRP)"
+		python3 test-menu.py "$$t"
 	python3 test-console.py ./hosted
 	python3 test-account.py
-	TEST_VDRM=$(if $(GRALLOC),1,0) python3 test-navigation.py
+	python3 test-navigation.py
 	@set -e; t=$$(mktemp); trap 'rm -f "$$t"' EXIT; \
-		$(CC) $(CFLAGS) -std=gnu11 -Wall -Wextra -Werror test-machine.c image.c profile.c account.c rootfs.c machine.c gpu.c gpu-ring.c display.c buffer.c net.c virtio.c $(LDFLAGS) $(LDLIBS) -o "$$t"; \
+		$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) test-machine.c $(filter-out .build/hosted.o .build/menu.o .build/lifecycle.o .build/console.o .build/gralloc.o .build/pool.o,$(OBJECTS)) $(LDFLAGS) $(LDLIBS) -o "$$t"; \
 		python3 test-image.py "$$t"; \
 		"$$t"
-ifeq ($(SLIRP),1)
 	@set -e; t=$$(mktemp); trap 'rm -f "$$t"' EXIT; \
-		$(CC) $(CFLAGS) -std=gnu11 -Wall -Wextra -Werror test-net.c net.c $(LDFLAGS) $(LDLIBS) -o "$$t"; \
+		$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) test-net.c net.c $(LDFLAGS) $(LDLIBS) -o "$$t"; \
 		"$$t"
-endif

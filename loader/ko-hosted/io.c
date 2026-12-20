@@ -9,6 +9,7 @@
 #include <linux/miscdevice.h>
 #include <linux/module.h>
 #include <linux/poll.h>
+#include <linux/sched.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
 #include "hosted-gpu.h"
@@ -35,7 +36,7 @@ struct hosted_io {
 	bool opened, started, live;
 	atomic_t rx_kick;
 	enum io_phase phase;
-	u64 serial, dropped;
+	u64 serial, next_serial, dropped;
 	DECLARE_KFIFO(tx, u8, 65536);
 	DECLARE_KFIFO(rx, u8, 4096);
 };
@@ -134,8 +135,10 @@ static long exchange_exit(struct hosted_io *io, bool gpu)
 
 	if (gpu && io->gpu_broken)
 		return -ESHUTDOWN;
+	if (io->next_serial >= S64_MAX / PAGE_SIZE)
+		return -ESHUTDOWN;
 	io->gpu_exit = gpu;
-	io->serial++;
+	io->serial = ++io->next_serial;
 	WRITE_ONCE(io->phase, IO_READY);
 	mutex_unlock(&io->lock);
 	wake_up(&io->poll);
@@ -173,8 +176,11 @@ static struct page *gpu_page(const struct hosted_map *map, u64 gpa)
 static int io_mmap(struct file *file, struct vm_area_struct *vma)
 {
 	struct hosted_io *io = file->private_data;
+	struct hosted_gpu_ring_state *attaching = NULL;
 	const struct hosted_map *map;
 	unsigned long addr = vma->vm_start;
+	unsigned long bytes = vma->vm_end - addr;
+	bool *mapped;
 	u64 list;
 	int rc = -EINVAL;
 
@@ -182,13 +188,25 @@ static int io_mmap(struct file *file, struct vm_area_struct *vma)
 	    !(vma->vm_flags & VM_WRITE) || (vma->vm_flags & VM_EXEC))
 		return -EACCES;
 	mutex_lock(&io->lock);
-	if (!io->live || !io->gpu_exit || io->phase != IO_SENT ||
-	    vma->vm_pgoff != io->serial ||
-	    (io->gpu_msg.op != HGPU_ALLOC && !io->attaching) ||
-	    io->gpu_mapped || vma->vm_end - addr != io->gpu_msg.size)
+	if (!io->live || !vma->vm_pgoff || io->gpu_broken)
 		goto done;
+	if (io->gpu_exit && io->phase == IO_SENT && vma->vm_pgoff == io->serial) {
+		attaching = io->attaching;
+		if ((io->gpu_msg.op != HGPU_ALLOC && !attaching) ||
+		    io->gpu_mapped || bytes != io->gpu_msg.size)
+			goto done;
+		list = io->gpu_pages;
+		mapped = &io->gpu_mapped;
+	} else {
+		struct hosted_gpu_mapping *m;
+
+		m = hosted_gpu_ring_mapping(io->rings, vma->vm_pgoff, bytes, task_tgid_nr(current));
+		if (!m)
+			goto done;
+		list = m->pages;
+		mapped = &m->mapped;
+	}
 	map = &io->vm->files.ram;
-	list = io->gpu_pages;
 	vm_flags_set(vma, VM_DONTDUMP | VM_DONTCOPY | VM_DONTEXPAND);
 	vm_flags_clear(vma, VM_MAYEXEC);
 	while (addr < vma->vm_end) {
@@ -208,8 +226,8 @@ static int io_mmap(struct file *file, struct vm_area_struct *vma)
 			/* Use the very page inserted into the worker, never a
 			 * second address supplied alongside the page list.
 			 */
-			if (io->attaching && addr == vma->vm_start &&
-			    hosted_gpu_ring_init(io->attaching, page_address(page),
+			if (attaching && addr == vma->vm_start &&
+			    hosted_gpu_ring_init(attaching, page_address(page),
 						 io->gpu_msg.value))
 				goto done;
 			err = vm_insert_page(vma, addr, page);
@@ -223,7 +241,7 @@ static int io_mmap(struct file *file, struct vm_area_struct *vma)
 	}
 	if (list)
 		goto done;
-	io->gpu_mapped = true;
+	*mapped = true;
 	rc = 0;
 done:
 	mutex_unlock(&io->lock);
@@ -252,7 +270,7 @@ static void gpu_reset_rings(struct hosted_io *io)
 		hosted_gpu_ring_reset(&io->rings[i]);
 }
 
-static long gpu_kick(struct hosted_io *io, u64 generation, u64 head)
+static long gpu_kick(struct hosted_io *io, u64 op, u64 generation, u64 arg)
 {
 	struct hosted_gpu_ring_state *state;
 	long rc = -ESTALE;
@@ -264,9 +282,17 @@ static long gpu_kick(struct hosted_io *io, u64 generation, u64 head)
 	else if (io->gpu_exit && io->gpu_msg.op == HGPU_CLOSE &&
 		 io->gpu_msg.session == (u32)generation)
 		rc = -ESTALE;
-	else if (io->live && generation && state && state->generation == generation &&
-		 head <= U32_MAX)
-		rc = hosted_gpu_ring_kick(state, &io->lock, head);
+	else if (io->live && generation && state && state->generation == generation) {
+		if (op == HGPU_RING_ALLOC) {
+			if (io->next_serial >= S64_MAX / PAGE_SIZE)
+				rc = -ESHUTDOWN;
+			else
+				rc = hosted_gpu_ring_alloc(state, &io->lock, arg,
+							   ++io->next_serial);
+		} else if (arg <= U32_MAX) {
+			rc = hosted_gpu_ring_kick(state, &io->lock, arg);
+		}
+	}
 	if (rc == -ESHUTDOWN)
 		io->gpu_broken = true;
 	mutex_unlock(&io->lock);
@@ -283,10 +309,10 @@ long hosted_io_gpu(struct hosted_io *io, u64 op, u64 gpa, u64 pages)
 		return -ENODEV;
 	if (op == HGPU_PROBE)
 		return !gpa && !pages ? HGPU_VERSION : -EINVAL;
-	if (op == HGPU_RESET || op > HGPU_RING_KICK || irqs_disabled() || in_atomic())
+	if (op == HGPU_RESET || op > HGPU_RING_ALLOC || irqs_disabled() || in_atomic())
 		return -EINVAL;
-	if (op == HGPU_RING_KICK)
-		return gpu_kick(io, gpa, pages);
+	if (op == HGPU_RING_KICK || op == HGPU_RING_ALLOC)
+		return gpu_kick(io, op, gpa, pages);
 	if (op >= HGPU_BUFFER_QUERY && op <= HGPU_DISPLAY_STATUS && !io->gpu_buffers)
 		return -ENODEV;
 	mutex_lock(&exit_lock);
@@ -539,7 +565,7 @@ static ssize_t io_write(struct file *file, const char __user *buf, size_t count,
 		    !io->gpu_mapped || h.len || h.id != io->serial)
 			rc = -ESTALE;
 		else
-			rc = hosted_gpu_ring_bind(io->attaching, h.slot) ?: count;
+			rc = hosted_gpu_ring_bind(io->attaching, h.slot, task_tgid_nr(current)) ?: count;
 	} else if (h.type == HIO_GPU_RING_DONE) {
 		struct hosted_gpu_ring_state *state = gpu_slot(io, (u32)h.id);
 

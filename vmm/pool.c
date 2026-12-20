@@ -19,12 +19,10 @@
 #include "../abi/hosted-pool.h"
 #include "../abi/hosted-display.h"
 
-#ifdef HOSTED_GRALLOC
 extern const unsigned char hk_gralloc[];
 extern const uint64_t hk_gralloc_size;
 extern const unsigned char hk_broker[], hk_broker_dex[];
 extern const uint64_t hk_broker_size, hk_broker_dex_size;
-#endif
 
 static int record(int fd, struct hkvm_slot *s, int transmit)
 {
@@ -68,10 +66,6 @@ static void drop(struct hkvm_pool *p, unsigned count)
 
 static int allocate(int dev, struct hkvm_pool *p)
 {
-#ifndef HOSTED_GRALLOC
-	errno = ENOTSUP;
-	return -1;
-#else
 	/* Android uses the executable's filesystem path to choose the
 	 * linker namespace. Use the trusted machine directory. */
 	struct stat dir;
@@ -136,7 +130,6 @@ static int allocate(int dev, struct hkvm_pool *p)
 	}
 	drop(p, i);
 	return rc;
-#endif
 }
 
 /* Android chooses linker namespaces by path. Load from a trusted machine

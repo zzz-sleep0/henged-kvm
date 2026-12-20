@@ -8,7 +8,6 @@
 #include <unistd.h>
 #include "net.h"
 
-#ifdef HOSTED_SLIRP
 #include <slirp/libslirp.h>
 
 struct network {
@@ -187,35 +186,3 @@ int net_poll(struct network *net, struct pollfd *fds, unsigned count, int timeou
 	}
 	return rc;
 }
-#else
-int net_create(struct network **net, net_rx_fn rx, void *opaque)
-{
-	(void)rx;
-	(void)opaque;
-	const char *dns = getenv("HOSTED_DNS");
-	*net = NULL;
-	if (!dns || !*dns)
-		return 0;
-	errno = ENOTSUP;
-	return -1;
-}
-void net_close(struct network *net) { (void)net; }
-int net_poll(struct network *net, struct pollfd *fds, unsigned count, int timeout)
-{
-	(void)net;
-	return poll(fds, count, timeout);
-}
-int net_reset(struct network *net, uint64_t generation)
-{
-	(void)net;
-	(void)generation;
-	errno = EPROTO;
-	return -1;
-}
-int net_tx(struct network *net, uint64_t generation, const void *frame, size_t len)
-{
-	(void)frame;
-	(void)len;
-	return net_reset(net, generation);
-}
-#endif

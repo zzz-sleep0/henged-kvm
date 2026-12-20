@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
+#ifdef __KERNEL__
 #include <linux/mm.h>
+#endif
 #include "gpu-ring.h"
 
 static_assert(offsetof(struct hgpu_ring, requests) <= PAGE_SIZE);
@@ -13,23 +15,46 @@ int hosted_gpu_ring_init(struct hosted_gpu_ring_state *state,
 	    READ_ONCE(ring->request_head) || READ_ONCE(ring->request_tail) ||
 	    READ_ONCE(ring->completion_head) || READ_ONCE(ring->completion_tail) ||
 	    READ_ONCE(ring->error) || READ_ONCE(ring->waiter) || READ_ONCE(ring->sleeping) ||
-	    READ_ONCE(ring->kicks))
+	    READ_ONCE(ring->kicks) || READ_ONCE(ring->map_head) ||
+	    READ_ONCE(ring->map_bytes) || READ_ONCE(ring->map_serial) ||
+	    READ_ONCE(ring->map_status) || READ_ONCE(ring->reserved))
 		return -EINVAL;
 	state->ring = ring;
 	return 0;
 }
 
-int hosted_gpu_ring_bind(struct hosted_gpu_ring_state *state, u64 fd)
+int hosted_gpu_ring_bind(struct hosted_gpu_ring_state *state, u64 fd, pid_t owner)
 {
 	struct eventfd_ctx *ctx;
 
-	if (!state->ring || state->kick || fd > INT_MAX)
+	if (!state->ring || state->kick || fd > INT_MAX || owner <= 0)
 		return -EINVAL;
 	ctx = eventfd_ctx_fdget(fd);
 	if (IS_ERR(ctx))
 		return PTR_ERR(ctx);
 	state->kick = ctx;
+	state->owner = owner;
 	return 0;
+}
+
+/* Called with io->lock held. Display workers inherit one transport fd but
+ * KGSL associates each address space with its owning process.
+ */
+struct hosted_gpu_mapping *hosted_gpu_ring_mapping(struct hosted_gpu_ring_state *states,
+						   u64 serial, unsigned long bytes, pid_t owner)
+{
+	unsigned int i;
+
+	if (!serial || !bytes)
+		return NULL;
+	for (i = 0; i < HGPU_MAX_SESSIONS; i++) {
+		struct hosted_gpu_mapping *m = &states[i].mapping;
+
+		if (states[i].waiting && states[i].owner == owner && m->serial == serial &&
+		    m->bytes == bytes && !m->mapped)
+			return m;
+	}
+	return NULL;
 }
 
 static bool completed(struct hgpu_ring *ring, u32 head)
@@ -77,6 +102,49 @@ long hosted_gpu_ring_kick(struct hosted_gpu_ring_state *state,
 	return 0;
 }
 
+/* Keep the page list private until the exact mmap has completed. The worker
+ * can be polling on another core, so the KO must publish request_head last.
+ * The client cannot release its pages until we revoke this serial.
+ */
+long hosted_gpu_ring_alloc(struct hosted_gpu_ring_state *state,
+			   struct mutex *lock, u64 pages, u64 serial)
+{
+	struct hgpu_ring *r = state->ring;
+	u32 head, bytes;
+	long rc;
+	s32 status;
+
+	lockdep_assert_held(lock);
+	if (!r || !state->kick || state->waiting || state->mapping.serial ||
+	    !pages || !IS_ALIGNED(pages, PAGE_SIZE) || !serial)
+		return -EINVAL;
+	head = smp_load_acquire(&r->map_head);
+	bytes = READ_ONCE(r->map_bytes);
+	if (!bytes || bytes > HGPU_MAX_BO || !IS_ALIGNED(bytes, PAGE_SIZE) ||
+	    READ_ONCE(r->generation) != state->generation || READ_ONCE(r->error) ||
+	    READ_ONCE(r->map_serial) || READ_ONCE(r->request_head) != head - 1 ||
+	    READ_ONCE(r->request_tail) != head - 1 || READ_ONCE(r->completion_head) != head - 1 ||
+	    READ_ONCE(r->completion_tail) != head - 1)
+		return -ESTALE;
+	state->mapping = (struct hosted_gpu_mapping){
+		.serial = serial, .pages = pages, .bytes = bytes,
+	};
+	WRITE_ONCE(r->map_status, 1);
+	WRITE_ONCE(r->map_serial, serial);
+	smp_store_release(&r->request_head, head);
+	rc = hosted_gpu_ring_kick(state, lock, head);
+	/* A normal negative KGSL result is returned in the completion. Once
+	 * published, a missing response or an unbacked success is terminal.
+	 */
+	status = READ_ONCE(r->map_status);
+	if (rc || status > 0 || status < -MAX_ERRNO ||
+	    (!status && !state->mapping.mapped) || READ_ONCE(r->map_serial) != serial)
+		rc = -ESHUTDOWN;
+	state->mapping = (struct hosted_gpu_mapping){};
+	WRITE_ONCE(r->map_serial, 0);
+	return rc;
+}
+
 void hosted_gpu_ring_reset(struct hosted_gpu_ring_state *state)
 {
 	if (state->kick)
@@ -84,4 +152,6 @@ void hosted_gpu_ring_reset(struct hosted_gpu_ring_state *state)
 	state->kick = NULL;
 	state->ring = NULL;
 	state->generation = 0;
+	state->owner = 0;
+	state->mapping = (struct hosted_gpu_mapping){};
 }

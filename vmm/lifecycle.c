@@ -177,7 +177,7 @@ void background_start(int *device, int preloaded, int custom_disk, const char *n
 	if (flock(lock, LOCK_EX | LOCK_NB)) error_exit("Instance busy");
 	if (ftruncate(lock, 0)) error_exit("clear stale launch record");
 	if (!preloaded && !access("/sys/module/hosted_guest", F_OK)) reject("Backend already loaded");
-	manifest(false, custom_disk && !access("SHA256SUMS", R_OK));
+	(void)custom_disk;
 	if (mkfifo("keys", 0600) && errno != EEXIST) error_exit("keys");
 	keys = local_file("keys", O_RDWR | O_NONBLOCK);
 	if (fstat(keys, &st) || !S_ISFIFO(st.st_mode) || st.st_uid || fchmod(keys, 0600))

@@ -4,17 +4,12 @@
 
 #include "vm.h"
 
-/* Fixed layout checked in the final ELF by scripts/bundle-ko.py. */
-struct guest_file {
-	char name[32];
-	size_t size;
-	unsigned char digest[32];
-};
-
-/* Pointers in views must stay valid when a guest_files set changes owners. */
+/* The complete firmware stays with the VM, including across a warm reset.
+ * Views point into this allocation and survive ownership transfers.
+ */
 struct guest_upload {
-	struct file *writer;
-	size_t received, total;
+	size_t total;
+	struct hkvm_layout layout;
 	void *initrd;
 	size_t initrd_size;
 	char append[HKVM_APPEND_MAX];
@@ -22,49 +17,56 @@ struct guest_upload {
 	unsigned char bytes[];
 };
 
-static inline void discard_upload(struct guest_upload *upload)
+static inline void discard_upload(struct guest_upload *u)
 {
-	if (!upload)
+	if (!u)
 		return;
-	if (upload->writer)
-		fput(upload->writer);
-	if (upload->initrd)
-		vfree(upload->initrd);
-	vfree(upload);
+	if (u->initrd)
+		vfree(u->initrd);
+	vfree(u);
 }
 
-/* The caller holds the control mutex. Only the module supplies the sizes. */
-static inline int append_upload(struct guest_upload **incoming, struct file *writer,
-				const struct guest_file *files, size_t total,
-				const char *data, long long pos, size_t len)
+static inline int allocate_upload(struct guest_upload **out, unsigned long long total)
 {
-	struct guest_upload *u = *incoming;
-	unsigned int i;
-	size_t off = 0;
+	struct guest_upload *u;
+	size_t bytes;
 
-	if (u && u->writer != writer)
-		return -EBUSY;
-	if (!len || pos < 0 || (size_t)pos != (u ? u->received : 0))
-		return -EINVAL;
-	if ((size_t)pos > total || len > total - (size_t)pos)
-		return -EFBIG;
-	if (!u) {
-		if (!guest_has_room((total + HOSTED_PAGE_SIZE - 1) >> HOSTED_PAGE_SHIFT))
-			return -ENOMEM;
-		u = vzalloc(sizeof(*u) + total);
-		if (!u)
-			return -ENOMEM;
-		for (i = 0; i < GUEST_FILE_COUNT; i++) {
-			u->views[i].size = files[i].size;
-			u->views[i].data = u->bytes + off;
-			off += files[i].size;
-		}
-		u->total = total;
-		u->writer = get_file(writer);
-		*incoming = u;
-	}
-	memcpy(u->bytes + u->received, data, len);
-	u->received += len;
+	if (total < sizeof(struct hkvm_layout) || total > HKVM_INPUT_MAX)
+		return -EMSGSIZE;
+	bytes = sizeof(*u) + total;
+	if (!guest_has_room((bytes + HOSTED_PAGE_SIZE - 1) >> HOSTED_PAGE_SHIFT))
+		return -ENOMEM;
+	u = vzalloc(bytes);
+	if (!u)
+		return -ENOMEM;
+	u->total = total;
+	*out = u;
+	return 0;
+}
+
+/* Bound the three reserved RAM slots and every write into the private DTB.
+ * The trailer can be unaligned, in particular after a text System.map.
+ */
+static inline int split_upload(struct guest_upload *u)
+{
+	struct hkvm_layout *l = &u->layout;
+	const unsigned char *p = u->bytes;
+
+	memcpy(l, p + u->total - sizeof(*l), sizeof(*l));
+	if (l->image < HOSTED_PAGE_SIZE || l->image > HKVM_IMAGE_MAX ||
+	    !l->symbols || l->symbols > HKVM_SYMBOLS_MAX ||
+	    l->dtb < HKVM_APPEND_MAX + 1 || l->dtb > HKVM_DTB_MAX ||
+	    l->image + l->symbols + l->dtb + sizeof(*l) != u->total)
+		return -EMSGSIZE;
+	if (l->reg > l->dtb - 16 || l->seed > l->dtb - 32 ||
+	    l->start > l->dtb - 8 || l->end > l->dtb - 8 ||
+	    l->append > l->dtb - HKVM_APPEND_MAX - 1 || l->cpus >= l->dtb)
+		return -ERANGE;
+	u->views[GUEST_IMAGE] = (struct firmware){ .data = p, .size = l->image };
+	p += l->image;
+	u->views[GUEST_SYMBOLS] = (struct firmware){ .data = p, .size = l->symbols };
+	p += l->symbols;
+	u->views[GUEST_DTB] = (struct firmware){ .data = p, .size = l->dtb };
 	return 0;
 }
 

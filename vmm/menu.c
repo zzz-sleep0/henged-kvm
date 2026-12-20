@@ -215,19 +215,15 @@ static void config_summary(const struct menu *m, bool details)
 	if (m->vdrm)
 		heading_line("显示  VDRM · 键盘 / 鼠标 / 触控");
 	if (details || o->kernel)
-		heading_print("内核  %s\n", o->kernel ? o->kernel : "配套 Hosted Image");
+		heading_print("内核  %s\n", o->kernel ? o->kernel : "默认 Hosted input");
 	if (details || o->initrd)
 		heading_print("启动  %s\n", !o->initrd ? "自动检测，缺省使用内置 /init" :
 			!strcmp(o->initrd, "auto") ? "要求磁盘 initramfs" :
 			!strcmp(o->initrd, "none") ? "内置 /init" : o->initrd);
 	if (o->append) heading_print("参数  %s\n", o->append);
-#ifdef HOSTED_SLIRP
 	if (m->bad_dns) heading_line("网络  net.dns 无效，请先设置");
 	else if (o->dns) heading_print("网络  DHCP  ·  DNS %s\n", o->dns);
 	else heading_line("网络  关闭");
-#else
-	heading_line("网络  当前版本未编译网络支持");
-#endif
 }
 
 static void show_config(const struct menu *m)
@@ -245,11 +241,9 @@ static void defaults(struct menu *m)
 	o->kgsl = false;
 	m->vdrm = false;
 	o->writable = access("persistent", F_OK) == 0;
-#ifdef HOSTED_SLIRP
 	int net = default_network(m->server);
 	m->bad_dns = net < 0;
 	o->dns = net > 0 ? m->server : NULL;
-#endif
 }
 
 static void module_defaults(struct menu *m)
@@ -263,11 +257,9 @@ static void module_defaults(struct menu *m)
 	if (n != 5 || !topology(&cfg, strcmp(pins, "-") ? pins : NULL)) return;
 	m->next.cfg = cfg;
 	m->next.writable = !strcmp(disk, "ext4");
-#ifdef HOSTED_SLIRP
 	strcpy(m->server, dns);
 	m->next.dns = strcmp(dns, "-") ? m->server : NULL;
 	m->bad_dns = false;
-#endif
 }
 
 /* Android can have sparse online CPU IDs. The kernel checks again at start. */
@@ -316,36 +308,18 @@ static void settings(struct menu *m)
 		settings_rows[6] = "GPU 加速 · 后端未声明支持";
 	if (missing_gpu && !m->vdrm)
 		settings_rows[7] = "VDRM 显示 · 需要 KGSL";
-	int rows = 7;
-#ifdef HOSTED_GRALLOC
-	rows++;
-#else
-	if (m->vdrm)
-		rows++;
-#endif
+	const int rows = 8;
 	int n;
 	if (screen) {
-#ifdef HOSTED_SLIRP
 		n = select_row(settings_rows, rows, &settings_cursor);
-#else
-		settings_rows[3] = settings_rows[5];
-		settings_rows[4] = settings_rows[6];
-		settings_rows[5] = settings_rows[7];
-		n = select_row(settings_rows, rows - 2, &settings_cursor);
-		if (n >= 4)
-			n += 2;
-#endif
 		if (!n)
 			back = true;
 	} else {
 		puts("\n1  核数        2  绑核        3  内存");
-#ifdef HOSTED_SLIRP
 	puts("4  联网与 DNS  5  关闭网络");
-#endif
 	puts("6  内核、initramfs 与启动参数");
 	printf("7  %s\n", settings_rows[6]);
-	if (rows == 8)
-		printf("8  %s\n", settings_rows[7]);
+	printf("8  %s\n", settings_rows[7]);
 	puts("0  返回");
 	n = choice("选择 › ");
 	}
@@ -362,12 +336,10 @@ static void settings(struct menu *m)
 			feedback("已关闭显示与输入，保留 KGSL 加速。");
 			return;
 		}
-#ifdef HOSTED_GRALLOC
 		if (confirm("启用 VDRM 显示、输入与宿主 GPU？\n仅限可信客体，需配套固件和 VDRM 应用。")) {
 			m->vdrm = m->next.kgsl = true;
 			feedback("下次启动后打开 VDRM 即可连接。");
 		}
-#endif
 		return;
 	case 7:
 		if (!m->next.kgsl &&
@@ -379,7 +351,6 @@ static void settings(struct menu *m)
 		if (!m->next.kgsl) m->vdrm = false;
 		feedback(m->next.kgsl ? "下次启动使用 KGSL。" : "下次启动关闭 GPU 加速。");
 		return;
-#ifdef HOSTED_SLIRP
 	case 4: {
 		struct in_addr addr;
 		char dns[HOSTED_DNS_SIZE];
@@ -400,7 +371,6 @@ static void settings(struct menu *m)
 		m->bad_dns = false;
 		feedback("网络设置已更新。");
 		return;
-#endif
 	}
 	if (n == 2) {
 		puts("例  6,2,4  表示 3 核，可用空格分隔");
@@ -1115,12 +1085,6 @@ static void start(struct menu *m, const struct view *v)
 		puts("后端未声明 KGSL 支持，请更新配套模块或关闭 GPU 加速。");
 		return;
 	}
-#ifndef HOSTED_GRALLOC
-	if (m->vdrm) {
-		puts("本版 VMM 未内置显示服务，请关闭 VDRM 显示与输入。");
-		return;
-	}
-#endif
 	title("启动虚拟机");
 	show_config(m);
 	if (!online(&m->next.cfg, false)) {
@@ -1152,7 +1116,7 @@ static void start(struct menu *m, const struct view *v)
 		if (!v->loaded && (!confirm("手动加载 Hosted 内核模块？") ||
 		    invoke(m, NULL, "load", NULL))) return;
 		if (invoke(m, NULL, "owned", NULL)) return;
-	} else if (!library && !m->next.disk && access("checksums", F_OK) && !check_files(m)) return;
+	}
 	puts("正在校验并启动…");
 	if (invoke(m, NULL, module_install ? (library ? "start-library" : "start-loaded") : "start", NULL)) return;
 	record_start(m->vm);
@@ -1317,12 +1281,6 @@ static int load_vm(struct menu *m, const char *name)
 	if (profile_load(name, &p) || !internal_disk(p.disk) || p.ram < MIN_MIB || p.ram > MAX_MIB ||
 	    !topology(&cfg, p.pins) || (*p.dns && inet_pton(AF_INET, p.dns, &addr) != 1))
 		return 1;
-#ifndef HOSTED_SLIRP
-	if (*p.dns) {
-		puts("此配置需要带网络支持的 VMM。");
-		return 1;
-	}
-#endif
 	cfg.ram_mib = p.ram;
 	m->next.cfg = cfg;
 	m->next.disk = strcpy(m->disk, p.disk);

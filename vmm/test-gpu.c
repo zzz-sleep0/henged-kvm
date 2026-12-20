@@ -149,7 +149,6 @@ static int mock_ioctl(int fd, unsigned long cmd, void *arg)
 #undef mmap
 #undef munmap
 
-#ifdef HOSTED_GRALLOC
 #include "../abi/hosted-display.h"
 
 static int attach_test_display(struct buffer_table *t)
@@ -262,7 +261,6 @@ static void worker_test(void)
 	display_close(table.display);
 	puts("PASS isolated KGSL sessions, held buffers, limits, stale IDs, reset and worker failure");
 }
-#endif
 
 static void external_test(void)
 {
@@ -298,9 +296,7 @@ static void external_test(void)
 	bad_info = false;
 	assert(!gpu_request(g, &p, 9) && p.id == 12 && p.size == sizeof(mem));
 	assert(!maps && imports == 1 && g->bytes == sizeof(mem));
-#ifdef HOSTED_GRALLOC
 	reuse_test(g, &table);
-#endif
 	p = (struct hgpu_packet){ .op = HGPU_BUFFER_FLUSH, .session = session, .id = 12 };
 	assert(gpu_request(g, &p, 10) == -EINVAL);
 	p.size = sizeof(mem);
@@ -497,6 +493,9 @@ static void ring_test(bool sync)
 	r->version--;
 	assert(gpu_request(g, &p, RING_SERIAL) == -EPROTO && !g->ring.map);
 	r->version++;
+	r->map_serial = 15;
+	assert(gpu_request(g, &p, RING_SERIAL) == -EPROTO && !g->ring.map);
+	r->map_serial = 0;
 	assert(!gpu_request(g, &p, RING_SERIAL));
 	assert(gpu_request(g, &p, RING_SERIAL) == -EINVAL);
 	struct hosted_io_header h;
@@ -513,7 +512,7 @@ static void ring_test(bool sync)
 		assert(!c.status && c.value == 0x43051401 && c.flags);
 	}
 	unsigned forbidden[] = { HGPU_RESET, HGPU_CLOSE, HGPU_RING_ATTACH, HGPU_RING_KICK,
-				 HGPU_DISPLAY_FLIP, HGPU_ALLOC, HGPU_BUFFER_IMPORT };
+				 HGPU_RING_ALLOC, HGPU_DISPLAY_FLIP, HGPU_ALLOC, HGPU_BUFFER_IMPORT };
 	for (unsigned i = 0; i < sizeof(forbidden) / sizeof(*forbidden); i++) {
 		p.op = forbidden[i];
 		assert(publish(r, kick, &p, 1).status == -EINVAL);
@@ -524,7 +523,25 @@ static void ring_test(bool sync)
 	p = (struct hgpu_packet){ .op = HGPU_CREATE, .session = session, .flags = HK_NORMAL_CONTEXT };
 	assert(publish(r, kick, &p, 1).context == 17);
 	p = (struct hgpu_packet){ .op = HGPU_ALLOC, .session = session, .size = sizeof(mem) };
-	assert(!gpu_request(g, &p, 15) && p.id == 9);
+	/* No mmap without KO authorization, or when the size disagrees. */
+	assert(publish(r, kick, &p, 1).status == -EINVAL && !maps && !imports);
+	r->map_serial = 15;
+	r->map_bytes = 2 * sizeof(mem);
+	r->map_head = r->request_head + 1;
+	assert(publish(r, kick, &p, 1).status == -EINVAL && !maps && !imports);
+	assert(r->map_status == -EINVAL);
+	r->map_bytes = sizeof(mem);
+	r->map_head++;
+	bad_info = true;
+	assert(publish(r, kick, &p, 1).status == -EOPNOTSUPP && !maps && !imports);
+	assert(r->map_status == -EOPNOTSUPP);
+	bad_info = false;
+	r->map_head++;
+	struct hgpu_ring_completion allocation = publish(r, kick, &p, 1);
+	assert(!allocation.status && allocation.addr == 0x4000000000 && allocation.id == 9);
+	assert(!r->map_status && maps == 1 && imports == 1 && allocation.size == sizeof(mem));
+	r->map_serial = 0;
+	assert(publish(r, kick, &p, 1).status == -EINVAL && maps == 1 && imports == 1);
 	struct hgpu_packet group[16];
 	int before = commands, waited = waits;
 	expect_ibs = HGPU_MAX_SUBMIT_IB;
@@ -554,6 +571,7 @@ static void ring_test(bool sync)
 	assert(g->submits == g->retired);
 	p = (struct hgpu_packet){ .op = sync ? HGPU_CLOSE : HGPU_RESET, .session = session };
 	assert(!gpu_request(g, &p, 99) && !g->ring.map && !opens);
+	assert(g->ring.allocations == 1);
 	assert(g->ring.groups + n - 1 == g->ring.sequence);
 	assert(pread(fd, &h, sizeof(h), sizeof(h)) == sizeof(h));
 	assert(h.type == HIO_GPU_RING_DONE && h.id == r->generation && !h.len && !h.slot);
@@ -563,7 +581,7 @@ static void ring_test(bool sync)
 	ring_fd = -1;
 	unsetenv("HOSTED_KGSL_ASYNC");
 	alarm(0);
-	puts("PASS KGSL mapped ring, eventfd, slot wrap, 256 IB group, waits and worker shutdown");
+	puts("PASS KGSL ring allocation, rollback, eventfd, slot wrap, 256 IB group, waits and shutdown");
 }
 
 static void ring_fallback_test(void)
@@ -584,7 +602,7 @@ static void ring_fallback_test(void)
 static void ring_fault_test(void)
 {
 	alarm(10);
-	for (unsigned fault = 0; fault < 4; fault++) {
+	for (unsigned fault = 0; fault < 6; fault++) {
 		int fd = memfd_create("test-kgsl", MFD_CLOEXEC);
 		assert(fd >= 0);
 		struct gpu_backend *g = gpu_backend_new(fd, NULL);
@@ -599,8 +617,14 @@ static void ring_fault_test(void)
 			r->generation++;
 		if (fault == 2)
 			r->completion_tail = (uint32_t)-HGPU_RING_ENTRIES;
-		__atomic_store_n(&r->request_head, fault == 3 ? HGPU_RING_ENTRIES + 1 : 1,
-				 __ATOMIC_RELEASE);
+		if (fault >= 4) {
+			r->map_serial = 15;
+			r->map_bytes = sizeof(mem);
+			r->map_head = 2;
+			r->requests[1].sequence = 2;
+		}
+		unsigned head = fault == 3 ? HGPU_RING_ENTRIES + 1 : fault == 5 ? 2 : 1;
+		__atomic_store_n(&r->request_head, head, __ATOMIC_RELEASE);
 		assert(!eventfd_write(g->ring.kick, 1));
 		while (!__atomic_load_n(&r->error, __ATOMIC_ACQUIRE))
 			sched_yield();
@@ -611,7 +635,7 @@ static void ring_fault_test(void)
 		assert(!munmap(r, HGPU_RING_BYTES) && !close(fd));
 	}
 	alarm(0);
-	puts("PASS KGSL ring rejects stale sequence, generation, full completions and overrun");
+	puts("PASS KGSL ring rejects stale sequence, generation, overrun and invalid map groups");
 }
 
 int main(void)
@@ -686,8 +710,6 @@ int main(void)
 	ring_test(true);
 	ring_fallback_test();
 	ring_fault_test();
-#ifdef HOSTED_GRALLOC
 	worker_test();
-#endif
 	puts("PASS GPU imports, context ownership, bounds, completion and VM reset");
 }

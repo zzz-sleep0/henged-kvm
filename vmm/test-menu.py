@@ -14,7 +14,6 @@ import termios
 import time
 
 binary = Path(sys.argv[1]).resolve()
-network = sys.argv[2] == '1'
 os.environ.update(TEST_RELEASE='6.1.157-android14-11-test', TERM='dumb')
 command = [binary, '--device', 'device', 'menu']
 running = ('state=running op=linux-boot rc=-115 hosted_uapi=1 seq=17 vm=ready '
@@ -266,16 +265,13 @@ with tempfile.TemporaryDirectory() as t:
     assert not Path('persistent').exists()
     Path('persistent').touch()
     Path('net.dns').write_text('1.1.1.1\n')
-    output = script('4\n1\n3\n4\n8.8.8.8\n3\n4\nbad\n3\n5\n7\n1\n1\n0\n') if network else script('4\n1\n7\n1\n1\n0\n')
+    output = script('4\n1\n3\n4\n8.8.8.8\n3\n4\nbad\n3\n5\n7\n1\n1\n0\n')
     assert 'SquashFS 临时写入' in output and 'ext4 持久写入' in output.rsplit('Hosted Linux', 1)[1]
     assert ext4.read_bytes() == b'Z'*512 and Path('persistent').exists()
     assert Path('net.dns').read_text() == '1.1.1.1\n'
-    if network:
-        assert 'DNS 8.8.8.8' in output and 'IPv4 地址无效' in output and '网络  关闭' in output
-        Path('net.dns').write_text('bad\n')
-        assert 'net.dns 无效' in script('3\n5\n0\n')
-    else:
-        assert '未编译网络支持' in output
+    assert 'DNS 8.8.8.8' in output and 'IPv4 地址无效' in output and '网络  关闭' in output
+    Path('net.dns').write_text('bad\n')
+    assert 'net.dns 无效' in script('3\n5\n0\n')
     print('PASS session-only CPU, affinity, memory, disk, DNS and input bounds')
 
     package = {'hosted': b'vmm', 'input': b'firmware', 'hosted_guest.ko': b'ko',

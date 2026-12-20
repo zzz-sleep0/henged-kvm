@@ -179,32 +179,11 @@ static void *map_boot_file(const char *path, size_t limit, size_t *size)
 static void configure(struct snapshot *s, struct hkvm_config *cfg, const char *input,
 		      const struct launch *opts, int disk, bool writable)
 {
-	struct stat st;
 	struct hkvm_boot boot = {};
 	void *archive = NULL;
 	size_t length = 0;
-	int fd = open(input, O_RDONLY | O_CLOEXEC);
-
-	if (fd < 0 || fstat(fd, &st))
-		die(input);
-	const char *expected = status_value(s, "expected");
-	if (!S_ISREG(st.st_mode) || st.st_size <= 0 || !expected ||
-	    (unsigned long long)st.st_size != strtoull(expected, NULL, 10))
-		fail("Firmware size does not match module", s);
-	void *data = mmap(NULL, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
-	if (data == MAP_FAILED)
-		die(input);
-	close(fd);
-	if (opts->kernel) {
-		const char *field = status_value(s, "kernel_bytes");
-		size_t bytes = field ? strtoull(field, NULL, 10) : 0, n;
-		if (!bytes || bytes > (size_t)st.st_size)
-			fail("Backend does not report a valid Image size", NULL);
-		void *kernel = map_boot_file(opts->kernel, bytes, &n);
-		if (n != bytes || memcmp(kernel, data, bytes))
-			fail("Image does not match paired Hosted firmware", NULL);
-		munmap(kernel, n);
-	}
+	size_t bytes;
+	void *data = map_boot_file(opts->kernel ?: input, HKVM_INPUT_MAX, &bytes);
 	bool automatic = opts->initrd && !strcmp(opts->initrd, "auto");
 	if (automatic || (!opts->initrd && writable)) {
 		int found = disk < 0 ? -1 : disk_initrd(disk, &archive, &length);
@@ -235,7 +214,7 @@ static void configure(struct snapshot *s, struct hkvm_config *cfg, const char *i
 	prepare_step(s, "check", "check");
 	prepare_step(s, "run", "run");
 	prepare_step(s, "irq run", "irq-run");
-	boot.image = (struct hkvm_image){ s->seq, (uintptr_t)data, st.st_size };
+	boot.image = (struct hkvm_image){ s->seq, (uintptr_t)data, bytes };
 	if (opts->buffers && opts->buffers->app_uid && !strstr(boot.append, "vkms.create_default_dev=")) {
 		const char *arg = "vkms.create_default_dev=0";
 		size_t len = strlen(boot.append);
@@ -250,7 +229,7 @@ static void configure(struct snapshot *s, struct hkvm_config *cfg, const char *i
 	} else if (ioctl(device_fd, HKVM_IMAGE, &boot.image))
 		die("HKVM_IMAGE");
 	if (archive) munmap(archive, length);
-	munmap(data, st.st_size);
+	munmap(data, bytes);
 	read_status(s);
 	if (s->seq != boot.image.seq + 1 || !status_is(s, "state", "uploading"))
 		fail("Upload superseded", s);
@@ -262,7 +241,6 @@ static void configure(struct snapshot *s, struct hkvm_config *cfg, const char *i
 /* Resolve the installed package for each launch, never persist an app UID. */
 unsigned viewer_uid(void)
 {
-#ifdef HOSTED_GRALLOC
 	int pipefd[2], status;
 	if (pipe(pipefd))
 		die("package pipe");
@@ -297,9 +275,6 @@ unsigned viewer_uid(void)
 	if (!status && uid)
 		return uid;
 	fail("VDRM Consumer unavailable for Android user 0", NULL);
-#else
-	fail("Build hosted with Android Gralloc for VDRM", NULL);
-#endif
 	return 0;
 }
 
@@ -307,7 +282,7 @@ void hosted_usage(void)
 {
 	puts("hosted [menu]   Interactive manager / 中文菜单 (from machine/)\n"
 	     "hosted start [--cpus N] [--pin LIST] [--memory MiB] [--dns IPv4] (from machine/)\n"
-	     "Boot options: [--kernel PAIRED_IMAGE] [--initrd auto|none|FILE] [--append ARGS]\n"
+	     "Boot options: [--kernel INPUT] [--initrd auto|none|FILE] [--append ARGS]\n"
 	     "Experimental: --gpu off|kgsl (trusted ARM64 Guest, real Android GPU)\n"
 	     "Experimental: --display-app auto|UID (Android Gralloc build, start/run/prepare --gpu kgsl)\n"
 	     "              --prepared-seq N (reuse a prepared display VM)\n"
@@ -470,14 +445,10 @@ int main(int argc, char **argv)
 			break;
 		}
 		case 256:
-#ifdef HOSTED_GRALLOC
 			if (buffers.app_uid || (buffers.app_uid = !strcmp(optarg, "auto") ? viewer_uid() : number(optarg)) < 10000)
 				fail("Expected one Android app UID", NULL);
 			configured = true;
 			break;
-#else
-			fail("Build hosted with the Android Gralloc component", NULL);
-#endif
 		case 'G':
 			if (gpu_set || (strcmp(optarg, "off") && strcmp(optarg, "kgsl")))
 				fail("Expected one --gpu off|kgsl", NULL);
@@ -664,11 +635,9 @@ int hosted_action(const struct launch *options, const char *action, const struct
 			configure(&s, &cfg, input, options, disk, writable);
 			prepare_step(&s, "linux boot dry", "linux-boot-dry");
 		}
-#ifdef HOSTED_GRALLOC
 		if (options->buffers && options->buffers->app_uid &&
 		    pool_prepare(device_fd, s.seq, options->buffers, !prepare))
 			die("VM display pool");
-#endif
 		if (prepare) {
 			fputs(s.line, stdout);
 			return 0;

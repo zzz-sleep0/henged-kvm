@@ -52,6 +52,7 @@ enum hgpu_op {
 	HGPU_INPUT = 19, /* count events in ib[]: id=type, addr=a, bytes=b */
 	HGPU_RING_ATTACH = 20, /* size = ring bytes, value = OPEN generation */
 	HGPU_RING_KICK = 21, /* register arguments: generation, request head */
+	HGPU_RING_ALLOC = 22, /* generation, Guest page list (KO only) */
 };
 
 struct hgpu_pages {

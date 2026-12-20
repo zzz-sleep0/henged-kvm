@@ -48,23 +48,17 @@ static inline bool cancelled(const struct preflight_state *s)
 	return s->closing || s->phase == STOPPING;
 }
 
-static inline int upload_chunk(struct preflight_state *s, struct file *writer,
-			       const struct guest_file *files, size_t total,
-			       const char *buf, long long pos, size_t len)
+/* Each HKVM_IMAGE or HKVM_BOOT publishes one immutable buffer. */
+static inline int publish_upload(struct preflight_state *s, struct guest_upload *u)
 {
-	int rc;
-
 	if (s->closing)
 		return -ESHUTDOWN;
-	if (s->phase != IDLE && s->phase != DONE && s->phase != UPLOADING)
+	if (s->phase != IDLE && s->phase != DONE)
 		return -EBUSY;
 	if (hosted_vm_state(s->vm) != HOSTED_VM_EMPTY)
 		return -EALREADY;
-	rc = append_upload(&s->incoming, writer, files, total, buf, pos, len);
-	if (rc)
-		return rc;
-	if (!pos)
-		s->sequence++;
+	s->incoming = u;
+	s->sequence++;
 	s->op = OP_UPLOAD;
 	s->phase = UPLOADING;
 	s->rc = -EINPROGRESS;
@@ -72,18 +66,10 @@ static inline int upload_chunk(struct preflight_state *s, struct file *writer,
 	return 0;
 }
 
-/* A queued verifier owns the whole immutable stream even on cancellation. */
 static inline void take_upload(struct preflight_state *s, struct guest_files *pending)
 {
-	struct guest_upload *u = s->incoming;
-
-	if (u) {
-		if (u->writer)
-			fput(u->writer);
-		u->writer = NULL;
-		pending->upload = u;
-		s->incoming = NULL;
-	}
+	pending->upload = s->incoming;
+	s->incoming = NULL;
 }
 
 /* A VMM may condition a write on the last observed control sequence.
@@ -176,8 +162,6 @@ static inline int submit(struct preflight_state *s, const char *buf,
 	if (s->phase == UPLOADING) {
 		if (op != OP_STAGE && op != OP_VERIFY && op != OP_RELEASE)
 			return -EBUSY;
-		if (op != OP_RELEASE && s->incoming->received != s->incoming->total)
-			return -ENODATA;
 	} else if (busy) {
 		return -EBUSY;
 	}

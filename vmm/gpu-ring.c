@@ -9,6 +9,7 @@
 #include <string.h>
 #include <sys/eventfd.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "gpu-ring.h"
@@ -38,8 +39,10 @@ static int consume(struct gpu_ring_worker *w, uint32_t head)
 	struct hgpu_ring *r = w->map;
 	uint32_t tail = w->sequence;
 	uint32_t count = head - tail;
+	uint64_t serial = r->map_serial;
 
 	if (count > HGPU_RING_ENTRIES ||
+	    (serial && (count != 1 || r->map_head != head || !r->map_bytes)) ||
 	    __atomic_load_n(&r->generation, __ATOMIC_ACQUIRE) != w->generation ||
 	    __atomic_load_n(&r->completion_tail, __ATOMIC_ACQUIRE) != tail ||
 	    __atomic_load_n(&r->completion_head, __ATOMIC_RELAXED) != tail ||
@@ -55,18 +58,28 @@ static int consume(struct gpu_ring_worker *w, uint32_t head)
 		int rc = -EINVAL;
 
 		memcpy(&p, in, offsetof(struct hgpu_packet, ib));
-		if (hgpu_ring_op(p.op) && p.session == (uint32_t)w->generation &&
+		/* The KO issues the mmap serial and publishes exactly one ALLOC.
+		 * A normal producer publication cannot authorize a mapping.
+		 */
+		if (hgpu_ring_op(p.op) && (p.op == HGPU_ALLOC) == !!serial &&
+		    (!serial || p.size == r->map_bytes) && p.session == (uint32_t)w->generation &&
 		    !p.status && !p.reserved && p.count <= HGPU_MAX_IB) {
 			if (p.op == HGPU_SUBMIT || p.op == HGPU_SUBMIT_BATCH)
 				memcpy(p.ib, in->ib, p.count * sizeof(*p.ib));
-			rc = gpu_ring_dispatch(w->client, &p);
+			rc = gpu_ring_dispatch(w->client, &p, serial);
 		}
 		if (rc == -ESHUTDOWN)
 			return rc;
+		if (serial) {
+			r->map_status = rc;
+			if (!rc)
+				w->allocations++;
+		}
 		r->completions[slot] = (struct hgpu_ring_completion){
 			.sequence = w->sequence + i + 1, .status = rc,
 			.timestamp = p.timestamp, .id = p.id, .context = p.context,
-			.flags = p.flags, .size = p.size, .value = p.value,
+			.flags = p.flags, .size = p.size,
+			.value = p.op == HGPU_ALLOC ? p.addr : p.value,
 		};
 	}
 	w->sequence += count;
@@ -86,10 +99,20 @@ static int notify_waiter(struct gpu_ring_worker *w)
 	return send_notice(w->transport, HIO_GPU_RING_DONE, w->generation, 0);
 }
 
+static uint64_t monotonic_ns(void)
+{
+	struct timespec ts;
+
+	if (clock_gettime(CLOCK_MONOTONIC, &ts))
+		return 0;
+	return (uint64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
+}
+
 static void *ring_loop(void *arg)
 {
 	struct gpu_ring_worker *w = arg;
 	struct hgpu_ring *r = w->map;
+	uint64_t last = 0, until = 0;
 	unsigned spins = 0;
 	int rc = 0;
 
@@ -102,12 +125,19 @@ static void *ring_loop(void *arg)
 				rc = notify_waiter(w);
 			if (rc)
 				break;
-			/* Stay hot for a short burst, then block indefinitely. */
-			spins = 4096;
+			/* Keep short timestamp/property bursts on the same CPU.
+			 * Isolated requests get 8 us, an active stream up to 64 us.
+			 * Bound iterations as well, even if the clock stalls.
+			 */
+			uint64_t now = monotonic_ns();
+			until = now + (last && now - last < 250000 ? 64000 : 8000);
+			last = now;
+			spins = now ? 131072 : 0;
 			continue;
 		}
 		if (spins) {
-			spins--;
+			if (!(--spins & 255) && monotonic_ns() >= until)
+				spins = 0;
 			continue;
 		}
 		__atomic_store_n(&r->sleeping, 1, __ATOMIC_RELEASE);
@@ -154,7 +184,8 @@ int gpu_ring_start(struct gpu_ring_worker *w, struct gpu_backend *client, int tr
 	if (r->version != HGPU_RING_VERSION || r->entries != HGPU_RING_ENTRIES ||
 	    r->features != features || r->generation != generation || r->sleeping ||
 	    r->request_head || r->request_tail || r->completion_head ||
-	    r->completion_tail || r->waiter || r->error || r->kicks) {
+	    r->completion_tail || r->waiter || r->error || r->kicks ||
+	    r->map_head || r->map_bytes || r->map_serial || r->map_status || r->reserved) {
 		rc = -EPROTO;
 		goto unmap;
 	}
@@ -187,11 +218,12 @@ int gpu_ring_stop(struct gpu_ring_worker *w)
 		continue;
 	pthread_join(w->thread, NULL);
 	int rc = w->map->error ? -ESHUTDOWN : 0;
-	fprintf(stderr, "kgsl-ring: session=%u packets=%llu groups=%llu kicks=%llu wakeups=%llu notifications=%llu error=%d\n",
+	fprintf(stderr, "kgsl-ring: session=%u packets=%llu groups=%llu kicks=%llu wakeups=%llu notifications=%llu allocations=%llu error=%d\n",
 		(unsigned)w->generation, (unsigned long long)w->sequence,
 		(unsigned long long)w->groups, (unsigned long long)w->map->kicks,
 		(unsigned long long)w->wakeups,
-		(unsigned long long)w->notifications, w->map->error);
+		(unsigned long long)w->notifications, (unsigned long long)w->allocations,
+		w->map->error);
 	close(w->kick);
 	munmap(w->map, HGPU_RING_BYTES);
 	w->map = NULL;

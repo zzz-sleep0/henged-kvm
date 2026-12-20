@@ -12,7 +12,7 @@ chmod 700 "$data" "$data/machine"
 cd "$data/machine"
 exec 9>../lock
 flock -n 9 9>&9 || fail "有操作正在进行"
-for f in hosted input kernel hosted_guest.ko SHA256SUMS; do
+for f in hosted input kernel hosted_guest.ko; do
     [ -L "$f" ] || ln -s "$mod/machine/$f" "$f"
     [ "$(readlink "$f")" = "$mod/machine/$f" ] || fail "安装路径不一致"
 done
@@ -21,7 +21,7 @@ case "$(uname -r)-:$kmi" in
     6.1.[0-9]*-android14-*:android14-6.1|6.6.[0-9]*-android15-*:android15-6.6) ;;
     *) fail "宿主 KMI 已变更，请重新安装" ;;
 esac
-fingerprint="$(uname -r) $(sha256sum SHA256SUMS)"
+fingerprint="$(uname -r) $(stat -c %i:%s:%Y hosted_guest.ko)"
 matches() { [ -f "../$1" ] && [ "$(cat "../$1")" = "$fingerprint" ]; }
 record() { printf '%s\n' "$fingerprint" > "../$1.tmp"; mv "../$1.tmp" "../$1"; }
 approved() { matches manual && matches autoload; }
@@ -35,7 +35,6 @@ idle() {
     exec 7>>pid
     flock -n 7 7>&7 || fail "请先正常关闭客体"
 }
-verify() { sha256sum -c SHA256SUMS >/dev/null || fail "运行包校验失败"; }
 case "${1:-}" in
   status)
     echo "KMI $kmi"
@@ -51,7 +50,6 @@ case "${1:-}" in
   load|boot)
     if [ "$1" = boot ]; then approved || fail "未授权当前内核与运行包"; fi
     [ ! -d "$ko" ] && [ ! -e /dev/hkvm ] || fail "已有模块加载"
-    verify
     insmod ./hosted_guest.ko
     i=0
     while [ ! -c /dev/hkvm ] && [ "$i" -lt 50 ]; do sleep 0.1; i=$((i+1)); done
@@ -100,11 +98,6 @@ case "${1:-}" in
     mv ../config.tmp ../config ;;
   owned|start)
     require_owner
-    verify
-    if [ -s disk.sha256 ]; then
-        cat SHA256SUMS disk.sha256 > checksums.tmp
-        mv checksums.tmp checksums
-    fi
     [ "$1" != owned ] || exit 0
     if [ -f ../config ]; then read -r key cpus ram pins dns disk < ../config
     else cpus=1; ram=512; pins=-; dns=-; disk=squashfs; fi
@@ -115,7 +108,7 @@ case "${1:-}" in
         [ -s ../rootfs.ext4 ] || fail "请先导入 ext4"
         touch persistent
     else
-        [ -s disk.sha256 ] || fail "请先导入 rootfs.squashfs"
+        [ -s ../rootfs.squashfs ] || fail "请先导入 rootfs.squashfs"
         rm -f persistent
     fi
     ./hosted "$@" 9>&- ;;

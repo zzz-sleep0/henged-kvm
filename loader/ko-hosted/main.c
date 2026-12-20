@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "model.h"
-/* Validate a paired guest build without mapping or executing guest code. */
-#include <crypto/hash.h>
-#include <crypto/sha2.h>
+/* One backend accepts the layout from each trusted Guest input. */
 #include <linux/cpu.h>
 #include <linux/device.h>
 #include <linux/delay.h>
@@ -50,13 +48,10 @@ MODULE_PARM_DESC(guest_vhw, "Return HOSTED_EVENT_VHW from TRACE 1 for the guest-
 static_assert(sizeof(struct hosted_ledger_rec) == 56);
 static_assert(sizeof(struct hosted_ledger_hdr) == 32);
 
-/* Fixed layout lets the packaging step check the actual linked records. */
-static_assert(sizeof(struct guest_file) == 72);
-static_assert(SHA256_DIGEST_SIZE == 32);
-static const struct guest_file files[] __used __section(".hosted_files") = {
-#include "guest-files.h"
-};
-static_assert(ARRAY_SIZE(files) == GUEST_FILE_COUNT);
+static_assert(sizeof(struct hkvm_layout) == 36);
+static_assert(HKVM_IMAGE_MAX == GUEST_SYMBOLS_OFF - GUEST_IMAGE_OFF);
+static_assert(HKVM_SYMBOLS_MAX == GUEST_TABLES_OFF - GUEST_SYMBOLS_OFF);
+static_assert(HKVM_DTB_MAX == GUEST_IMAGE_OFF - GUEST_DTB_OFF);
 
 static const char * const phases[] = { "idle", "queued", "running", "stopping", "done", "uploading" };
 /* Rebuild the private boot data on every entry, including guest reboot.
@@ -74,9 +69,9 @@ static int guest_boot_data(const struct guest_files *set)
 	if (u->append[0]) {
 		const unsigned char space = ' ';
 
-		rc = guest_copy(ram, GUEST_DTB_OFF + HOSTED_DTB_APPEND_OFFSET, &space, 1);
+		rc = guest_copy(ram, GUEST_DTB_OFF + u->layout.append, &space, 1);
 		if (!rc)
-			rc = guest_copy(ram, GUEST_DTB_OFF + HOSTED_DTB_APPEND_OFFSET + 1,
+			rc = guest_copy(ram, GUEST_DTB_OFF + u->layout.append + 1,
 					(const unsigned char *)u->append, strlen(u->append) + 1);
 		if (rc)
 			return rc;
@@ -90,15 +85,13 @@ static int guest_boot_data(const struct guest_files *set)
 	end = cpu_to_be64(ram->base + off + u->initrd_size);
 	rc = guest_copy(ram, off, u->initrd, u->initrd_size);
 	if (!rc)
-		rc = guest_copy(ram, GUEST_DTB_OFF + HOSTED_DTB_START_OFFSET,
+		rc = guest_copy(ram, GUEST_DTB_OFF + u->layout.start,
 				(const unsigned char *)&start, sizeof(start));
 	if (!rc)
-		rc = guest_copy(ram, GUEST_DTB_OFF + HOSTED_DTB_END_OFFSET,
+		rc = guest_copy(ram, GUEST_DTB_OFF + u->layout.end,
 				(const unsigned char *)&end, sizeof(end));
 	return rc;
 }
-
-static size_t upload_size;
 
 static struct workqueue_struct *worker;
 static DEFINE_MUTEX(lock);
@@ -368,7 +361,7 @@ static int reset_guest_ram(void)
 	guest_ram_release(&old);
 	if (stopping())
 		return -ECANCELED;
-	rc = guest_populate(&fresh, &vm.files, ram_mib, HOSTED_DTB_REG_OFFSET);
+	rc = guest_populate(&fresh, &vm.files, ram_mib, vm.files.upload->layout.reg);
 	if (rc)
 		return rc;
 	mutex_lock(&lock);
@@ -377,70 +370,21 @@ static int reset_guest_ram(void)
 	return 0;
 }
 
-/* Only transfer ownership of bytes that passed the complete digest check. */
-static int verify_file(const struct guest_file *file, const struct firmware *uploaded,
-		       const struct firmware **keep)
+/* The firmware-loader fallback uses the same input as HKVM_IMAGE. */
+static int request_input(struct guest_upload **out)
 {
-	const struct firmware *fw = uploaded;
-	const char *source = uploaded ? "upload" : "firmware";
-	struct crypto_shash *tfm;
-	SHASH_DESC_ON_STACK(desc, tfm);
-	u8 digest[SHA256_DIGEST_SIZE];
-	size_t pos, len;
+	const struct firmware *fw;
 	int rc;
 
-	if (!uploaded) {
-		rc = request_firmware_direct(&fw, file->name, hosted_device());
-		if (rc) {
-			set_diagnostic(source, file->name, "request-failed");
-			return rc;
-		}
+	rc = request_firmware_direct(&fw, "hosted-linux-guest/input", hosted_device());
+	if (rc)
+		return rc;
+	rc = allocate_upload(out, fw->size);
+	if (!rc) {
+		memcpy((*out)->bytes, fw->data, fw->size);
+		rc = split_upload(*out);
 	}
-	if (fw->size != file->size) {
-		rc = -EBADMSG;
-		set_diagnostic(source, file->name, "size-mismatch");
-		goto out;
-	}
-	tfm = crypto_alloc_shash("sha256", 0, 0);
-	if (IS_ERR(tfm)) {
-		rc = PTR_ERR(tfm);
-		set_diagnostic("sha256", file->name, "allocate-failed");
-		goto out;
-	}
-	desc->tfm = tfm;
-	rc = crypto_shash_init(desc);
-	if (rc) {
-		set_diagnostic("sha256", file->name, "init-failed");
-		goto free_hash;
-	}
-	for (pos = 0; pos < fw->size; pos += len) {
-		if (stopping()) {
-			rc = -ECANCELED;
-			set_diagnostic("sha256", file->name, "cancelled");
-			goto free_hash;
-		}
-		len = min_t(size_t, SZ_64K, fw->size - pos);
-		rc = crypto_shash_update(desc, fw->data + pos, len);
-		if (rc) {
-			set_diagnostic("sha256", file->name, "update-failed");
-			goto free_hash;
-		}
-		cond_resched();
-	}
-	rc = crypto_shash_final(desc, digest);
-	if (rc) {
-		set_diagnostic("sha256", file->name, "final-failed");
-	} else if (memcmp(digest, file->digest, sizeof(digest))) {
-		rc = -EBADMSG;
-		set_diagnostic(source, file->name, "sha256-mismatch");
-	}
-free_hash:
-	crypto_free_shash(tfm);
-out:
-	if (!rc && keep)
-		*keep = fw;
-	else if (!uploaded)
-		release_firmware(fw);
+	release_firmware(fw);
 	return rc;
 }
 
@@ -468,7 +412,7 @@ static void preflight(struct work_struct *work)
 		/* release is excluded until finish(), including during shutdown. */
 		set_diagnostic("populate", NULL, "in-progress");
 		rc = guest_populate(&pending.ram, &vm.files, ram_mib,
-				    HOSTED_DTB_REG_OFFSET);
+				    vm.files.upload->layout.reg);
 	}
 	if (!rc && (op == OP_DRY || op == OP_RUN)) {
 		set_diagnostic("probe", NULL, "in-progress");
@@ -491,11 +435,11 @@ static void preflight(struct work_struct *work)
 			if (boot) {
 				unsigned char count = '0' + vm.nr_vcpus;
 
-				rc = guest_seed_boot(&vm.files, HOSTED_DTB_REG_OFFSET,
-						     HOSTED_DTB_SEED_OFFSET);
+				rc = guest_seed_boot(&vm.files, vm.files.upload->layout.reg,
+						     vm.files.upload->layout.seed);
 				if (!rc)
 					rc = guest_copy(&vm.files.ram, GUEST_DTB_OFF +
-							HOSTED_DTB_CPUS_OFFSET, &count, 1);
+							vm.files.upload->layout.cpus, &count, 1);
 				if (!rc)
 					rc = guest_boot_data(&vm.files);
 				if (rc) {
@@ -534,16 +478,16 @@ static void preflight(struct work_struct *work)
 		if (rc && probe_report)
 			set_diagnostic("linux-probe", NULL, vm.vcpus[0].detail);
 	}
-	for (i = 0; (op == OP_VERIFY || op == OP_STAGE) && !rc && i < ARRAY_SIZE(files); i++) {
-		const struct firmware *view = pending.upload ? &pending.upload->views[i] : NULL;
-
-		if (stopping())
-			break;
-		set_diagnostic(view ? "upload" : "firmware", files[i].name, "in-progress");
-		rc = verify_file(&files[i], view, op == OP_STAGE ? &pending.refs[i] : NULL);
-		if (!rc) {
+	if (!rc && (op == OP_VERIFY || op == OP_STAGE)) {
+		if (!pending.upload)
+			rc = request_input(&pending.upload);
+		if (rc) {
+			set_diagnostic("firmware", "input", "load-failed");
+		} else {
+			for (i = 0; i < GUEST_FILE_COUNT; i++)
+				pending.refs[i] = &pending.upload->views[i];
 			mutex_lock(&lock);
-			state.verified++;
+			state.verified = GUEST_FILE_COUNT;
 			mutex_unlock(&lock);
 		}
 	}
@@ -585,6 +529,7 @@ static ssize_t format_status(char *buf)
 	mutex_lock(&lock);
 	{
 		const struct hosted_symbol_state *syms = hosted_symbols_state();
+		const struct guest_upload *u = state.incoming ?: vm.files.upload;
 		unsigned int running = 0;
 
 		for (unsigned int i = 0; i < vm.nr_vcpus; i++)
@@ -607,7 +552,8 @@ static ssize_t format_status(char *buf)
 			       !!vm.files.refs[0], ram->count * HOSTED_PAGE_SIZE >> 20,
 			       ram->count,
 			       ram->capacity * sizeof(*ram->g2h) + ram->slots * sizeof(*ram->h2g),
-			       state.incoming ? state.incoming->received : 0, upload_size, files[GUEST_IMAGE].size,
+			       state.incoming ? state.incoming->total : 0, u ? u->total : 0,
+			       u ? (size_t)u->layout.image : 0,
 			       state.stage[0] ? state.stage : "-",
 			       state.file[0] ? state.file : "-",
 			       state.detail[0] ? state.detail : "-",
@@ -739,56 +685,52 @@ out:
 	return rc;
 }
 
-/* Publish a complete immutable upload or nothing. No file reference may
- * remain on the upload: this misc fd itself pins the module. */
-static int manage_image(struct file *file, const struct hkvm_boot *boot)
+/* Copy once into VM-owned memory. Publish only after all user accesses. */
+static int manage_image(const struct hkvm_boot *boot)
 {
 	const struct hkvm_image *image = &boot->image;
-	void *data, *initrd = NULL;
+	struct guest_upload *u;
 	int rc;
 
 	if (boot->length > HKVM_INITRD_MAX ||
 	    !!boot->length != !!boot->initrd ||
 	    !memchr(boot->append, 0, sizeof(boot->append)))
 		return -EINVAL;
-	if (image->size != upload_size)
-		return -EMSGSIZE;
-	data = vmalloc(upload_size);
-	if (!data)
-		return -ENOMEM;
-	if (copy_from_user(data, u64_to_user_ptr(image->address), upload_size)) {
-		vfree(data);
-		return -EFAULT;
+	rc = allocate_upload(&u, image->size);
+	if (rc)
+		return rc;
+	if (copy_from_user(u->bytes, u64_to_user_ptr(image->address), u->total)) {
+		rc = -EFAULT;
+		goto fail;
 	}
+	rc = split_upload(u);
+	if (rc)
+		goto fail;
 	if (boot->length) {
-		if (!guest_has_room(DIV_ROUND_UP(boot->length, HOSTED_PAGE_SIZE))) {
-			vfree(data);
-			return -ENOMEM;
+		rc = -ENOMEM;
+		if (!guest_has_room(DIV_ROUND_UP(boot->length, HOSTED_PAGE_SIZE)))
+			goto fail;
+		u->initrd = vmalloc(boot->length);
+		if (!u->initrd)
+			goto fail;
+		if (copy_from_user(u->initrd, u64_to_user_ptr(boot->initrd), boot->length)) {
+			rc = -EFAULT;
+			goto fail;
 		}
-		initrd = vmalloc(boot->length);
-		if (!initrd || copy_from_user(initrd, u64_to_user_ptr(boot->initrd), boot->length)) {
-			rc = initrd ? -EFAULT : -ENOMEM;
-			vfree(initrd);
-			vfree(data);
-			return rc;
-		}
+		u->initrd_size = boot->length;
 	}
+	strscpy(u->append, boot->append, sizeof(u->append));
 	mutex_lock(&lock);
-	rc = image->seq != state.sequence ? -ESTALE :
-		upload_chunk(&state, file, files, upload_size, data, 0, upload_size);
+	rc = image->seq != state.sequence ? -ESTALE : publish_upload(&state, u);
 	if (!rc) {
-		state.incoming->initrd = initrd;
-		state.incoming->initrd_size = boot->length;
-		strscpy(state.incoming->append, boot->append, sizeof(state.incoming->append));
-		initrd = NULL;
-		fput(state.incoming->writer);
-		state.incoming->writer = NULL;
 		strscpy(state.stage, "upload", sizeof(state.stage));
-		strscpy(state.detail, "ready-for-verification", sizeof(state.detail));
+		strscpy(state.detail, "ready-for-staging", sizeof(state.detail));
 	}
 	mutex_unlock(&lock);
-	vfree(initrd);
-	vfree(data);
+	if (!rc)
+		return 0;
+fail:
+	discard_upload(u);
 	return rc;
 }
 
@@ -866,7 +808,7 @@ long hosted_manage(struct file *file, unsigned int cmd, void __user *arg)
 		boot = kzalloc(sizeof(*boot), GFP_KERNEL);
 		if (!boot)
 			return -ENOMEM;
-		rc = copy_from_user(boot, arg, _IOC_SIZE(cmd)) ? -EFAULT : manage_image(file, boot);
+		rc = copy_from_user(boot, arg, _IOC_SIZE(cmd)) ? -EFAULT : manage_image(boot);
 		kfree(boot);
 		return rc;
 	}
@@ -882,16 +824,8 @@ static int __init hosted_init(void)
 {
 	int rc;
 
-	/* Bound the sum and allocation before publishing the upload interface. */
-	if (!files[GUEST_IMAGE].size || files[GUEST_IMAGE].size > GUEST_SYMBOLS_OFF - GUEST_IMAGE_OFF ||
-	    !files[GUEST_SYMBOLS].size || files[GUEST_SYMBOLS].size > GUEST_TABLES_OFF - GUEST_SYMBOLS_OFF ||
-	    !files[GUEST_DTB].size || files[GUEST_DTB].size > GUEST_IMAGE_OFF - GUEST_DTB_OFF)
-		return -EINVAL;
-	upload_size = files[GUEST_IMAGE].size + files[GUEST_SYMBOLS].size + files[GUEST_DTB].size;
 	if (ram_mib < GUEST_MIN_MIB || ram_mib > GUEST_MAX_MIB)
 		return -EINVAL;
-	if (!IS_ENABLED(CONFIG_FW_LOADER))
-		return -EOPNOTSUPP;
 	hosted_symbols_init();
 	hosted_ledger_reset();
 	hosted_init_vcpus(&vm);
@@ -930,6 +864,4 @@ module_init(hosted_init);
 module_exit(hosted_exit);
 MODULE_DESCRIPTION("Hosted Linux ARM64 cooperative VM backend");
 MODULE_LICENSE("GPL");
-MODULE_FIRMWARE("hosted-linux-guest/Image");
-MODULE_FIRMWARE("hosted-linux-guest/System.map");
-MODULE_FIRMWARE("hosted-linux-guest/guest.dtb");
+MODULE_FIRMWARE("hosted-linux-guest/input");

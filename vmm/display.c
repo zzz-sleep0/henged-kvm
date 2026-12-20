@@ -36,12 +36,8 @@ struct display {
 	struct hgpu_ib input[128];
 	unsigned head, queued;
 	int fd;
-#ifdef HOSTED_GRALLOC
 	pid_t child;
-#ifdef HOSTED_SCANOUT_TEST
 	const struct buffer_table *pool;
-#endif
-#endif
 	struct hd_message layout;
 	struct frame front, previous;
 	struct signal latch;
@@ -152,7 +148,6 @@ static int fail_display(struct display *d, int err)
 	return -ESHUTDOWN;
 }
 
-#ifdef HOSTED_GRALLOC
 /* The Android owner outlives individual viewers. EOF on the private socket
  * requests a clean exit. A crashed/blocked child must not outlive the VM. */
 void display_reap(pid_t child)
@@ -177,12 +172,12 @@ int display_pool(struct buffer_table *t, int fd, pid_t child)
 	if (rc)
 		return rc;
 	t->display->child = child;
-#ifdef HOSTED_SCANOUT_TEST
-	t->display->pool = t;
-#endif
+	/* Reading pixels is opt-in even when the display is enabled. */
+	const char *capture = getenv("HOSTED_SCANOUT_CAPTURE");
+	if (capture && *capture)
+		t->display->pool = t;
 	return 0;
 }
-#endif
 
 static int present(struct display *d, uint64_t token)
 {
@@ -276,9 +271,7 @@ static int signaled(struct signal *s)
 	return 1;
 }
 
-#if defined(HOSTED_GRALLOC) && defined(HOSTED_SCANOUT_TEST)
-#include "../tests/gpu/dmabuf/check-scanout.h"
-#endif
+#include "scanout.h"
 
 static int progress(struct display *d)
 {
@@ -294,10 +287,10 @@ static int progress(struct display *d)
 	if (!latch || !release)
 		return now_ms() >= d->deadline ? fail_display(d, -ETIMEDOUT) : 0;
 	d->latched += d->front.token != 0;
-#if defined(HOSTED_GRALLOC) && defined(HOSTED_SCANOUT_TEST)
-	sample_frame(d, &d->previous, "release");
-	sample_frame(d, &d->front, "latch");
-#endif
+	if (d->pool) {
+		sample_frame(d, &d->previous, "release");
+		sample_frame(d, &d->front, "latch");
+	}
 	d->retired += d->previous.token != 0;
 	d->previous = (struct frame){ .release.fd = -1 };
 	d->pending = false;
@@ -390,8 +383,6 @@ void display_close(struct display *d)
 	drop_fd(&d->previous.release.fd);
 	drop_fd(&d->front.release.fd);
 	drop_fd(&d->fd);
-#ifdef HOSTED_GRALLOC
 	display_reap(d->child);
-#endif
 	free(d);
 }

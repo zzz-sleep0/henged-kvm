@@ -12,6 +12,4 @@ $(foreach objfile,$(kallrecon-objs),$(eval CFLAGS_$(objfile) += \
 	-Wno-declaration-after-statement -Wno-unused-variable \
 	-Wno-unused-function -Wno-strict-prototypes))
 
-# Keep the checked input set tied to the object even on incremental builds.
-$(obj)/main.o: $(obj)/guest-files.h
-clean-files := guest-files.h guest.dtb
+clean-files := guest.dtb

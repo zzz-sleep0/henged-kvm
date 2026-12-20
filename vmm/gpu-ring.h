@@ -15,11 +15,11 @@ struct gpu_ring_worker {
 	int transport, kick;
 	bool stop;
 	uint64_t generation, sequence;
-	uint64_t groups, wakeups, notifications;
+	uint64_t groups, wakeups, notifications, allocations;
 };
 
 int gpu_ring_start(struct gpu_ring_worker *w, struct gpu_backend *client, int transport,
 		   uint64_t serial, uint64_t generation, uint32_t features);
 int gpu_ring_stop(struct gpu_ring_worker *w);
-int gpu_ring_dispatch(struct gpu_backend *client, struct hgpu_packet *packet);
+int gpu_ring_dispatch(struct gpu_backend *client, struct hgpu_packet *packet, uint64_t serial);
 #endif
