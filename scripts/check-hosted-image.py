@@ -56,8 +56,8 @@ require(map_start == symbols["hosted_phys_map_area"],
         "hosted physical map symbol disagrees with its linker section")
 require(map_start % page == 0 and map_start >= end and map_end <= symbols["_end"],
         "hosted physical map is outside the image or inside cleared BSS")
-# 2 GiB of 4 KiB chunks (8-byte g2h) plus a two-slot-per-chunk reverse index.
-require(map_end - map_start >= (8 << 20),
+# 4 GiB of 4 KiB chunks (8-byte g2h) plus a two-slot-per-chunk reverse index.
+require(map_end - map_start >= (16 << 20),
         "hosted physical map area is too small")
 # Match patch 0017. The fixed, 2 MiB aligned image fits in one 1 GiB region.
 # Reserve the root, one PMD, seven segment pages and eight switch/FDT pages,

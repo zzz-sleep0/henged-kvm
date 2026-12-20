@@ -15,7 +15,7 @@ int main(void)
 	unsigned int i;
 
 	assert(!hosted_map_slots(0) && !hosted_map_slots(HOSTED_MAX_PAGES + 1));
-	assert(map.slots == 1048576);
+	assert(map.slots == 2097152);
 	map.g2h = calloc(map.capacity, sizeof(*map.g2h));
 	map.h2g = calloc(map.slots, sizeof(*map.h2g));
 	assert(hosted_map_valid(&map));
@@ -39,10 +39,10 @@ int main(void)
 		assert(hosted_hpa_to_gpa(&map, hpa - 1, &out) == -ENOENT);
 	}
 	assert(hosted_gpa_to_hpa(&map, map.base - 1, &out) == -ERANGE);
-	assert(hosted_gpa_to_hpa(&map, map.base + (2ULL << 30), &out) == -ERANGE);
+	assert(hosted_gpa_to_hpa(&map, map.base + (4ULL << 30), &out) == -ERANGE);
 	assert(hosted_hpa_to_gpa(&map, HOSTED_PA_LIMIT, &out) == -ERANGE);
 	free(map.g2h);
 	free(map.h2g);
-	puts("PASS 524288 scattered 4 KiB pages");
+	puts("PASS 1048576 scattered 4 KiB pages");
 	return 0;
 }

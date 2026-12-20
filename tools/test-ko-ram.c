@@ -96,7 +96,9 @@ static void vfree(void *ptr)
 
 static long si_mem_available(void)
 {
-	return sim.allocated >= sim.low_after ? 0 : 1000000;
+	long reserve = 256L << (20 - HOSTED_PAGE_SHIFT);
+
+	return sim.allocated >= sim.low_after ? 0 : HOSTED_MAX_PAGES + reserve + 1;
 }
 
 static bool stopping(void)
