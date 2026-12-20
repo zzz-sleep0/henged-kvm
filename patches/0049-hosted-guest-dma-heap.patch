@@ -178,12 +178,7 @@ index 879c7005d..184befc96 100644
  		}
  	}
  	mutex_unlock(&c->lock);
-@@ -596,7 +676,16 @@ static struct miscdevice gpu_device = {
- 
- static int __init gpu_init(void)
- {
-+	int ret;
-+
+@@ -596,2 +676,9 @@
  	BUILD_BUG_ON(sizeof(struct hgpu_pages) != PAGE_SIZE);
 -	return misc_register(&gpu_device);
 +	ret = misc_register(&gpu_device);
@@ -194,8 +189,6 @@ index 879c7005d..184befc96 100644
 +	if (ret)
 +		misc_deregister(&gpu_device);
 +	return ret;
- }
- device_initcall(gpu_init);
 diff --git a/include/linux/hosted-gpu.h b/include/linux/hosted-gpu.h
 index d0ea7fdf4..3830a874a 100644
 --- a/include/linux/hosted-gpu.h
