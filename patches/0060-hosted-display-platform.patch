@@ -1,0 +1,83 @@
+--- a/arch/arm64/machine/display.c
++++ b/arch/arm64/machine/display.c
+@@ -4,7 +4,7 @@
+  * the very same buffers. Only a token crosses the VM boundary on a page flip.
+  */
+ #include <linux/delay.h>
+-#include <linux/device/faux.h>
++#include <linux/platform_device.h>
+ #include <linux/hosted-gpu.h>
+ #include <linux/module.h>
+ #include <asm/hosted.h>
+@@ -385,34 +385,42 @@
+ 	return drm_dev_register(dev, 0);
+ }
+ 
++/* Hosted has a scanout engine with real device-backed dma-bufs. A faux
++ * parent advertises a test device to libdrm consumers (e.g. vgem).
++ */
++static struct platform_driver hosted_display_driver = {
++	.driver = {
++		.name = "hosted-display",
++		.suppress_bind_attrs = true,
++	},
++};
++
++struct hosted_mode {
++	u32 width, height, pitch;
++};
++
++static int __init hosted_display_probe(struct platform_device *pdev)
++{
++	const struct hosted_mode *mode = dev_get_platdata(&pdev->dev);
++	struct hosted_display *d;
++
++	d = devm_drm_dev_alloc(&pdev->dev, &hosted_drm_driver, struct hosted_display, drm);
++	if (IS_ERR(d))
++		return PTR_ERR(d);
++	d->packet = (void *)devm_get_free_pages(&pdev->dev, GFP_KERNEL | __GFP_ZERO, 0);
++	if (!d->packet)
++		return -ENOMEM;
++	d->mode = (struct drm_display_mode){
++		DRM_MODE_INIT(60, mode->width, mode->height, 0, 0)
++	};
++	d->pitch = mode->pitch;
++	return hosted_modeset_init(d);
++}
++
+ int __init hosted_display_init(u32 width, u32 height, u32 pitch)
+ {
+-	struct faux_device *fdev = faux_device_create("hosted-display", NULL, NULL);
+-	struct hosted_display *d;
+-	int ret = -ENOMEM;
+-
+-	if (!fdev)
+-		return -ENODEV;
+-	if (!devres_open_group(&fdev->dev, NULL, GFP_KERNEL))
+-		goto destroy;
+-	d = devm_drm_dev_alloc(&fdev->dev, &hosted_drm_driver, struct hosted_display, drm);
+-	if (IS_ERR(d)) {
+-		ret = PTR_ERR(d);
+-		goto fail;
+-	}
+-	d->packet = (void *)devm_get_free_pages(&fdev->dev, GFP_KERNEL | __GFP_ZERO, 0);
+-	if (!d->packet)
+-		goto fail;
+-	d->mode = (struct drm_display_mode){ DRM_MODE_INIT(60, width, height, 0, 0) };
+-	d->pitch = pitch;
+-	ret = hosted_modeset_init(d);
+-	if (!ret) {
+-		devres_remove_group(&fdev->dev, NULL);
+-		return 0;
+-	}
+-fail:
+-	devres_release_group(&fdev->dev, NULL);
+-destroy:
+-	faux_device_destroy(fdev);
+-	return ret;
+-}
++	const struct hosted_mode mode = { width, height, pitch };
++
++	return PTR_ERR_OR_ZERO(platform_create_bundle(&hosted_display_driver,
++				hosted_display_probe, NULL, 0, &mode, sizeof(mode)));
++}
