@@ -1,0 +1,41 @@
+--- a/arch/arm64/machine/kgsl.c
++++ b/arch/arm64/machine/kgsl.c
+@@ -214,12 +214,23 @@
+ 			*p = c->device;
+ 			return 0;
+ 		}
+-		if (s->submitted && s->idle && s->context == p->context &&
++		/* A host-side scanout or release may already have waited for
++		 * this submission. Never infer completion from timestamp order.
++		 */
++		if (s->submitted && s->context == p->context &&
+ 		    ((p->op == HGPU_TIMESTAMP && p->value == 2) ||
+ 		     (p->op == HGPU_WAIT && p->timestamp == s->latest))) {
++			u64 *word = &c->ring->retired[p->context % HGPU_MAX_CONTEXTS];
++
++			if (!s->idle && p->context &&
++			    smp_load_acquire(word) == (((u64)p->context << 32) | s->latest))
++				s->idle = true;
++			if (!s->idle)
++				goto dispatch;
+ 			p->timestamp = s->latest;
+ 			return 0;
+ 		}
++dispatch:
+ 		ring_stage(c, p, 0);
+ 		ret = ring_publish(c, p, 1, pages);
+ 		if (!ret && info)
+--- a/include/linux/hosted-gpu-ring.h
++++ b/include/linux/hosted-gpu-ring.h
+@@ -86,6 +86,11 @@
+ 	__u32 reserved;
+ 	struct hgpu_ring_entry requests[HGPU_RING_ENTRIES];
+ 	struct hgpu_ring_completion completions[HGPU_RING_ENTRIES];
++	/* Optional v4 tail in existing zeroed page padding. One atomic word:
++	 * high 32 bits = nonzero context, low 32 bits = retired latest stamp.
++	 * A zero word or a hash collision is a miss, never a reason to wait.
++	 */
++	__u64 retired[HGPU_MAX_CONTEXTS];
+ };
+ 
+ #define HGPU_RING_BYTES \

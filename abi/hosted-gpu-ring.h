@@ -86,6 +86,11 @@ struct hgpu_ring {
 	__u32 reserved;
 	struct hgpu_ring_entry requests[HGPU_RING_ENTRIES];
 	struct hgpu_ring_completion completions[HGPU_RING_ENTRIES];
+	/* Optional v4 tail in existing zeroed page padding. One atomic word:
+	 * high 32 bits = nonzero context, low 32 bits = retired latest stamp.
+	 * A zero word or a hash collision is a miss, never a reason to wait.
+	 */
+	__u64 retired[HGPU_MAX_CONTEXTS];
 };
 
 #define HGPU_RING_BYTES \
