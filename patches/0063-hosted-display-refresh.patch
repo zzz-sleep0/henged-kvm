@@ -1,0 +1,81 @@
+--- a/include/linux/hosted-gpu.h
++++ b/include/linux/hosted-gpu.h
+@@ -24,6 +24,8 @@
+ /* Optional scanout. QUERY.flags advertises it only to a capable guest. */
+ #define HGPU_HAS_DISPLAY 1U
+ #define HGPU_DISPLAY_READY 1U
++#define HGPU_MIN_REFRESH_HZ 24U
++#define HGPU_MAX_REFRESH_HZ 240U
+ 
+ enum hgpu_op {
+ 	HGPU_PROBE = 0,
+@@ -42,7 +44,8 @@
+ 	HGPU_BUFFER_QUERY = 12, /* id=index -> count, size, value=boot token */
+ 	HGPU_BUFFER_IMPORT = 13, /* value=token, size, flags -> id, addr, flags */
+ 	HGPU_BUFFER_FLUSH = 14, /* id, size, one whole imported BO */
+-	HGPU_DISPLAY_INFO = 15, /* -> id=width, context=height, size=pitch bytes */
++	/* -> id=width, context=height, size=pitch bytes, value=Hz (0 for legacy 60 Hz) */
++	HGPU_DISPLAY_INFO = 15,
+ 	HGPU_DISPLAY_FLIP = 16, /* addr=previous, value=next token (0=off) -> value=seq */
+ 	HGPU_DISPLAY_STATUS = 17, /* value=seq -> flags=HGPU_DISPLAY_READY or 0 */
+ 	/* One logical submission, contiguous fragments on the same session.
+--- a/arch/arm64/machine/dmabuf.h
++++ b/arch/arm64/machine/dmabuf.h
+@@ -6,5 +6,5 @@
+ /* Callers must hold a dma_buf reference for the entire device binding. */
+ u64 hosted_dmabuf_token(struct dma_buf *buf);
+ struct dma_buf *hosted_dmabuf_acquire(void);
+-int hosted_display_init(u32 width, u32 height, u32 pitch);
++int hosted_display_init(u32 width, u32 height, u32 pitch, u32 refresh);
+ #endif
+--- a/arch/arm64/machine/dmabuf.c
++++ b/arch/arm64/machine/dmabuf.c
+@@ -197,13 +197,15 @@
+ 		ret = -EPROTO;
+ 		if (p->id < 16 || p->id > 8192 || p->context < 16 ||
+ 		    p->context > 8192 || p->size < 4 * p->id ||
+-		    p->size > HGPU_MAX_BO / p->context || (p->size & 3))
++		    p->size > HGPU_MAX_BO / p->context || (p->size & 3) ||
++		    (p->value && (p->value < HGPU_MIN_REFRESH_HZ ||
++				  p->value > HGPU_MAX_REFRESH_HZ)))
+ 			goto out;
+ 		for (i = 0; i < count; i++)
+ 			if (slots[i].size < p->size * p->context)
+ 				goto out;
+ 		nr_slots = count;
+-		ret = hosted_display_init(p->id, p->context, p->size);
++		ret = hosted_display_init(p->id, p->context, p->size, p->value ?: 60);
+ 		if (ret) {
+ 			nr_slots = 0;
+ 			pr_err("hosted: display init failed (%d)\n", ret);
+--- a/arch/arm64/machine/display.c
++++ b/arch/arm64/machine/display.c
+@@ -400,7 +400,7 @@
+ };
+ 
+ struct hosted_mode {
+-	u32 width, height, pitch;
++	u32 width, height, pitch, refresh;
+ };
+ 
+ static int __init hosted_display_probe(struct platform_device *pdev)
+@@ -415,15 +415,15 @@
+ 	if (!d->packet)
+ 		return -ENOMEM;
+ 	d->mode = (struct drm_display_mode){
+-		DRM_MODE_INIT(60, mode->width, mode->height, 0, 0)
++		DRM_MODE_INIT(mode->refresh, mode->width, mode->height, 0, 0)
+ 	};
+ 	d->pitch = mode->pitch;
+ 	return hosted_modeset_init(d);
+ }
+ 
+-int __init hosted_display_init(u32 width, u32 height, u32 pitch)
+-{
+-	const struct hosted_mode mode = { width, height, pitch };
++int __init hosted_display_init(u32 width, u32 height, u32 pitch, u32 refresh)
++{
++	const struct hosted_mode mode = { width, height, pitch, refresh };
+ 
+ 	return PTR_ERR_OR_ZERO(platform_create_bundle(&hosted_display_driver,
+ 				hosted_display_probe, NULL, 0, &mode, sizeof(mode)));

@@ -24,6 +24,8 @@
 /* Optional scanout. QUERY.flags advertises it only to a capable guest. */
 #define HGPU_HAS_DISPLAY 1U
 #define HGPU_DISPLAY_READY 1U
+#define HGPU_MIN_REFRESH_HZ 24U
+#define HGPU_MAX_REFRESH_HZ 240U
 
 enum hgpu_op {
 	HGPU_PROBE = 0,
@@ -42,7 +44,8 @@ enum hgpu_op {
 	HGPU_BUFFER_QUERY = 12, /* id=index -> count, size, value=boot token */
 	HGPU_BUFFER_IMPORT = 13, /* value=token, size, flags -> id, addr, flags */
 	HGPU_BUFFER_FLUSH = 14, /* id, size, one whole imported BO */
-	HGPU_DISPLAY_INFO = 15, /* -> id=width, context=height, size=pitch bytes */
+	/* -> id=width, context=height, size=pitch bytes, value=Hz (0 for legacy 60 Hz) */
+	HGPU_DISPLAY_INFO = 15,
 	HGPU_DISPLAY_FLIP = 16, /* addr=previous, value=next token (0=off) -> value=seq */
 	HGPU_DISPLAY_STATUS = 17, /* value=seq -> flags=HGPU_DISPLAY_READY or 0 */
 	/* One logical submission, contiguous fragments on the same session.
