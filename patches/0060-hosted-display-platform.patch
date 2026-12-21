@@ -77,16 +77,11 @@
 -	return ret;
 -}
 +	const struct hosted_mode mode = { width, height, pitch };
-+	static bool registered;
 +	int ret;
 +
-+	if (!registered) {
-+		ret = platform_driver_register(&hosted_display_driver);
-+		if (ret)
-+			return ret;
-+		registered = true;
-+	}
-+	}
++	ret = platform_driver_register(&hosted_display_driver);
++	if (ret)
++		return ret;
 +
 +	return PTR_ERR_OR_ZERO(platform_create_bundle(&hosted_display_driver,
 +				hosted_display_probe, NULL, 0, &mode, sizeof(mode)));
