@@ -4,9 +4,7 @@
  */
 #include <errno.h>
 #include <limits.h>
-#include <stddef.h>
 #include <stdio.h>
-#include <string.h>
 #include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <time.h>
@@ -54,23 +52,15 @@ static int consume(struct gpu_ring_worker *w, uint32_t head)
 	for (uint32_t i = 0; i < count; i++) {
 		unsigned slot = (tail + i) & HGPU_RING_MASK;
 		const struct hgpu_packet *in = &r->requests[slot].packet;
-		struct hgpu_packet local;
-		struct hgpu_packet *p = &local;
+		struct hgpu_packet *p = (struct hgpu_packet *)in;
 		int rc = -EINVAL;
 
-		if (w->trusted)
-			p = (struct hgpu_packet *)in;
-		else
-			memcpy(p, in, offsetof(struct hgpu_packet, ib));
 		/* The KO issues the mmap serial and publishes exactly one ALLOC.
 		 * A normal producer publication cannot authorize a mapping.
 		 */
-		if ((w->trusted && !serial) ||
-		    (hgpu_ring_op(p->op) && (p->op == HGPU_ALLOC) == !!serial &&
+		if (hgpu_ring_op(p->op) && (p->op == HGPU_ALLOC) == !!serial &&
 		    (!serial || p->size == r->map_bytes) && p->session == (uint32_t)w->generation &&
-		    !p->status && !p->reserved && p->count <= HGPU_MAX_IB)) {
-			if (!w->trusted && (p->op == HGPU_SUBMIT || p->op == HGPU_SUBMIT_BATCH))
-				memcpy(p->ib, in->ib, p->count * sizeof(*p->ib));
+		    !p->status && !p->reserved && p->count <= HGPU_MAX_IB) {
 			rc = gpu_ring_dispatch(w->client, p, serial);
 		}
 		if (rc == -ESHUTDOWN)
@@ -220,8 +210,7 @@ int gpu_ring_start(struct gpu_ring_worker *w, struct gpu_backend *client, int tr
 	rc = send_notice(transport, HIO_GPU_RING_BIND, serial, kick);
 	if (!rc) {
 		*w = (struct gpu_ring_worker){ .map = r, .client = client,
-			.transport = transport, .kick = kick, .generation = generation,
-			.trusted = !!(features & HGPU_RING_FEATURE_TRUSTED) };
+			.transport = transport, .kick = kick, .generation = generation };
 		rc = -pthread_create(&w->thread, NULL, ring_loop, w);
 		if (!rc)
 			return 0;

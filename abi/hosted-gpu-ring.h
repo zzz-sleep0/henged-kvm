@@ -20,8 +20,7 @@
 
 #define HGPU_RING_FEATURE_BATCH  (1U << 0)
 #define HGPU_RING_FEATURE_ASYNC  (1U << 1)
-#define HGPU_RING_FEATURE_TRUSTED (1U << 2)
-#define HGPU_RING_FEATURES (HGPU_RING_FEATURE_BATCH | HGPU_RING_FEATURE_ASYNC | HGPU_RING_FEATURE_TRUSTED)
+#define HGPU_RING_FEATURES (HGPU_RING_FEATURE_BATCH | HGPU_RING_FEATURE_ASYNC)
 
 /* Only operations on the live KGSL client can bypass the main loop.
  * The KO publishes ALLOC after registering its page list. Android imports

@@ -112,7 +112,6 @@ struct gpu_backend *gpu_backend_new(int transport, const struct buffer_table *bu
 		const char *trace = getenv("HOSTED_TRACE_SCANOUT");
 		const char *ring = getenv("HOSTED_KGSL_RING");
 		const char *async = getenv("HOSTED_KGSL_ASYNC");
-		const char *trusted = getenv("HOSTED_KGSL_TRUSTED");
 		int err = pthread_mutex_init(&g->lock, NULL);
 		if (err) {
 			free(g);
@@ -121,8 +120,6 @@ struct gpu_backend *gpu_backend_new(int transport, const struct buffer_table *bu
 		}
 		if (!ring || strcmp(ring, "0")) {
 			g->features = HGPU_RING_FEATURE_BATCH;
-			if (!trusted || strcmp(trusted, "0"))
-				g->features |= HGPU_RING_FEATURE_TRUSTED;
 			if (!async || strcmp(async, "0"))
 				g->features |= HGPU_RING_FEATURE_ASYNC;
 		}

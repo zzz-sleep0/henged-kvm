@@ -31,7 +31,6 @@ struct gpu_ring_worker {
 	int transport, kick;
 	bool stop;
 	uint64_t generation, sequence;
-	bool trusted;
 	uint64_t poll_hits, cpu_us;
 	uint64_t groups, wakeups, notifications, allocations;
 };

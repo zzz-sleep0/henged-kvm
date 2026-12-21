@@ -665,8 +665,6 @@ static void ring_fault_test(void)
 
 int main(void)
 {
-	/* Keep protocol-negative tests on the checked compatibility path. */
-	setenv("HOSTED_KGSL_TRUSTED", "0", 1);
 	mmu = false;
 	assert(gpu_probe_device() == -1 && errno == ENODEV && !opens);
 	mmu = true;
