@@ -10,7 +10,7 @@ index 3e74166..415542d 100644
  #include <linux/init.h>
  #include <linux/jiffies.h>
  #include <linux/ktime.h>
-@@ -34,16 +35,164 @@ struct gpu_bo {
+@@ -34,16 +35,163 @@ struct gpu_bo {
  	struct hk_info info;
  };
  
@@ -37,7 +37,7 @@ index 3e74166..415542d 100644
  	unsigned int objects;
  };
  
-+static void ring_attach(struct gpu_client *c, const struct hgpu_packet *open);
++static int ring_attach(struct gpu_client *c, const struct hgpu_packet *open);
 +
 +/* c->lock covers staging through consumption. At most one group of
 + * requests is outstanding, including all fragments of a large submit.
@@ -82,8 +82,7 @@ index 3e74166..415542d 100644
 +		break;
 +	case HGPU_SUBMIT:
 +	case HGPU_SUBMIT_BATCH:
-+		*s = (struct retired_stamp){ p->context, p->timestamp, true,
-+			!(c->ring->features & HGPU_RING_FEATURE_ASYNC) };
++		*s = (struct retired_stamp){ p->context, p->timestamp, true, false };
 +		break;
 +	case HGPU_WAIT:
 +	case HGPU_TIMESTAMP:
@@ -175,13 +174,17 @@ index 3e74166..415542d 100644
  /* No userspace access under this lock. In particular mmap holds mmap_lock. */
  static int transact(struct gpu_client *c, struct hgpu_packet *p,
  		    struct hgpu_pages *pages)
-@@ -51,6 +200,29 @@ static int transact(struct gpu_client *c, struct hgpu_packet *p,
+@@ -51,6 +200,33 @@ static int transact(struct gpu_client *c, struct hgpu_packet *p,
  	long ret;
  
  	lockdep_assert_held(&c->lock);
-+	if (c->ring && hgpu_ring_op(p->op)) {
-+		struct retired_stamp *s = &c->stamps[p->context % HGPU_MAX_CONTEXTS];
-+		bool info = p->op == HGPU_PROPERTY && p->id == HK_DEVICE_INFO;
++	if (hgpu_ring_op(p->op)) {
++		struct retired_stamp *s;
++		bool info;
++		if (!c->ring)
++			return -ENODEV;
++		s = &c->stamps[p->context % HGPU_MAX_CONTEXTS];
++		info = p->op == HGPU_PROPERTY && p->id == HK_DEVICE_INFO;
 +
 +		ret = ring_reserve(c);
 +		if (ret)
@@ -205,11 +208,18 @@ index 3e74166..415542d 100644
  	p->session = c->session;
  	*c->page = *p;
  	ret = hosted_gpu_call(p->op, virt_to_phys(c->page),
-@@ -93,6 +265,7 @@ static int gpu_open(struct inode *inode, struct file *file)
+@@ -93,6 +265,14 @@ static int gpu_open(struct inode *inode, struct file *file)
  		return ret ?: -EIO;
  	}
  	c->session = p.session;
-+	ring_attach(c, &p);
++	ret = ring_attach(c, &p);
++	if (ret) {
++		p = (struct hgpu_packet){ .op = HGPU_CLOSE, .session = c->session };
++		exchange(c, &p);
++		free_page((unsigned long)c->page);
++		kfree(c);
++		return ret;
++	}
  	file->private_data = c;
  	return nonseekable_open(inode, file);
  }
@@ -253,11 +263,11 @@ index 3e74166..415542d 100644
  	xa_for_each(&c->buffers, index, bo)
  		delete_bo(bo);
  	xa_destroy(&c->buffers);
-@@ -213,6 +411,46 @@ static struct hgpu_pages *page_chain(const struct gpu_bo *bo, size_t len)
+@@ -213,6 +411,47 @@ static struct hgpu_pages *page_chain(const struct gpu_bo *bo, size_t len)
  	return head;
  }
  
-+static void ring_attach(struct gpu_client *c, const struct hgpu_packet *open)
++static int ring_attach(struct gpu_client *c, const struct hgpu_packet *open)
 +{
 +	struct hgpu_packet p = { .op = HGPU_RING_ATTACH, .size = HGPU_RING_BYTES,
 +		.value = open->value };
@@ -271,30 +281,31 @@ index 3e74166..415542d 100644
 +	if (open->id != HGPU_RING_VERSION || !(open->flags & HGPU_RING_FEATURE_BATCH) ||
 +	    (open->flags & ~HGPU_RING_FEATURES) || !open->value ||
 +	    (u32)open->value != c->session)
-+		return;
++		return -EOPNOTSUPP;
 +	r = vzalloc(HGPU_RING_BYTES);
 +	if (!r)
-+		return;
++		return -ENOMEM;
 +	r->version = HGPU_RING_VERSION;
 +	r->entries = HGPU_RING_ENTRIES;
 +	r->features = open->flags;
 +	r->generation = open->value;
 +	bo.data = r;
 +	pages = page_chain(&bo, HGPU_RING_BYTES);
-+	if (pages) {
-+		mutex_lock(&c->lock);
-+		ret = transact(c, &p, pages);
-+		mutex_unlock(&c->lock);
-+		free_chain(pages);
-+		if (!ret) {
-+			c->generation = open->value;
-+			c->ring = r;
-+			return;
-+		}
-+		pr_warn_ratelimited("hosted-kgsl: ring unavailable (%d), using synchronous I/O\n",
-+				    ret);
++	if (!pages) {
++		vfree(r);
++		return -ENOMEM;
 +	}
-+	vfree(r);
++	mutex_lock(&c->lock);
++	ret = transact(c, &p, pages);
++	mutex_unlock(&c->lock);
++	free_chain(pages);
++	if (ret) {
++		vfree(r);
++		return ret;
++	}
++	c->generation = open->value;
++	c->ring = r;
++	return 0;
 +}
 +
  static int create_bo(struct gpu_client *c, u64 size, u64 flags,
@@ -411,10 +422,11 @@ index 0000000..d9873ae
 +#include "hosted-gpu.h"
 +
 +/* OPEN replies advertise version in id, features in flags and a unique
-+ * (boot epoch, session) pair in value. Zero means synchronous transport.
-+ * CLOSE/RESET stop the consumer before either side releases the pages.
++ * (boot epoch, session) pair in value. Regular KGSL operations require the
++ * attached ring. CLOSE/RESET stop the consumer before either side releases
++ * the pages.
 + */
-+#define HGPU_RING_VERSION 3U
++#define HGPU_RING_VERSION 4U
 +#define HGPU_RING_ENTRIES 256U
 +#define HGPU_RING_MASK (HGPU_RING_ENTRIES - 1)
 +#define HGPU_MAX_SESSIONS 12U
@@ -425,8 +437,7 @@ index 0000000..d9873ae
 +#define HGPU_FREE_DEFERRED 2U
 +
 +#define HGPU_RING_FEATURE_BATCH  (1U << 0)
-+#define HGPU_RING_FEATURE_ASYNC  (1U << 1)
-+#define HGPU_RING_FEATURES (HGPU_RING_FEATURE_BATCH | HGPU_RING_FEATURE_ASYNC)
++#define HGPU_RING_FEATURES HGPU_RING_FEATURE_BATCH
 +
 +/* Only operations on the live KGSL client can bypass the main loop.
 + * The KO publishes ALLOC after registering its page list. Android imports

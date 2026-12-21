@@ -110,19 +110,13 @@ struct gpu_backend *gpu_backend_new(int transport, const struct buffer_table *bu
 
 	if (g) {
 		const char *trace = getenv("HOSTED_TRACE_SCANOUT");
-		const char *ring = getenv("HOSTED_KGSL_RING");
-		const char *async = getenv("HOSTED_KGSL_ASYNC");
 		int err = pthread_mutex_init(&g->lock, NULL);
 		if (err) {
 			free(g);
 			errno = err;
 			return NULL;
 		}
-		if (!ring || strcmp(ring, "0")) {
-			g->features = HGPU_RING_FEATURE_BATCH;
-			if (!async || strcmp(async, "0"))
-				g->features |= HGPU_RING_FEATURE_ASYNC;
-		}
+		g->features = HGPU_RING_FEATURES;
 		g->trace_scanout = trace && trace[0] == '1' && !trace[1];
 		g->fd = -1;
 		g->transport = transport;
@@ -701,7 +695,7 @@ static int submit(struct gpu_backend *g, struct hgpu_packet *p,
 	ctx->submitted = true;
 	ctx->latest = req.timestamp;
 	ctx->pending++;
-	if (g->ring.map && (g->features & HGPU_RING_FEATURE_ASYNC))
+	if (g->ring.map)
 		return 0;
 	return drain_context(g, ctx);
 }

@@ -5,10 +5,11 @@
 #include "hosted-gpu.h"
 
 /* OPEN replies advertise version in id, features in flags and a unique
- * (boot epoch, session) pair in value. Zero means synchronous transport.
- * CLOSE/RESET stop the consumer before either side releases the pages.
+ * (boot epoch, session) pair in value. Regular KGSL operations require the
+ * attached ring. CLOSE/RESET stop the consumer before either side releases
+ * the pages.
  */
-#define HGPU_RING_VERSION 3U
+#define HGPU_RING_VERSION 4U
 #define HGPU_RING_ENTRIES 256U
 #define HGPU_RING_MASK (HGPU_RING_ENTRIES - 1)
 #define HGPU_MAX_SESSIONS 12U
@@ -19,8 +20,7 @@
 #define HGPU_FREE_DEFERRED 2U
 
 #define HGPU_RING_FEATURE_BATCH  (1U << 0)
-#define HGPU_RING_FEATURE_ASYNC  (1U << 1)
-#define HGPU_RING_FEATURES (HGPU_RING_FEATURE_BATCH | HGPU_RING_FEATURE_ASYNC)
+#define HGPU_RING_FEATURES HGPU_RING_FEATURE_BATCH
 
 /* Only operations on the live KGSL client can bypass the main loop.
  * The KO publishes ALLOC after registering its page list. Android imports

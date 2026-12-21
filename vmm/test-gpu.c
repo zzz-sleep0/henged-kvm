@@ -484,14 +484,10 @@ static void poll_budget_test(void)
 	puts("PASS KGSL worker poll ramp, decay, cap and idle reset");
 }
 
-static void ring_test(bool sync)
+static void ring_test(void)
 {
 	alarm(20);
 	timeout = false;
-	if (sync)
-		assert(!setenv("HOSTED_KGSL_ASYNC", "0", 1));
-	else
-		unsetenv("HOSTED_KGSL_ASYNC");
 	int fd = memfd_create("test-kgsl", MFD_CLOEXEC);
 	assert(fd >= 0);
 	ring_fd = fd;
@@ -499,7 +495,7 @@ static void ring_test(bool sync)
 	struct hgpu_packet p = { .op = HGPU_OPEN };
 	assert(g && !gpu_request(g, &p, 1));
 	unsigned session = p.session;
-	assert(p.id == HGPU_RING_VERSION && !!(p.flags & HGPU_RING_FEATURE_ASYNC) != sync);
+	assert(p.id == HGPU_RING_VERSION && p.flags == HGPU_RING_FEATURES);
 	struct hgpu_ring *r = test_ring(fd, &p);
 	p = (struct hgpu_packet){ .op = HGPU_RING_ATTACH, .session = session,
 		.size = HGPU_RING_BYTES, .value = r->generation };
@@ -564,17 +560,17 @@ static void ring_test(bool sync)
 		group[n++] = chunk(session, i, expect_ibs);
 	struct hgpu_ring_completion c = publish(r, kick, group, n);
 	assert(n == 11 && !c.status && c.timestamp == (unsigned)++before);
-	assert(commands == before && waits == waited + sync);
+	assert(commands == before && waits == waited);
 	expect_ibs = 1;
 	p = (struct hgpu_packet){ .op = HGPU_SUBMIT, .session = session, .context = 17,
 		.count = 1, .ib = {{0x4000000ffc, 9, 4}} };
 	assert(!publish(r, kick, &p, 1).status);
-	assert(commands == before + 1 && waits == waited + 2 * sync);
+	assert(commands == before + 1 && waits == waited);
 	struct hgpu_packet wait = { .op = HGPU_WAIT, .context = 17, .session = session,
 				    .timestamp = commands, .value = 1500 };
 	assert(!publish(r, kick, &wait, 1).status);
 	assert(!publish(r, kick, &wait, 1).status && g->submits == g->retired);
-	assert(waits == waited + 1 + sync);
+	assert(waits == waited + 1);
 	assert(!publish(r, kick, &p, 1).status);
 	struct hgpu_packet ts = { .op = HGPU_TIMESTAMP, .context = 17, .session = session, .value = 2 };
 	assert(publish(r, kick, &ts, 1).timestamp == (unsigned)commands);
@@ -585,16 +581,14 @@ static void ring_test(bool sync)
 	waited = waits;
 	c = publish(r, kick, &release, 1);
 	assert(!c.status && waits == waited);
-	if (!sync) {
-		assert(c.value == HGPU_FREE_DEFERRED && maps && imports);
-		assert(publish(r, kick, &p, 1).status == -EINVAL);
-		release.value = 0;
-		assert(!publish(r, kick, &release, 1).status && waits == waited + 1);
-	}
+	assert(c.value == HGPU_FREE_DEFERRED && maps && imports);
+	assert(publish(r, kick, &p, 1).status == -EINVAL);
+	release.value = 0;
+	assert(!publish(r, kick, &release, 1).status && waits == waited + 1);
 	assert(!maps && !imports);
 	assert(publish(r, kick, &release, 1).status == -ENOENT);
 	assert(g->submits == g->retired);
-	p = (struct hgpu_packet){ .op = sync ? HGPU_CLOSE : HGPU_RESET, .session = session };
+	p = (struct hgpu_packet){ .op = HGPU_RESET, .session = session };
 	assert(!gpu_request(g, &p, 99) && !g->ring.map && !opens);
 	assert(g->ring.allocations == 1);
 	assert(g->ring.groups + n - 1 == g->ring.sequence);
@@ -604,24 +598,8 @@ static void ring_test(bool sync)
 	assert(!munmap(r, HGPU_RING_BYTES));
 	assert(!close(fd));
 	ring_fd = -1;
-	unsetenv("HOSTED_KGSL_ASYNC");
 	alarm(0);
 	puts("PASS KGSL ring allocation, rollback, eventfd, slot wrap, 256 IB group, waits and shutdown");
-}
-
-static void ring_fallback_test(void)
-{
-	assert(!setenv("HOSTED_KGSL_RING", "0", 1));
-	struct gpu_backend *g = gpu_backend_new(6, NULL);
-	struct hgpu_packet p = { .op = HGPU_OPEN };
-	assert(g && !gpu_request(g, &p, 1));
-	assert(!p.id && !p.flags && !p.value && p.session);
-	p.op = HGPU_PROPERTY;
-	p.id = HK_DEVICE_INFO;
-	assert(!gpu_request(g, &p, 2) && p.value == 0x43051401 && !g->ring.map);
-	assert(!gpu_backend_free(g) && !opens);
-	unsetenv("HOSTED_KGSL_RING");
-	puts("PASS KGSL compatibility mode without a shared ring");
 }
 
 static void ring_fault_test(void)
@@ -730,11 +708,8 @@ int main(void)
 	assert(!opens);
 	external_test();
 	guest_dmabuf_test();
-	unsetenv("HOSTED_KGSL_RING");
 	poll_budget_test();
-	ring_test(false);
-	ring_test(true);
-	ring_fallback_test();
+	ring_test();
 	ring_fault_test();
 	worker_test();
 	puts("PASS GPU imports, context ownership, bounds, completion and VM reset");

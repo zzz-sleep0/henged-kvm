@@ -17,10 +17,11 @@ header from the first page that it maps. The KGSL process binds an eventfd
 to that same transaction. Each of the 12 possible sessions has an independent
 KO wait queue and eventfd.
 
-An absent offer or failed setup leaves the original synchronous client
-available. Once a group is published the Guest never retries it through
-the control channel. A corrupt queue or unknown GPU retirement fails the
-session. A lost worker response times out in the KO and stops the VM.
+A missing offer or failed ring setup fails the Guest open because regular
+KGSL operations have no compatibility transport. Once a group is published
+the Guest never retries it through the control channel. A corrupt queue or
+unknown GPU retirement fails the session. A lost worker response times out
+in the KO and stops the VM.
 Close and reset wake and join the worker, wait for pending GPU work, then
 drop the context and BO handles. The Guest keeps the ring pages until close
 returns. Reset completes before Guest RAM is reused.
@@ -62,9 +63,7 @@ foreground run. Set these variables on the VMM process before launch.
 
 | Configuration | Transport | When the VMM waits for retirement |
 | --- | --- | --- |
-| `HOSTED_KGSL_RING=0` | Original framed requests | After every submission |
-| `HOSTED_KGSL_ASYNC=0` | Shared ring | After every submission |
-| Default | Shared ring when negotiated | On demand and before lifetime transitions |
+| Default | Shared ring | On demand and before lifetime transitions |
 
 A `kgsl-ring:` line reports requests, published groups, Guest kicks, eventfd
 wakeups, completion notices and allocations for each session. The difference between
