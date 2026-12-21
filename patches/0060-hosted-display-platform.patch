@@ -77,14 +77,6 @@
 -	return ret;
 -}
 +	const struct hosted_mode mode = { width, height, pitch };
-+
-+	return PTR_ERR_OR_ZERO(platform_create_bundle(&hosted_display_driver,
-+				hosted_display_probe, NULL, 0, &mode, sizeof(mode)));
-+}
-@@ -430,6 +430,14 @@
- int __init hosted_display_init(u32 width, u32 height, u32 pitch)
- {
- 	const struct hosted_mode mode = { width, height, pitch };
 +	static bool registered;
 +	int ret;
 +
@@ -94,5 +86,7 @@
 +			return ret;
 +		registered = true;
 +	}
- 
- 	return PTR_ERR_OR_ZERO(platform_create_bundle(&hosted_display_driver,
++
++	return PTR_ERR_OR_ZERO(platform_create_bundle(&hosted_display_driver,
++				hosted_display_probe, NULL, 0, &mode, sizeof(mode)));
++}
