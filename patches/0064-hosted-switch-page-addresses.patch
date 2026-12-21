@@ -1,0 +1,170 @@
+--- a/arch/arm64/include/asm/pgtable.h
++++ b/arch/arm64/include/asm/pgtable.h
+@@ -124,13 +124,6 @@
+ 	return pa;
+ #endif
+ }
+-static inline pteval_t __phys_to_pte_val(phys_addr_t phys)
+-{
+-#ifdef CONFIG_HOSTED
+-	phys = hosted_guest_to_host_phys(phys);
+-#endif
+-	return (phys | (phys >> PTE_ADDR_HIGH_SHIFT)) & PHYS_TO_PTE_ADDR_MASK;
+-}
+ #else
+ static inline phys_addr_t __pte_to_phys(pte_t pte)
+ {
+@@ -142,15 +135,25 @@
+ 	return pa;
+ #endif
+ }
++#endif
++
++/* Encode a hardware address that has already been translated. */
++static inline pteval_t __pte_encode_pa(phys_addr_t phys)
++{
++#ifdef CONFIG_ARM64_PA_BITS_52
++	return (phys | (phys >> PTE_ADDR_HIGH_SHIFT)) & PHYS_TO_PTE_ADDR_MASK;
++#else
++	return phys;
++#endif
++}
+ 
+ static inline pteval_t __phys_to_pte_val(phys_addr_t phys)
+ {
+ #ifdef CONFIG_HOSTED
+ 	phys = hosted_guest_to_host_phys(phys);
+ #endif
+-	return phys;
+-}
+-#endif
++	return __pte_encode_pa(phys);
++}
+ 
+ #define pte_pfn(pte)		(__pte_to_phys(pte) >> PAGE_SHIFT)
+ #define pfn_pte(pfn,prot)	\
+--- a/arch/arm64/kernel/pi/pi.h
++++ b/arch/arm64/kernel/pi/pi.h
+@@ -30,8 +30,14 @@
+ void relocate_kernel(u64 offset);
+ int scs_patch(const u8 eh_frame[], int size, bool skip_dry_run);
+ 
++enum pi_map_kind {
++	PI_MAP_DEFAULT,
++	PI_MAP_CONTIG,
++	PI_MAP_HOSTED_SWITCH,	/* Loader-supplied switch page HPA */
++};
++
+ void map_range(phys_addr_t *pte, u64 start, u64 end, phys_addr_t pa,
+-	       pgprot_t prot, int level, pte_t *tbl, bool may_use_cont,
++	       pgprot_t prot, int level, pte_t *tbl, enum pi_map_kind kind,
+ 	       u64 va_offset);
+ 
+ asmlinkage void early_map_kernel(u64 boot_status, phys_addr_t fdt,
+--- a/arch/arm64/kernel/pi/map_range.c
++++ b/arch/arm64/kernel/pi/map_range.c
+@@ -24,14 +24,15 @@
+  * @prot:		Access permissions of the range
+  * @level:		Translation level for the mapping
+  * @tbl:		The level @level page table to create the mappings in
+- * @may_use_cont:	Whether the use of the contiguous attribute is allowed
++ * @kind:		Mapping policy for the leaves of this range
+  * @va_offset:		Offset between a physical page and its current mapping
+  * 			in the VA space
+  */
+ void __init map_range(phys_addr_t *pte, u64 start, u64 end, phys_addr_t pa,
+-		      pgprot_t prot, int level, pte_t *tbl, bool may_use_cont,
++		      pgprot_t prot, int level, pte_t *tbl, enum pi_map_kind kind,
+ 		      u64 va_offset)
+ {
++	bool may_use_cont = kind == PI_MAP_CONTIG && !IS_ENABLED(CONFIG_HOSTED);
+ 	u64 cmask = (level == 3) ? CONT_PTE_SIZE - 1 : U64_MAX;
+ 	ptval_t protval = pgprot_val(prot) & ~PTE_TYPE_MASK;
+ 	int lshift = (3 - level) * PTDESC_TABLE_SHIFT;
+@@ -39,9 +40,6 @@
+ 
+ 	start	&= PAGE_MASK;
+ 	pa	&= PAGE_MASK;
+-
+-	if (IS_ENABLED(CONFIG_HOSTED))
+-		may_use_cont = false;
+ 
+ 	/* Advance tbl to the entry that covers start */
+ 	tbl += (start >> (lshift + PAGE_SHIFT)) % PTRS_PER_PTE;
+@@ -75,7 +73,7 @@
+ 			}
+ 			map_range(pte, start, next, pa, prot, level + 1,
+ 				  (pte_t *)(__pte_to_phys(*tbl) + va_offset),
+-				  may_use_cont, va_offset);
++				  kind, va_offset);
+ 		} else {
+ 			/*
+ 			 * Start a contiguous range if start and pa are
+@@ -91,8 +89,15 @@
+ 			if ((end & ~cmask) <= start)
+ 				protval &= ~PTE_CONT;
+ 
+-			/* Put down a block or page mapping */
+-			*tbl = __pte(__phys_to_pte_val(pa) | protval);
++			/*
++			 * The loader supplies switch page HPAs. A numeric
++			 * overlap with guest RAM must not translate them a
++			 * second time. The tables themselves always use GPAs.
++			 */
++			if (kind == PI_MAP_HOSTED_SWITCH)
++				*tbl = __pte(__pte_encode_pa(pa) | protval);
++			else
++				*tbl = __pte(__phys_to_pte_val(pa) | protval);
+ 		}
+ 		pa += next - start;
+ 		start = next;
+@@ -112,10 +117,10 @@
+ 	/* MMU is off; pointer casts to phys_addr_t are safe */
+ 	map_range(&ptep, (u64)_stext, (u64)__initdata_begin,
+ 		  (phys_addr_t)_stext, text_prot, IDMAP_ROOT_LEVEL,
+-		  (pte_t *)pg_dir, false, 0);
++		  (pte_t *)pg_dir, PI_MAP_DEFAULT, 0);
+ 	map_range(&ptep, (u64)__initdata_begin, (u64)_end,
+ 		  (phys_addr_t)__initdata_begin, data_prot, IDMAP_ROOT_LEVEL,
+-		  (pte_t *)pg_dir, false, 0);
++		  (pte_t *)pg_dir, PI_MAP_DEFAULT, 0);
+ 
+ 	return ptep;
+ }
+--- a/arch/arm64/kernel/pi/map_kernel.c
++++ b/arch/arm64/kernel/pi/map_kernel.c
+@@ -44,8 +44,8 @@
+ {
+ 	map_range(pgd, ((u64)start + va_offset) & ~PAGE_OFFSET,
+ 		  ((u64)end + va_offset) & ~PAGE_OFFSET, (u64)start,
+-		  prot, root_level, (pte_t *)pg_dir, may_use_cont,
+-		  table_va_offset);
++		  prot, root_level, (pte_t *)pg_dir,
++		  may_use_cont ? PI_MAP_CONTIG : PI_MAP_DEFAULT, table_va_offset);
+ }
+ 
+ static void __init unmap_segment(pgd_t *pg_dir, u64 va_offset, void *start,
+@@ -145,12 +145,12 @@
+ 			map_range(&pgdp, hc_va + i * PAGE_SIZE,
+ 				  hc_va + (i + 1) * PAGE_SIZE, pa,
+ 				  PAGE_KERNEL_EXEC, root_level, (pte_t *)init_pg_dir,
+-				  false, table_va_offset);
++				  PI_MAP_HOSTED_SWITCH, table_va_offset);
+ 		}
+ 		map_range(&pgdp, LINUX64_FDT_VA,
+ 			  LINUX64_FDT_VA + PAGE_ALIGN(fdt_size), fdt,
+ 			  PAGE_KERNEL, root_level, (pte_t *)init_pg_dir,
+-			  false, table_va_offset);
++			  PI_MAP_DEFAULT, table_va_offset);
+ 	}
+ 	dsb(ishst);
+ 
+@@ -278,7 +278,7 @@
+ 	 */
+ 	map_range(&ptep, fdt, (u64)_text > fdt ? min((u64)_text, efdt) : efdt,
+ 		  fdt, PAGE_KERNEL, IDMAP_ROOT_LEVEL,
+-		  (pte_t *)init_idmap_pg_dir, false, 0);
++		  (pte_t *)init_idmap_pg_dir, PI_MAP_DEFAULT, 0);
+ 	dsb(ishst);
+ 	isb();
+ 
