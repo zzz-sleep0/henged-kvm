@@ -86,6 +86,7 @@
 +			return ret;
 +		registered = true;
 +	}
++	}
 +
 +	return PTR_ERR_OR_ZERO(platform_create_bundle(&hosted_display_driver,
 +				hosted_display_probe, NULL, 0, &mode, sizeof(mode)));
