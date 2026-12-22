@@ -3,8 +3,10 @@ CC ?= cc
 CFLAGS ?= -O2
 DRM_CFLAGS ?= $(shell pkg-config --cflags libdrm)
 WARN := -std=gnu11 -Wall -Wextra -Werror
-.PHONY: all clean
+.PHONY: all clean check-wait-reuse
 all: compute vector.spv draw session info dmabuf-test
+check-wait-reuse:
+	CC="$(CC)" CFLAGS="$(CFLAGS)" LDFLAGS="$(LDFLAGS)" ./check-wait-reuse.sh
 compute: compute.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) $< $(LDFLAGS) -lvulkan -o $@
 vector.spv: vector.comp

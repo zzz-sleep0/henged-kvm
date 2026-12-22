@@ -14,7 +14,7 @@
  	u32 context, latest;
 -	bool submitted, idle;
 +	/* Bit n names exactly latest - n, never the whole prefix. */
-+	u32 submitted, retired;
++	u64 submitted, retired;
  };
  
  struct gpu_client {
@@ -27,14 +27,14 @@
 +/* c->lock serializes these masks with ring requests. A hole, a hash
 + * collision or an out-of-window timestamp must go back to the worker.
   */
-+static u32 stamp_bit(const struct retired_stamp *s, u32 context, u32 timestamp)
++static u64 stamp_bit(const struct retired_stamp *s, u32 context, u32 timestamp)
 +{
 +	u32 age = s->latest - timestamp;
 +
 +	if (!context || context != s->context || timestamp > s->latest ||
-+	    age >= BITS_PER_TYPE(u32))
++	    age >= BITS_PER_TYPE(u64))
 +		return 0;
-+	return s->submitted & BIT(age);
++	return s->submitted & BIT_ULL(age);
 +}
 +
 +static void record_submit(struct retired_stamp *s, u32 context, u32 timestamp)
@@ -45,7 +45,7 @@
 +	 * evidence, including holes when KGSL skips a timestamp.
 +	 */
 +	if (context != s->context || timestamp <= s->latest ||
-+	    delta >= BITS_PER_TYPE(u32)) {
++	    delta >= BITS_PER_TYPE(u64)) {
 +		*s = (struct retired_stamp){ .context = context };
 +	} else {
 +		s->submitted <<= delta;
@@ -137,7 +137,7 @@
 -dispatch:
 +		if (p->op == HGPU_WAIT || (p->op == HGPU_TIMESTAMP && p->value == 2)) {
 +			u32 timestamp = p->op == HGPU_WAIT ? p->timestamp : s->latest;
-+			u32 bit = stamp_bit(s, p->context, timestamp);
++			u64 bit = stamp_bit(s, p->context, timestamp);
 +
 +			if (bit == 1)
 +				sample_latest(c, p->context);
