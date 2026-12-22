@@ -170,6 +170,17 @@ with tempfile.TemporaryDirectory() as t:
     script('3\nbeta\n1\n4\n7\n1\nother\n5\n1\n0\n', picker=True)
     assert (lib / '.selected').read_text() == 'primary'
     assert '../disks/other' in script('2\nbeta\n0\n', picker=True)
+    beta = '2\nbeta\n4\n'
+    assert '* other  raw' in script(beta + '0\n0\n', picker=True)
+    assert '保留原盘备份' in script(beta + '5\n2\n0\n0\n', picker=True)
+    assert '操作磁盘  ../disks/primary' in script('4\n5\n0\n0\n')
+    if os.geteuid() == 0:
+        assert '已备份至' in script(beta + '6\n1\n1\n0\n', picker=True)
+        assert (lib / '.bak.other').read_bytes() == data
+        assert not (lib / '.bak.primary').exists()
+        assert '已删除备份' in script(beta + '6\n3\n1\n0\n', picker=True)
+        assert not (lib / '.bak.other').exists()
+    assert (lib / '.selected').read_text() == 'primary'
     assert '启动盘不能删除' in script('4\n10\nprimary\n0\n')
     assert '被虚拟机 beta 引用' in script('4\n10\nother\n0\n')
     (lib / 'scratch').write_bytes(data)

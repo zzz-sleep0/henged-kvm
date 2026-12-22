@@ -9,6 +9,7 @@
  */
 #define HD_VERSION 1U
 #define HD_FENCE 1U /* exactly one SCM_RIGHTS sync_file, otherwise already done */
+#define HD_POST_LATCH 2U /* HD_LATCH with a fence for presentation after a confirmed latch */
 
 enum hd_type {
 	HD_INPUT = 6, /* width=event, height and pitch=arguments */
@@ -21,7 +22,11 @@ enum hd_type {
 
 struct hd_message {
 	uint32_t version, type;
-	uint64_t serial, token; /* token = boot epoch << 32 | (slot index + 1) */
+	uint64_t serial;
+	union {
+		uint64_t token; /* boot epoch << 32 | (slot index + 1) */
+		uint64_t refresh_hz; /* HD_HELLO only, zero for the default mode */
+	};
 	uint32_t width, height, pitch, count; /* HELLO only, pitch in bytes */
 	uint32_t flags, reserved;
 };

@@ -4,7 +4,7 @@ LDLIBS += -lcrypt -lext2fs -lcom_err -Wl,--gc-sections -larchive -lsquashfs -lac
 LDFLAGS ?= -static
 LDLIBS += -lslirp -lglib-2.0 -lpcre2-8 -lm
 WARN = -std=gnu11 -Wall -Wextra -Werror
-MANAGER = image.c profile.c account.c rootfs.c hosted.c menu.c lifecycle.c console.c machine.c gpu.c gpu-ring.c display.c buffer.c net.c virtio.c pool.c
+MANAGER = image.c profile.c account.c rootfs.c hosted.c menu.c lifecycle.c console.c machine.c foreground.c util-hint.c gpu.c gpu-ring.c display.c buffer.c net.c virtio.c pool.c
 OBJECTS = $(MANAGER:%.c=.build/%.o) .build/gralloc.o
 ASSETS = .build/android/gralloc .build/android/broker.dex .build/android/libhosted_broker.so
 
@@ -13,8 +13,11 @@ all: hosted
 
 # One executable. Android objects are private link inputs. Changing a menu
 # or device option does not require an SDK rebuild.
-$(ASSETS) &: android/gralloc.c android/Broker.java android/broker.c android/surface.c android/surface.h android/build.sh ../abi/hosted-display.h ../abi/hosted-pool.h
-	android/build.sh "$(CURDIR)/.build/android" embedded
+.build/android/gralloc: android/gralloc.c ../abi/hosted-pool.h
+.build/android/broker.dex: android/Broker.java
+.build/android/libhosted_broker.so: android/broker.c android/surface.c android/surface.h ../abi/hosted-display.h ../abi/hosted-gpu.h
+$(ASSETS): android/build.sh
+	android/build.sh "$(CURDIR)/.build/android" "$(@F)"
 
 .build/flags: FORCE
 	@mkdir -p .build
@@ -36,7 +39,10 @@ clean:
 
 check: hosted
 	@set -e; t=$$(mktemp); trap 'rm -f "$$t"' EXIT; \
-		$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) test-display.c display.c -Wl,--wrap=ioctl $(LDFLAGS) -lz -o "$$t"; \
+		$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) test-foreground.c $(LDFLAGS) -o "$$t"; \
+		"$$t"
+	@set -e; t=$$(mktemp); trap 'rm -f "$$t"' EXIT; \
+		$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) test-display.c display.c -Wl,--wrap=ioctl,--wrap=clock_gettime $(LDFLAGS) -lz -o "$$t"; \
 		"$$t"
 	@set -e; t=$$(mktemp); trap 'rm -f "$$t"' EXIT; \
 		$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) test-buffer.c buffer.c -Wl,--wrap=fstatfs,--wrap=ioctl $(LDFLAGS) -lz -o "$$t"; \

@@ -239,16 +239,22 @@ done:
 	return rc;
 }
 
-static int command(int argc,char **argv,void (*print)(const char *,...))
+static int command(int argc,char **argv,const char *active,void (*print)(const char *,...))
 {
 	char current[128]="", path[128];
-	int selected=selected_disk(current);
+	int selected;
+	if (active && argc == 1 && !strcmp(argv[0], "list")) {
+		selected = !strncmp(active, DIRNAME, strlen(DIRNAME));
+		if (selected) snprintf(current, sizeof(current), "%s", active);
+	} else {
+		selected = selected_disk(current);
+	}
 	if (selected<0) return 1;
 	if (argc==1 && !strcmp(argv[0],"list")) {
 		DIR *d=opendir(DIRNAME);
 		if (!d) return 1;
 		struct dirent *e;
-		print("* 默认配置启动盘   容量 / 实占\n");
+		print("* 当前启动盘   容量 / 实占\n");
 		if (!selected) print("* 默认盘\n");
 		while ((e=readdir(d))) {
 			struct stat st;
@@ -306,19 +312,49 @@ static int command(int argc,char **argv,void (*print)(const char *,...))
 	if (argc==3 && !strcmp(argv[0],"delete") && !strcmp(argv[2],"confirm") && strcmp(current,path)) {
 		int fd=open(path,O_RDONLY|O_NOFOLLOW);
 		if (fd<0) return 1;
-		int rc=flock(fd,LOCK_EX|LOCK_NB) || profile_references(path) || unlink(path);
+		char backup[128];
+		snprintf(backup, sizeof(backup), DIRNAME ".bak.%s", argv[1]);
+		int rc=flock(fd,LOCK_EX|LOCK_NB) || profile_references(path);
+		if (!rc && (!lstat(backup, &st) || errno != ENOENT)) {
+			puts("该盘仍有备份，请先在备份与恢复中处理备份。");
+			rc = 1;
+		}
+		if (!rc) rc = unlink(path);
 		close(fd);
 		return rc;
 	}
 	return 1;
 }
 
-int disk_command_print(int argc,char **argv,void (*print)(const char *,...))
+/* Only the Termux launcher installs a link in the private runtime.
+ * Keep the same ownership and mode checks on its final directory. */
+static int library_stat(struct stat *st)
+{
+	static const char target[] = "/data/data/com.termux/files/home/.local/share/hosted/disks";
+	char path[sizeof(target)];
+	if (lstat("../disks", st))
+		return -1;
+	if (!S_ISLNK(st->st_mode))
+		return 0;
+	if (geteuid() || st->st_uid ||
+	    readlink("../disks", path, sizeof(path)) != sizeof(target)-1 ||
+	    memcmp(path, target, sizeof(target)-1))
+		return -1;
+	return lstat(target, st);
+}
+
+bool disk_library_private(void)
+{
+	struct stat st;
+	return !library_stat(&st) && S_ISDIR(st.st_mode) && st.st_uid == geteuid() &&
+		!(st.st_mode & 077);
+}
+
+int disk_command_print(int argc,char **argv,const char *active,void (*print)(const char *,...))
 {
 	struct stat st;
 	if (stat("..",&st) || st.st_uid!=geteuid() || (st.st_mode&022) ||
-	    (mkdir(DIRNAME,0700) && errno!=EEXIST) || lstat("../disks",&st) ||
-	    !S_ISDIR(st.st_mode) || st.st_uid!=geteuid() || (st.st_mode&077)) {
+	    (mkdir(DIRNAME,0700) && errno!=EEXIST) || !disk_library_private()) {
 		puts("需要私有的机器数据目录。");
 		return 1;
 	}
@@ -328,7 +364,7 @@ int disk_command_print(int argc,char **argv,void (*print)(const char *,...))
 		puts("请先关机。");
 		return 1;
 	}
-	int rc=command(argc,argv,print);
+	int rc=command(argc,argv,active,print);
 	if (!rc) {
 		int dir=open(DIRNAME,O_DIRECTORY|O_RDONLY);
 		if (dir<0 || fsync(dir)) rc=1;
@@ -394,5 +430,5 @@ static void print_disk(const char *fmt,...)
 }
 int disk_command(int argc,char **argv)
 {
-	return disk_command_print(argc,argv,print_disk);
+	return disk_command_print(argc,argv,NULL,print_disk);
 }

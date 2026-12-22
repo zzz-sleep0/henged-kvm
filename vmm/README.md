@@ -4,12 +4,7 @@
 
 ## Termux
 
-后台管理和串口都由 hosted 提供。执行 tsu 后运行
-
-    cd /data/local/tmp/hl/machine
-    ./hosted
-
-KernelSU 安装版在打开管理菜单时检查 `/dev/hkvm`。节点缺失时通过模块管理脚本校验运行包并加载 KO。失败时可继续离线管理。这个动作不会开启开机加载，也不会自动启动虚拟机。
+在 Termux 执行 `hosted`。启动虚拟机时按需加载 KO，后台实例退出时自动卸载。
 
 首页显示后端状态以及活跃实例的 vCPU、内存和绑核。本目录启动的后台实例还会在持锁的 `pid` 文件中记录名称、磁盘、网络和图形配置。旧版只有 PID 的实例或外部实例显示为「未知」。选择「接管未知虚拟机」可以连接本地串口、二次确认强制关机，或将完整的本地启动记录导入新名称。导入引用原盘，当前会话仍按原身份运行。外部实例没有共享串口和磁盘记录时只支持请求关机。
 
@@ -29,7 +24,7 @@ KernelSU 安装版在打开管理菜单时检查 `/dev/hkvm`。节点缺失时�
 | 4 | 切换临时或持久盘，导入、创建、管理和导出磁盘 |
 | 5 | 保存当前配置，默认配置可另存为命名虚拟机 |
 | 7 | 返回虚拟机列表 |
-| 6 | 查看状态与日志，校验运行包，进入高级操作和帮助 |
+| 6 | 查看状态与日志，校验发行包，进入高级操作和帮助 |
 
 ### Linux 直接启动
 
@@ -40,7 +35,7 @@ KernelSU 安装版在打开管理菜单时检查 `/dev/hkvm`。节点缺失时�
 
 **4 → 4** 建盘时选 **1** 可重设已有用户密码（包括解除 root 密码锁定）或创建普通用户，选 **2** 保持原账户。只在本机隐藏提示下输入密码，仅修改新盘，发行版登录策略仍然有效。
 
-关机并确认镜像未挂载后，选 **4 → 5** 输入目标总容量（整数 GiB）。稀疏扩容需要容纳数据副本和文件系统元数据，后续写入也会消耗宿主空间。**4 → 6** 可查看实占及管理唯一备份 `../rootfs.ext4.bak`。扩容成功或手动备份成功会替换旧备份。恢复会丢弃备份后的修改。启动验证后，关机并选 **4 → 6 → 3** 可删除备份。
+关机并确认镜像未挂载后，选 **4 → 5** 输入目标总容量（整数 GiB）。稀疏扩容需要容纳数据副本和文件系统元数据，后续写入也会消耗宿主空间。**4 → 6** 可查看实占及管理当前盘的备份。默认盘使用 `../rootfs.ext4.bak`，磁盘库使用 `../disks/.bak.磁盘名`。扩容成功或手动备份成功会替换旧备份。恢复会丢弃备份后的修改。启动验证后，关机并选 **4 → 6 → 3** 可删除备份。
 
 首页的“当前”来自后端状态，“下次”只作用于本次菜单的后续启动。退出菜单后恢复默认值，`persistent` 和 `net.dns` 保持原样。切换磁盘不会创建、格式化或迁移镜像。进入持久模式后，客体对 ext4 的实际写入会保留。前台 `run` 直接连接标准输入输出，使用客体关机退出。
 
@@ -66,7 +61,7 @@ reset 异步接受，在同一 VMM 内重新加载内存。stop 终止 Guest 并
 
 ## 从源代码构建
 
-在 ARM64 Linux 上执行 make -B -C vmm LDFLAGS=-static check。按 docs/LOCAL-KO-BUILD.md 为当前补丁集的 GitHub Actions Guest 生成配套 KO。验证固件摘要后，依次拼接 Image、System.map 和 guest.dtb 生成 input。后台启动使用 root 私有的 /data/local/tmp/hl/machine 目录和上级的 rootfs.squashfs。machine 下放 hosted、input、hosted_guest.ko、kernel 和 checksums。kernel 记录配套 KMI 或宿主完整的 uname -r，checksums 覆盖前四个文件及 ../rootfs.squashfs。安装 libcrypt-dev、libssl-dev、libext2fs-dev 和 comerr-dev 以编译 SHA-256 校验和磁盘启动支持。确保 hosted 可执行。
+在 ARM64 Linux 上执行 make -B -C vmm LDFLAGS=-static check。按 docs/LOCAL-KO-BUILD.md 独立编译宿主 KO。验证固件摘要后，依次拼接 Image、System.map 和 guest.dtb 生成 input。后台启动使用 root 私有的 /data/local/tmp/hl/machine 目录和上级的 rootfs.squashfs。machine 下放 hosted、input、hosted_guest.ko 和 kernel。显式核验发行包时另需 checksums。kernel 记录配套 KMI 或宿主完整的 uname -r，checksums 覆盖前四个文件及 ../rootfs.squashfs。安装 libcrypt-dev、libssl-dev、libext2fs-dev 和 comerr-dev 以编译 SHA-256 校验和磁盘启动支持。确保 hosted 可执行。
 
 加载配套 KO 后可直接执行 `./hosted run --firmware input --disk ../rootfs.squashfs --cpus 3 --pin 6,2,4`。标准输入输出连接 hvc0。用 `./hosted --help` 查看命令。默认 512 MiB、8 核、只读盘、无网卡。
 
@@ -129,7 +124,7 @@ Guest 使用 virtio-net 的 RX 和 TX 队列。VMM 直接在队列和 libslirp �
 
 ### 磁盘库与命名虚拟机
 
-从模块的 `/data/adb/hosted/machine` 或独立运行包的 machine 目录执行。使用可信的 ARM64 系统，先关机、卸载镜像。选择以下一种来源，名称不可重复。
+从 Termux 后端的 `/data/local/hosted-linux/machine` 或独立运行包的 machine 目录执行。使用可信的 ARM64 系统，先关机、卸载镜像。选择以下一种来源，名称不可重复。
 
 ```sh
 ./hosted disk import debian /sdcard/Download/debian.ext4
@@ -141,7 +136,7 @@ Guest 使用 virtio-net 的 RX 和 TX 队列。VMM 直接在队列和 libslirp �
 - **4 → 4** 把 tar、tar.gz、tar.xz、tar.zst 或 tar.bz2 解包到私有临时目录，用宿主的 `mke2fs -d` 创建稀疏 ext4。容量为 64–131072 MiB。需要同时容纳解包文件和镜像实占空间。压缩包顶层应直接包含 etc、usr 等目录。账户设置要求标准 passwd 和 shadow 文件。新用户拥有独立主目录，使用 /bin/sh。不会修改 fstab 或安装 init。
 - **4 → 10** 按名称删除磁盘库中的副本。确认前显示容量和实占。先切换启动盘并保存所有引用它的虚拟机配置。默认盘和外部原文件不在删除范围内。
 - **4 → 8** 从磁盘名、绝对路径或当前盘导出未压缩的 tar。只导出根文件系统，不含独立分区、RAM 写入层、虚拟机配置及磁盘布局。支持 ext4、SquashFS 和旧版线性盘中的单一 Linux 根分区。请先正常关机，需要回放日志的 ext4 会被拒绝。保留常规权限、数字属主、软硬链接，暂不迁移扩展属性（含文件 capabilities）、ACL 和套接字。请保留原盘备份。
-- **5** 将当前磁盘路径、读写模式、CPU、绑核、内存、DNS、启动固件选项及启动参数保存到 `../vms/<名称>/config`。先用 **4 → 7** 选盘，再用 **3** 和 **4** 配置。所有虚拟机共享模块校验过的 Hosted 内核。
+- **5** 将当前磁盘路径、读写模式、CPU、绑核、内存、DNS、启动固件选项及启动参数保存到 `../vms/<名称>/config`。先用 **4 → 7** 选盘，再用 **3** 和 **4** 配置。所有虚拟机共享默认的 Hosted 内核。
 - 首页 **2** 打开已保存的虚拟机。旧版平铺配置在首次保存时迁入同名目录。命名虚拟机选盘不改变默认配置的 `../disks/.selected`。按 **7** 返回列表，未保存修改会丢失。列表 **4** 仅删除配置。一次只能运行一台，串口与电源操作作用于实际运行中的实例。多份配置若引用同一磁盘会共享写入，独立系统请分别导入。
 
 ```sh
@@ -156,7 +151,7 @@ Guest 使用 virtio-net 的 RX 和 TX 队列。VMM 直接在队列和 libslirp �
 ./hosted disk export arch /sdcard/Download/work.tar
 ```
 
-CLI 创建时使用当前选盘与默认设置。在模块安装目录使用 `vm start` 时，若缺少设备节点会先尝试加载 KO。用 `./hosted vm delete work confirm` 删除配置，`./hosted disk default` 取消库选盘。只有未选中且无配置引用的磁盘才能用 `./hosted disk delete arch confirm` 删除。默认盘的扩容和备份不作用于磁盘库。
+CLI 创建时使用当前选盘与默认设置。`hosted vm start 名称` 按需加载 KO。用 `./hosted vm delete work confirm` 删除配置，`./hosted disk default` 取消库选盘。只有未选中且无配置引用的磁盘才能用 `./hosted disk delete arch confirm` 删除。菜单中的扩容、备份与恢复跟随当前虚拟机选盘。共享同一镜像的虚拟机会一起受到影响。磁盘库备份保存在同目录的 `.bak.磁盘名`，删盘前需先处理备份。独立命令 `disk-grow` 和 `disk-backup` 使用磁盘库当前选盘，未选盘时使用 `../rootfs.ext4`。
 
 ### Ubuntu 重启回归（改盘，仅用于自动化测试）
 

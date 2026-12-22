@@ -11,6 +11,32 @@
 make -C vmm hosted
 ```
 
+## 窗口与前台调度
+
+在 Android 上使用内嵌 VDRM 显示代理时，默认随窗口切换整个虚拟机用户态进程树的 CPU 调度组，参考 Anland v5 的整会话模式。显示代理在窗口挂接和脱离时通过独立的 eventfd 通知 VMM。窗口尺寸变化不会再次迁移，连续事件按最终状态处理。
+
+- 窗口挂接后，VMM、显示代理和当前 KGSL 工作进程进入 `/dev/cpuctl/top-app` 与 `/dev/cpuset/top-app`。后续工作进程由 VMM 派生，自动继承分组。
+- 窗口脱离或 VMM 正常退出时，恢复两个控制器原有的分组。每次迁移都回读 `/proc/PID/cgroup`。缺少控制器、原组不一致、没有权限或部分失败时，跳过或尝试回滚并写入 `vmm.log`，虚拟机可继续运行。
+- 仅使用 VMM 持有的进程号。客体 PID 不参与宿主调度，宿主共享内核工作线程、vCPU 绑定、GPU 频率和 Android 全局策略保持原样。无窗口时仍能运行虚拟机。
+
+启动 VMM 时可设置环境变量 `HOSTED_FOREGROUND_SCHED`。默认值 `auto` 跟随窗口，`off` 或 `0` 关闭，`on` 或 `1` 在启用 VDRM 的整个运行期间保持前台调度。开启可能增加耗电。查看 `vmm.log` 中的 `foreground: top-app` 和 `foreground: restored` 核实切换。
+
+可选的 `HOSTED_FOREGROUND_UCLAMP` 为前台 VMM 和 KGSL 线程设置 Linux 调度器的最低利用率提示。默认关闭，取值为十进制 1 到 1024，0 关闭。仅在前台切组成功后生效，退出前台时撤回。已有其他最低利用率设置的线程会跳过，显示代理和共享内核线程不加提示。内核不支持时仍保留前台分组。提示可能提高功耗，可按设备实测选择数值。
+
+### 运行时核对
+
+在 Termux 中可以按次设置，例如 `HOSTED_FOREGROUND_UCLAMP=420 hosted vm start Arch`。该示例保留自动切组，420 仅为测试值，启动器会显式转交两个调度变量。需要关闭时可用 `HOSTED_FOREGROUND_SCHED=off hosted vm start Arch`。这两个选项不写入虚拟机配置。
+
+在宿主的 `machine` 目录读取 `vmm.log` 后，可用下面的命令核对 VMM 实际状态。切换一次窗口后重新读取。显示代理和 KGSL 子进程的分组也可在各自的 `/proc/PID/cgroup` 中查看。
+
+```sh
+pid=$(head -n 1 pid)
+cat "/proc/$pid/cgroup"
+grep 'uclamp.min' "/proc/$pid/sched"
+```
+
+同一设备上普通组和前台组可能拥有相同的可用 CPU 列表。切组不会强制选择大核。若 Android 接管了某个控制器并把进程移到第三个组，恢复时会保留这个新分组。若 VMM 本身已有其他最低利用率设置，整次可选提示都会跳过。
+
 ## 从虚拟机启动
 
 在 Hosted 中，进入虚拟机 → 硬件与启动 → 启用 VDRM 显示与输入，确认后返回并保存。开启显示会一起打开 KGSL。关闭显示可保留 GPU，关闭 GPU 会同时关闭显示。旧配置不自动启用显示。打开配套 VDRM Consumer 连接桌面，退出应用后仍可重新连接。

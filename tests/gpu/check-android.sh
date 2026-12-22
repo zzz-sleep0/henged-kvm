@@ -14,9 +14,7 @@ sha256sum -c SHA256SUMS >/dev/null || fail "测试盘校验失败"
 cd machine
 sha256sum -c SHA256SUMS >/dev/null || fail "运行包校验失败"
 [ -c /dev/kgsl-3d0 ] || fail "宿主没有 KGSL"
-ctl=/data/adb/modules/hosted_linux/ctl.sh
 ko=/sys/module/hosted_guest
-restore=0
 idle() { (exec 9>>pid; flock -n 9 9>&9); }
 finish() {
 	rc=$?
@@ -29,23 +27,12 @@ finish() {
 	if ! idle || [ -d "$ko" ]; then
 		fail "实验实例仍占用后端，请查看 machine/vmm.log，未强制卸载。"
 	fi
-	if [ "$restore" = 1 ]; then
-		sh "$ctl" load >/dev/null && sh "$ctl" owned || fail "原模块恢复失败"
-		echo "已恢复原模块"
-	fi
 	exit "$rc"
 }
 idle || fail "实验目录已有虚拟机运行"
-if [ -d "$ko" ]; then
-	[ -f "$ctl" ] && sh "$ctl" owned || fail "已加载的 KO 不属于 Hosted 模块"
-	./hosted status | grep -qw vm=empty || fail "请先正常关闭客体"
-fi
+[ ! -d "$ko" ] || fail "Stop Hosted and unload the active KO first"
 trap finish EXIT
 trap 'exit 130' INT HUP TERM
-if [ -d "$ko" ]; then
-	sh "$ctl" unload
-	restore=1
-fi
 echo "测试只读镜像 · 8 vCPU · KGSL · 结束后自动关机"
 ./hosted start --gpu kgsl --memory 1024 --cpus 8 --initrd none --disk ../rootfs.squashfs
 for i in $(seq 1 75); do

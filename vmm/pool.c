@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/eventfd.h>
 #include <sys/stat.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
@@ -174,14 +175,27 @@ static int start_broker(struct buffer_table *t, struct hkvm_pool *p)
 		rc = -errno;
 		goto out_files;
 	}
+	/* Independent of the display queue, even with a paused Guest or a
+	 * full input socket. The broker writes once per visibility change. */
+	int viewer = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+	if (viewer >= 0 && viewer <= 3) {
+		int copy = fcntl(viewer, F_DUPFD_CLOEXEC, 4);
+		close(viewer);
+		viewer = copy;
+	}
+	if (viewer < 0)
+		perror("viewer eventfd");
 	snprintf(uid, sizeof(uid), "%u", t->app_uid);
 	pid_t child = fork();
 	if (!child) {
 		if (dup2(pair[1], 3) < 0 || fcntl(3, F_SETFD, 0) ||
-		    syscall(SYS_close_range, 4, UINT_MAX, 0) || setenv("CLASSPATH", dex, 1))
+		    (viewer >= 0 && (dup2(viewer, 4) < 0 || fcntl(4, F_SETFD, 0))) ||
+		    syscall(SYS_close_range, viewer >= 0 ? 5 : 4, UINT_MAX, 0) ||
+		    setenv("CLASSPATH", dex, 1))
 			_exit(126);
 		execl("/system/bin/app_process", "app_process", "/system/bin",
-		      "--nice-name=hosted-broker", "org.hosted.linux.Broker", uid, lib, NULL);
+		      "--nice-name=hosted-broker", "org.hosted.linux.Broker", uid, lib,
+		      viewer >= 0 ? "4" : "-1", NULL);
 		_exit(127);
 	}
 	rc = -errno;
@@ -202,12 +216,14 @@ static int start_broker(struct buffer_table *t, struct hkvm_pool *p)
 		rc = rc < 0 ? -errno : -ETIMEDOUT;
 		goto fail;
 	}
-	rc = display_pool(t, pair[0], child);
+	rc = display_pool(t, pair[0], child, viewer);
 	if (!rc) {
 		fprintf(stderr, "gralloc: display owner pid=%d\n", child);
 		goto out_files;
 	}
 fail:
+	if (viewer >= 0)
+		close(viewer);
 	close(pair[0]);
 	display_reap(child);
 out_files:

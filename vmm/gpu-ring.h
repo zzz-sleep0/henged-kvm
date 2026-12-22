@@ -29,6 +29,8 @@ struct gpu_ring_worker {
 	struct gpu_backend *client;
 	pthread_t thread;
 	int transport, kick;
+	int pending_hint;
+	unsigned util_min;
 	bool stop;
 	uint64_t generation, sequence;
 	uint64_t poll_hits, cpu_us;
@@ -36,7 +38,8 @@ struct gpu_ring_worker {
 };
 
 int gpu_ring_start(struct gpu_ring_worker *w, struct gpu_backend *client, int transport,
-		   uint64_t serial, uint64_t generation, uint32_t features);
+		   uint64_t serial, uint64_t generation, uint32_t features, unsigned util_min);
+void gpu_ring_hint(struct gpu_ring_worker *w, int hint);
 int gpu_ring_stop(struct gpu_ring_worker *w);
 int gpu_ring_dispatch(struct gpu_backend *client, struct hgpu_packet *packet, uint64_t serial);
 #endif

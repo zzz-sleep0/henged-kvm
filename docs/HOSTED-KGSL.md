@@ -82,9 +82,11 @@ The Guest resolves an input sync file in its own kernel. With the
 [shared KGSL ring](HOSTED-KGSL-TRUSTED-PASSTHROUGH.md), a submission returns
 its real host timestamp as soon as KGSL accepts it. The VMM confirms retirement
 at explicit waits, before releasing storage and at display handoff. A failed
-retirement barrier stops the session. A timestamp event still waits for
-completion before returning a signaled Guest sync file. The Guest and
-Android reservation objects and fd tables remain separate.
+retirement barrier stops the session. The Guest can satisfy a repeated
+wait from an exact completion on the same open file and context. A pending
+latest timestamp can export a Guest sync file that signals asynchronously.
+The synchronous fallback returns a signaled fence only after completion.
+The Guest and Android reservation objects and fd tables remain separate.
 
 GPU completion alone gives no permission to overwrite a buffer still held
 by Android. Without a display socket the owner waits for VMM exit before
@@ -124,6 +126,10 @@ endpoint as `--display-fd N` with at least two `--dmabuf-fd` arguments.
 The owner keeps the other endpoint and the complete native handles.
 It must validate that the gralloc allocation really uses linear BGRA8888
 with one pixel plane. File size alone cannot establish the layout.
+The broker reads the default Android display mode at startup. `HD_HELLO`
+uses the token field for the rounded refresh rate in Hz. The VMM returns
+it in `HGPU_DISPLAY_INFO.value`. Both ends accept 24 through 240 Hz and
+zero for the legacy 60 Hz default. This is a mode selected at boot.
 
 1. The DRM helpers wait for the producer's input fence before the commit
    tail sends the actual framebuffer token. Test-only commits never send
@@ -135,17 +141,26 @@ with one pixel plane. File size alone cannot establish the layout.
    original serial. Either callback may arrive first. A valid fence travels
    as one SCM_RIGHTS descriptor with `HD_FENCE`. A reply without a fence
    asserts that the corresponding operation is complete.
-4. The VMM checks sync_file status. Both the new latch and the previous
-   release must succeed before KMS signals the page-flip event and output
-   fence. The new front remains reserved. A later blank retires it.
-   On reboot the VMM drains the old epoch before reusing the table.
+4. The VMM checks sync_file status. KMS signals the page-flip event and
+   output fence only after the new latch and the previous release succeed.
+   The new front remains reserved until its own release. A later blank
+   retires it. On reboot the VMM drains the old epoch before reusing the table.
+5. When SurfaceFlinger reports a positive latch time and a present fence
+   for a nonblank frame, the broker marks the latch with `HD_POST_LATCH`.
+   Once the old buffer is free the Guest can start rendering while that
+   presentation is pending. The VMM keeps at most one such fence, checks
+   it on input and display polls and requires it to succeed before the next
+   flip completes. Its original deadline still applies. First frames,
+   blanks and unmarked replies wait for their fences synchronously.
 
 A nonblocking commit can overlap a draw to a free third buffer. If the
 producer runs out of free buffers it must wait. No slot order is assumed.
 The Guest polls completion in the commit worker. Each poll returns to
-the Guest, freeing the host exit path to serve other vCPUs. [Patch 0052](../patches/0052-hosted-vblank.patch)
-uses the DRM 60 Hz virtual vblank timer for wait requests, flip sequence
-numbers and timestamps. These are Guest times. A modeset arms the event
+the Guest, freeing the host exit path to serve other vCPUs. The DRM virtual
+vblank timer from [patch 0052](../patches/0052-hosted-vblank.patch) uses
+the [negotiated refresh rate](../patches/0063-hosted-display-refresh.patch)
+for wait requests, flip sequence numbers and timestamps. These are Guest
+times. A modeset arms the event
 after enabling the CRTC so it gets the first valid timestamp. An ordinary
 flip can complete on a tick that elapsed while waiting for Android.
 The timer alone cannot authorize buffer reuse. The VMM stops the

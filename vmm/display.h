@@ -9,7 +9,8 @@ struct buffer_table;
 struct hgpu_packet;
 struct display;
 int pool_prepare(int dev, uint64_t seq, struct buffer_table *t, bool run);
-int display_pool(struct buffer_table *t, int fd, pid_t child);
+int display_pool(struct buffer_table *t, int fd, pid_t child, int viewer);
+int display_viewer(const struct display *d, pid_t *child);
 void display_reap(pid_t child);
 
 /* On success the display owns the socket. The VM borrows the display. */

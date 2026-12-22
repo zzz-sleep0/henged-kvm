@@ -62,6 +62,14 @@ the guest-side execution-trap and hardware-state layers are integrated into
 | `0048`–`0052` | Guest DMA-BUF, DMA heap, scanout, allocation and vblank |
 | `0053`–`0055` | Batched KGSL submissions, input and allocation limits |
 | `0056-hosted-gpu-ring.patch` | [Shared KGSL ring](HOSTED-KGSL-TRUSTED-PASSTHROUGH.md) negotiation, group publication and completion |
+| `0057` | Display probe backoff |
+| `0058`–`0059` | Shared KGSL retirement hints and asynchronous Guest sync files |
+| `0060` | Platform device for the Hosted KMS card |
+| `0061` | Shorter flip polling interval and adaptive input polling |
+| `0062` | DRM render node for the Hosted display |
+| `0063` | Android display refresh rate for the Guest KMS mode and vblank timer |
+| `0064` | Preserve loader-provided switch page addresses when they overlap the Guest RAM number range |
+| `0065` | Reuse exact KGSL timestamp completions across later submissions on the same file and context |
 
 Numbers 0026 and 0035 remain unused after retiring the private block and
 network drivers. Apply all remaining patches in filename order.

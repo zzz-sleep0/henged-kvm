@@ -8,14 +8,19 @@ Hosted Linux runs a separate, patched Linux kernel on an Android ARM64 host with
 
 **[Download a machine package](https://github.com/zzz-sleep0/hosted-linux-guest/releases/latest)** · [Installation](#install-a-machine-package)
 
-## Install with KernelSU
+## Install in Termux
 
-1. Install **Hosted-Linux.zip** in the module manager and reboot when prompted. The installer selects Android 14 / 6.1 or Android 15 / 6.6 by host kernel. 6.6 has offline coverage only. For older releases such as v0.1.0 without this ZIP, use the manual installation below.
-2. In a root terminal run `/data/adb/modules/hosted_linux/machine/hosted`. The menu loads the module if `/dev/hkvm` is missing. Boot loading stays off by default.
-3. Choose **新建虚拟机** and download a trusted ARM64 rootfs or import a local rootfs archive or ext4 image.
-4. Select the VM, then **启动虚拟机 → 启动并连接串口**. Enter `.exit` on its own line to detach.
+Download `hosted.deb` into a directory accessible from standard ARM64 Termux. Install as the Termux user. Deployment and VM management use `su` for root access.
 
-Run `systemctl poweroff` in the guest. The module stays loaded until manually unloaded or the phone reboots. Shut down and unload before upgrading. Disks and settings under `/data/adb/hosted/` survive uninstall. Existing CLI installations in `/data/local/tmp/hl` remain separate. Run only one instance at a time.
+```sh
+apt install ./hosted.deb
+hosted update
+hosted
+```
+
+After upgrading, stop the VM and run `hosted update` or select one component with `hosted update hosted`, `hosted update ko` or `hosted update guest`. The runtime selects Android 14 / 6.1 or Android 15 / 6.6 (offline validation only). Library images live in the root-managed Termux directory `~/.local/share/hosted/disks/`. The runtime, profiles and legacy default images stay in `/data/local/hosted-linux/`. Export disks before clearing Termux data or uninstalling Termux. No Guest GBM build is required for installation.
+
+To migrate, shut down the guest and unload the old KO. After `hosted update`, run `su -c 'sh -s' < scripts/migrate-termux.sh` from the source tree. This moves disks and profiles and marks the old module for removal. It stops on data conflicts.
 
 ## What works
 
@@ -48,9 +53,7 @@ The CI artifact `hosted-vmm-arm64` includes one static executable. With the matc
 With a matching bundle and root filesystem installed, open the Chinese-language menu from Termux with root access.
 
 ```sh
-tsu
-cd /data/local/tmp/hl/machine
-./hosted
+hosted
 ```
 
 The fullscreen VM list is ordered by last successful start. Create a VM or disk from LXC Images (ARM64, HTTPS and SHA-256, requires curl) or import a rootfs tarball or whole-disk ext4 file by absolute path. The menu boots the private copy. Source removal requires a separate confirmation. Use ↑ ↓ to move, Enter to open, Esc to go back and Ctrl+C to return home. Exit from the home page. In the guest console, enter `.exit` on its own line to detach.
@@ -70,7 +73,7 @@ The numeric paths below apply to `TERM=dumb ./hosted menu` compatibility mode.
 
 During **4 → 4**, choose **1** to reset a local password (including a locked root password) or create an unprivileged user, or **2** to preserve accounts. Enter passwords at the hidden terminal prompt only. This changes the new disk only. Login policies still apply.
 
-After shutdown, unmount the image and choose **4 → 5** to grow the sparse ext4 disk to a new total size in whole GiB. Allow space for a copy of the data and filesystem metadata. Future writes consume host space. **4 → 6** shows actual allocation and manages one backup at `../rootfs.ext4.bak`. A successful grow or manual backup replaces the previous backup. Restore discards newer changes. After verifying boot, shut down and select **4 → 6 → 3** to delete the backup.
+After shutdown, unmount the image and choose **4 → 5** to grow the sparse ext4 disk to a new total size in whole GiB. Allow space for a copy of the data and filesystem metadata. Future writes consume host space. **4 → 6** shows actual allocation and manages the selected disk’s backup at `../disks/.bak.NAME` or `../rootfs.ext4.bak` for the default disk. A successful grow or manual backup replaces the previous backup. Restore discards newer changes. After verifying boot, shut down and select **4 → 6 → 3** to delete the backup.
 
 Explicit `./hosted menu` also works. The original commands remain available for scripts. Skip `start` if the guest is already running.
 
@@ -97,7 +100,7 @@ To create a new 4 GiB sparse image on the Linux build host, run this as root fro
 vmm/make-ext4-root rootfs.squashfs rootfs.ext4 4096
 ```
 
-With the VM off, install the new image with mode `0600` in the Android directory above and run `touch machine/persistent` there. Keep the original SquashFS file for the VMM checksum check. The conversion excludes temporary overlay changes. Verify the mounted root with `findmnt /` inside the guest.
+With the VM off, install the new image with mode `0600` in the Android directory above and run `touch machine/persistent` there. Keep the original SquashFS file for explicit verification. The conversion excludes temporary overlay changes. Verify the mounted root with `findmnt /` inside the guest.
 
 The writable disk supports `fstrim` and zero writes. Discard can reclaim space when the host filesystem supports hole punching. The guest seeds its wall clock from Android before mounting the root disk. After boot, the guest controls its own clock.
 
@@ -105,7 +108,7 @@ The packaged VMM includes libslirp. Put a reachable IPv4 DNS server address in `
 
 ## Install a machine package
 
-The [build workflow](.github/workflows/build.yml) builds the guest and VMM once and compiles the same backend source separately for each KMI. Select the Actions artifact by the **host kernel** (`uname -r`). These builds target ARM64, 4 KiB pages and 39-bit kernel virtual addresses.
+The [build workflow](.github/workflows/release.yml) builds the guest and VMM once and compiles the same backend source separately for each KMI. Select the Actions artifact by the **host kernel** (`uname -r`). These builds target ARM64, 4 KiB pages and 39-bit kernel virtual addresses.
 
 | Kernel release example | Machine artifact | Module and separate firmware |
 |---|---|---|
@@ -129,7 +132,7 @@ sha256sum ../rootfs.squashfs >> checksums
 ./hosted verify
 ```
 
-The archive contains the VMM, KO, ordered firmware and KMI marker. Supply the root filesystem separately and verify its provenance before recording its hash. For interactive setup, run `./hosted` after `chmod` and choose **7**. On first use, the manager checks the four packaged files and host release before creating `checksums` with the additional disk hash. It never replaces an existing manifest. A target kernel can still reject a verified bundle.
+The archive contains the VMM, KO, ordered firmware and KMI marker. Supply the root filesystem separately and verify its provenance before recording its hash. For interactive setup, run `./hosted` after `chmod` and choose **6 → 4**. On first use, the manager checks the four packaged files and host release before creating `checksums` with the additional disk hash. It never replaces an existing manifest. A target kernel can still reject a verified bundle.
 
 ### Try a disposable disk first
 
@@ -143,9 +146,9 @@ The optional `hosted-smoke-arm64` artifact provides a small BusyBox test environ
 
 Skip the following build steps when using a machine package.
 
-1. **Guest** — Run [build-hosted](.github/workflows/build.yml) in GitHub Actions. The workflow applies the numbered patches to pinned Linux v7.4-rc5 on ARM64 with LLVM 18. Extract `guest-arm64-4k` and keep its directory layout, including `.config` and the ABI headers.
+1. **Guest** — Run [guest](.github/workflows/guest.yml) in GitHub Actions. The workflow applies the numbered patches to pinned Linux v7.4-rc5 on ARM64 with LLVM 18. Extract `guest-arm64-4k` and keep its directory layout, including `.config` and the ABI headers.
 2. **Host module** — Prepare a [matching Android kernel build tree](docs/LOCAL-KO-BUILD.md) with generated headers, symbol CRCs and the required BTF inputs. On native ARM64 Linux, set the paths below and use a fresh bundle directory.
-3. **VMM** — One hosted executable includes networking, KGSL and VDRM. Install the static libraries from the workflow and the [Android tools](vmm/android/README.md). Use make -C vmm to iterate. The KO only needs KDIR. Guest patch changes trigger a full build.
+3. **VMM** — One hosted executable includes networking, KGSL and VDRM. Install the static libraries from the workflow and the [Android tools](vmm/android/README.md). Use make -C vmm to iterate. The KO only needs KDIR. Guest patches trigger only the guest build.
 
 ```sh
 GUEST_DIR=/path/to/guest-arm64-4k
@@ -168,6 +171,22 @@ Run `./hosted start` inside `/data/local/tmp/hl/machine`. It loads the module, a
 | `machine/input` | `loader/ko-hosted/input` = Image + System.map + guest.dtb + hkvm_layout |
 | `machine/kernel` | Copy the package's KMI marker. For a local build against the exact host, use its full `uname -r` |
 | `machine/checksums` | From inside `machine/`, run `sha256sum hosted input hosted_guest.ko kernel ../rootfs.squashfs > checksums` after verifying the files |
+
+## Local development
+
+Only guest patches, guest configuration, initramfs and guest ABI changes trigger guest on push. Run release manually after local validation. It builds the guest, both KMI modules, Android assets, VMM and packages in sequence. Publishing requires a v* tag and the publish option.
+
+Run individual targets from the repository root. The guest target only packs a downloaded kernel with the device tree. Stop the VM before deploying into an existing standalone machine directory. Deployment replaces only the named file and refuses module symlinks. Reload the KO after replacing it. Explicit verify detects local changes against the release manifest. Development does not require regenerating it.
+
+```sh
+make -j8 hosted
+make -j8 ko KDIR=/path/to/ddk
+make guest GUEST_DIR=/path/to/guest-arm64-4k
+make termux INPUT=/path/to/input KO61=/path/to/6.1.ko KO66=/path/to/6.6.ko
+make deploy-hosted MACHINE=/path/to/machine
+make deploy-ko MACHINE=/path/to/machine
+make deploy-guest MACHINE=/path/to/machine
+```
 
 ## Further reading
 

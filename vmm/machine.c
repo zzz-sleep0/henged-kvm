@@ -15,6 +15,7 @@
 #include "../abi/hosted-io.h"
 #include "machine.h"
 #include "gpu.h"
+#include "foreground.h"
 #include "display.h"
 #include "buffer.h"
 #include "image.h"
@@ -102,12 +103,13 @@ invalid:
 }
 
 static int run(struct vio_bus *bus, struct gpu_backend *gpu, int fd, int disk,
-	       unsigned long long sequence, const struct buffer_table *buffers)
+	       unsigned long long sequence, const struct buffer_table *buffers,
+	       struct foreground *fg)
 {
 	struct stat st;
 	struct frame msg = { .h = { HIO_VERSION, HIO_RUN, 0, sequence, 0 } };
 	struct frame input = { .h = { HIO_VERSION, HIO_RX, 0, 0, 0 } };
-	struct pollfd p[2 + HVI_SLOTS] = { {fd, POLLIN, 0}, {STDIN_FILENO, POLLIN, 0} };
+	struct pollfd p[3 + HVI_SLOTS] = { {fd, POLLIN, 0}, {STDIN_FILENO, POLLIN, 0} };
 
 	if (fstat(disk, &st))
 		return -1;
@@ -141,12 +143,15 @@ static int run(struct vio_bus *bus, struct gpu_backend *gpu, int fd, int disk,
 		return -1;
 	for (;;) {
 		int timeout = input.h.len ? 20 : -1;
-		int rc = net_poll(bus->net, p, 2 + HVI_SLOTS, timeout);
+		p[2 + HVI_SLOTS] = (struct pollfd){ fg->viewer, POLLIN, 0 };
+		int rc = net_poll(bus->net, p, 3 + HVI_SLOTS, timeout);
 
 		if (rc < 0 && errno == EINTR)
 			continue;
 		if (rc < 0)
 			return -1;
+		if (p[2 + HVI_SLOTS].revents)
+			foreground_event(fg);
 		if (p[0].revents & POLLIN) {
 			ssize_t n = read(fd, &msg, sizeof(msg));
 
@@ -222,8 +227,13 @@ int machine_run(int fd, int disk, unsigned long long sequence, bool kgsl,
 			return -1;
 		}
 	}
-	rc = run(&bus, gpu, fd, disk, sequence, buffers);
+	struct foreground fg;
+	pid_t broker;
+	int viewer = display_viewer(buffers ? buffers->display : NULL, &broker);
+	foreground_init(&fg, gpu, broker, viewer);
+	rc = run(&bus, gpu, fd, disk, sequence, buffers, &fg);
 	saved = errno;
+	foreground_finish(&fg);
 	if (gpu_backend_free(gpu) && !rc) {
 		saved = ESHUTDOWN;
 		rc = -1;

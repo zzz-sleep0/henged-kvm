@@ -4,19 +4,22 @@ package org.hosted.linux;
 import android.app.BroadcastOptions;
 import android.content.Context;
 import android.content.Intent;
+import android.hardware.display.DisplayManager;
 import android.net.LocalSocket;
 import android.net.LocalSocketAddress;
 import android.os.Binder;
 import android.os.Bundle;
 import android.os.Looper;
 import android.os.Parcel;
+import android.view.Display;
 import android.view.SurfaceControl;
 import java.io.IOException;
 
 /** Android app_process owned by the VMM. A window is an optional observer. */
 public final class Broker extends Binder {
-    private static native int stream(int fd);
-    private static native void window(SurfaceControl parent, int width, int height);
+    private static native int stream(int fd, int refreshHz);
+    private static native void window(SurfaceControl parent, int width, int height, int viewerFd);
+    private static int viewerFd = -1;
     private static native void input(int type, int a, int b);
     private final int uid;
     private boolean visible;
@@ -43,7 +46,7 @@ public final class Broker extends Binder {
                 return false;
             visible = parent != null;
             if (!visible) input(7, 0, 0);
-            window(parent, width, height);
+            window(parent, width, height, viewerFd);
             return true;
         } finally {
             if (parent != null) parent.release();
@@ -53,7 +56,7 @@ public final class Broker extends Binder {
     private synchronized void disconnect() {
         active = false;
         input(7, 0, 0);
-        window(null, 0, 0);
+        window(null, 0, 0, viewerFd);
     }
 
     private static void observe(Context context, int uid) {
@@ -89,6 +92,7 @@ public final class Broker extends Binder {
 
     public static void main(String[] args) throws Exception {
         int uid = Integer.parseInt(args[0]);
+        viewerFd = Integer.parseInt(args[2]);
         System.load(args[1]);
         // app_process has no Application. Only this framework-side bootstrap
         // needs ActivityThread. The APK uses public Android APIs.
@@ -99,6 +103,9 @@ public final class Broker extends Binder {
         Thread observer = new Thread(() -> observe(context, uid), "HostedObserver");
         observer.setDaemon(true);
         observer.start();
-        System.exit(stream(3));
+        DisplayManager manager = context.getSystemService(DisplayManager.class);
+        Display display = manager == null ? null : manager.getDisplay(Display.DEFAULT_DISPLAY);
+        int refreshHz = display == null ? 0 : Math.round(display.getMode().getRefreshRate());
+        System.exit(stream(3, refreshHz));
     }
 }

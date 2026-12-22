@@ -39,7 +39,6 @@ struct view {
 	long owner;
 };
 
-static bool module_install;
 static bool tty, color, done, hold;
 static const char *notice;
 #include "terminal.h"
@@ -246,7 +245,7 @@ static void defaults(struct menu *m)
 	o->dns = net > 0 ? m->server : NULL;
 }
 
-static void module_defaults(struct menu *m)
+static void saved_defaults(struct menu *m)
 {
 	FILE *f = fopen("../config", "r");
 	char pins[96], dns[16], disk[16];
@@ -427,7 +426,7 @@ static bool ext4_available(void)
 }
 
 #define ROOT_DISK "../rootfs.ext4"
-#define BACKUP ROOT_DISK ".bak"
+static bool internal_disk(const char *path);
 #define FSCK "/system/bin/e2fsck"
 enum disk_action { GROW, SAVE, RESTORE, DELETE_BACKUP };
 
@@ -523,20 +522,53 @@ static void disk_usage(const char *label, const struct stat *st)
 	       st->st_blocks / 2048.0);
 }
 
-int manage_disk(const char *device, bool grow)
+static int manage_image(const char *device, bool grow, const char *disk)
 {
 	enum disk_action action = grow ? GROW : SAVE;
 	int result = 1;
 	struct view v = inspect(device);
 	struct stat st, bak, current;
-	char input[16], tmp[] = ROOT_DISK ".grow.XXXXXX", saved[80];
+	char input[16], tmp[128], saved[160], backup[128];
 	int lock = -1, src = -1, old = -1, dst = -1, dir = -1;
-
-	if (!ext4_available() || lstat(ROOT_DISK, &st)) {
-		puts("需要已有的 ../rootfs.ext4 普通镜像。");
+	char selected[128];
+	if (!disk) {
+		int which = selected_disk(selected);
+		if (which < 0) {
+			puts("无法读取当前选盘。");
+			return 1;
+		}
+		disk = which ? selected : ROOT_DISK;
+	}
+	bool library = !strncmp(disk, "../disks/", 9);
+	if (!internal_disk(disk) || (library && !disk_library_private()) ||
+	    lstat(disk, &st) || !S_ISREG(st.st_mode) || st.st_size <= 0 || st.st_size % 512) {
+		printf("需要已有的 %s 普通镜像。\n", disk);
 		return 1;
 	}
-	bool exists = !lstat(BACKUP, &bak);
+	if (!strcmp(disk, "../rootfs.squashfs") || squash_disk(disk)) {
+		puts("只读 SquashFS 镜像不支持持久盘操作。");
+		return 1;
+	}
+	if (library) {
+		unsigned char magic[2];
+		int fd = open(disk, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+		if (fd < 0) return 1;
+		uint64_t bytes = st.st_size, base;
+		bool raw = !image_offset(fd, &bytes, &base) && !base &&
+			pread(fd, magic, 2, 1080) == 2 && magic[0] == 0x53 && magic[1] == 0xef;
+		close(fd);
+		if (!raw) {
+			puts("请选择整盘 raw ext4 持久盘。");
+			return 1;
+		}
+		snprintf(backup, sizeof(backup), "../disks/.bak.%s", disk + 9);
+	} else {
+		strcpy(backup, ROOT_DISK ".bak");
+	}
+	const char *parent = library ? "../disks" : "..";
+	snprintf(tmp, sizeof(tmp), "%s/.grow.XXXXXX", parent);
+	printf("操作磁盘  %s\n", disk);
+	bool exists = !lstat(backup, &bak);
 	if ((!exists && errno != ENOENT) || (exists && !S_ISREG(bak.st_mode))) {
 		puts("备份路径异常。");
 		return 1;
@@ -590,12 +622,12 @@ int manage_disk(const char *device, bool grow)
 		puts("需要 root 私有目录。");
 		return 1;
 	}
-	dir = open("..", O_DIRECTORY | O_RDONLY | O_CLOEXEC);
+	dir = open(parent, O_DIRECTORY | O_RDONLY | O_CLOEXEC);
 	lock = open("pid", O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
 	if (dir < 0 || lock < 0 || flock(lock, LOCK_EX | LOCK_NB) ||
-	    (src = lock_image(ROOT_DISK, &st)) < 0 ||
-	    (exists && (old = lock_image(BACKUP, &bak)) < 0) ||
-	    !same_image(BACKUP, exists ? &bak : NULL)) {
+	    (src = lock_image(disk, &st)) < 0 ||
+	    (exists && (old = lock_image(backup, &bak)) < 0) ||
+	    !same_image(backup, exists ? &bak : NULL)) {
 		puts("镜像或实例已变化、被占用或权限异常。");
 		goto out;
 	}
@@ -605,7 +637,7 @@ int manage_disk(const char *device, bool grow)
 		goto out;
 	}
 	if (action == DELETE_BACKUP) {
-		if (unlink(BACKUP)) goto error;
+		if (unlink(backup)) goto error;
 		puts("已删除备份。");
 		goto sync;
 	}
@@ -621,30 +653,31 @@ int manage_disk(const char *device, bool grow)
 		goto out;
 	}
 	if (fsync(dst) || fstat(dst, &current)) goto error;
-	if (current.st_size != size || !same_image(ROOT_DISK, &st) ||
-	    !same_image(BACKUP, exists ? &bak : NULL)) {
+	if (current.st_size != size || !same_image(disk, &st) ||
+	    !same_image(backup, exists ? &bak : NULL)) {
 		puts("镜像已变化，取消操作。");
 		goto out;
 	}
 	if (action == GROW) {
 		/* Retain both rollback points until the new disk is durable. */
-		snprintf(saved, sizeof(saved), BACKUP ".%s", strrchr(tmp, '.') + 1);
-		if (link(ROOT_DISK, saved)) goto error;
-		if (fsync(dir) || rename(tmp, ROOT_DISK)) {
+		snprintf(saved, sizeof(saved), "%s.%s", backup, strrchr(tmp, '.') + 1);
+		if (link(disk, saved)) goto error;
+		if (fsync(dir) || rename(tmp, disk)) {
 			perror("替换失败，保留原盘");
 			unlink(saved);
 			goto out;
 		}
 		tmp[0] = 0;
-		if (fsync(dir) || rename(saved, BACKUP)) {
+		if (fsync(dir) || rename(saved, backup)) {
 			printf("新盘已替换，备份未轮换，原盘保留在 %s\n", saved);
 			goto out;
 		}
-		puts("持久盘已扩容，原盘备份为 " BACKUP);
+		printf("持久盘已扩容，原盘备份为 %s\n", backup);
 	} else {
-		if (rename(tmp, restore ? ROOT_DISK : BACKUP)) goto error;
+		if (rename(tmp, restore ? disk : backup)) goto error;
 		tmp[0] = 0;
-		puts(restore ? "已恢复持久盘，备份保留。" : "已备份至 " BACKUP);
+		if (restore) puts("已恢复持久盘，备份保留。");
+		else printf("已备份至 %s\n", backup);
 	}
 	disk_usage(action == SAVE ? "备份" : "持久盘", &current);
 sync:
@@ -665,13 +698,18 @@ out:
 	return result;
 }
 
+int manage_disk(const char *device, bool grow)
+{
+	return manage_image(device, grow, NULL);
+}
+
 static void vm_disk(struct menu *m, const char *name)
 {
 	if (name) {
 		char *args[] = { "validate", (char *)name };
 		if (disk_command(2, args)) return;
 		snprintf(m->disk, sizeof(m->disk), "../disks/%s", name);
-		m->direct_rw = !squash_disk(m->disk);
+		m->next.writable = m->direct_rw = !squash_disk(m->disk);
 	} else {
 		strcpy(m->disk, m->next.writable ? "../rootfs.ext4" : "../rootfs.squashfs");
 		m->direct_rw = m->next.writable;
@@ -881,7 +919,7 @@ static void disks(struct menu *m)
 {
 	title("磁盘");
 	char *list[] = {"list"};
-	if (disk_command_print(1, list, heading_print)) {
+	if (disk_command_print(1, list, m->next.disk, heading_print)) {
 		back = true;
 		return;
 	}
@@ -889,7 +927,7 @@ static void disks(struct menu *m)
 		printf("下次启动  %s\n", m->next.disk);
 	static int disk_cursor;
 	const char *disk_rows[] = {"创建虚拟磁盘", "切换启动盘",   "导出 rootfs",
-				   "删除磁盘",	   "扩容原持久盘", "备份与恢复"};
+				   "删除磁盘",	   "扩容当前持久盘", "备份与恢复"};
 	int n;
 	if (screen) {
 		int action = select_row(disk_rows, 6, &disk_cursor);
@@ -910,7 +948,7 @@ static void disks(struct menu *m)
 	} else {
 		puts("\n1  临时盘          2  持久盘\n"
 		     "3  导入磁盘        4  从 rootfs 建盘\n"
-		     "5  扩容默认盘      6  默认盘备份与恢复\n"
+		     "5  扩容持久盘      6  当前盘备份与恢复\n"
 		     "7  切换启动盘      8  导出 rootfs\n"
 		     "10 删除磁盘\n0  返回");
 		n = read_choice("选择 › ", true);
@@ -919,15 +957,9 @@ static void disks(struct menu *m)
 	case 0: case -2: return;
 	case 3: library_action(m, 1); return;
 	case 4: library_action(m, 5); return;
-	case 5: case 6: {
-		char selected[128];
-		if (m->next.disk ? strcmp(m->next.disk, ROOT_DISK) : selected_disk(selected)) {
-			puts("扩容和备份仅适用于默认持久盘，请先切回默认盘。");
-			return;
-		}
-		manage_disk(m->next.device, n == 5);
+	case 5: case 6:
+		manage_image(m->next.device, n == 5, m->next.disk);
 		return;
-	}
 	case 7: {
 		static int library_cursor;
 		const char *library_rows[] = {"选择磁盘", "取消选盘"};
@@ -978,11 +1010,6 @@ static int invoke(struct menu *m, const struct view *v, const char *action, cons
 	if (!child) {
 		if (v && v->owner && local_owner() != v->owner) {
 			fputs("运行实例已变化，请刷新。\n", stderr);
-			exit(1);
-		}
-		if (!strcmp(action, "load") || !strcmp(action, "owned")) {
-			execl("/system/bin/sh", "sh", "/data/adb/modules/hosted_linux/ctl.sh", action, NULL);
-			perror("ctl.sh");
 			exit(1);
 		}
 		if (!strcmp(action, "verify")) check_bundle();
@@ -1076,7 +1103,7 @@ static void serial(struct menu *m, const struct view *v)
 
 static void start(struct menu *m, const struct view *v)
 {
-	if ((v->loaded && (!module_install || v->busy)) || v->owner || v->error || strcmp(m->next.device, HIO_DEVICE)) {
+	if (v->loaded || v->owner || v->error || strcmp(m->next.device, HIO_DEVICE)) {
 		puts("启动需要空闲的 /dev/hkvm。");
 		if (v->busy && v->owner) puts("本机正在运行，请选择连接串口。");
 		return;
@@ -1112,13 +1139,8 @@ static void start(struct menu *m, const struct view *v)
 		puts("请在交互终端进入串口。");
 		return;
 	}
-	if (module_install) {
-		if (!v->loaded && (!confirm("手动加载 Hosted 内核模块？") ||
-		    invoke(m, NULL, "load", NULL))) return;
-		if (invoke(m, NULL, "owned", NULL)) return;
-	}
-	puts("正在校验并启动…");
-	if (invoke(m, NULL, module_install ? (library ? "start-library" : "start-loaded") : "start", NULL)) return;
+	puts("正在启动…");
+	if (invoke(m, NULL, "start", NULL)) return;
 	record_start(m->vm);
 	if (n == 2) {
 		struct view live = inspect(m->next.device);
@@ -1146,13 +1168,13 @@ static void monitor(struct menu *m, const struct view *v)
 		heading_line("");
 	}
 	static int monitor_cursor;
-	const char *monitor_rows[] = {"串口日志", "设备日志", "原始状态", "校验运行包", "高级操作"};
+	const char *monitor_rows[] = {"串口日志", "设备日志", "原始状态", "校验发行包", "高级操作"};
 	int option;
 	if (screen) {
 		option = select_row(monitor_rows, 5, &monitor_cursor);
 	} else {
 		puts("\n1  串口日志    console\n2  设备日志    vmm.log\n3  原始状态    "
-		     "HKVM_STATUS\n4  校验运行包\n5  高级操作与帮助\n0  返回");
+		     "HKVM_STATUS\n4  校验发行包\n5  高级操作与帮助\n0  返回");
 		option = choice("选择 › ");
 	}
 	switch (option) {
@@ -1340,21 +1362,10 @@ static bool vm_menu(struct menu *m, bool picker)
 	return true;
 }
 
-static void ensure_backend(struct menu *m)
-{
-	if (module_install && !strcmp(m->next.device, HIO_DEVICE) &&
-	    access(HIO_DEVICE, F_OK) && errno == ENOENT &&
-	    invoke(m, NULL, "load", NULL) && access(HIO_DEVICE, F_OK))
-		notice = "加载模块失败，仍可离线管理配置。";
-}
-
 static void initial_settings(struct menu *m)
 {
-	char cwd[256];
-	module_install = getcwd(cwd, sizeof(cwd)) && !strcmp(cwd, "/data/adb/hosted/machine");
 	defaults(m);
-	if (module_install)
-		module_defaults(m);
+	saved_defaults(m);
 }
 
 int vm_command(const char *action, const char *name)
@@ -1377,10 +1388,7 @@ int vm_command(const char *action, const char *name)
 		return 0;
 	if (strcmp(action, "start") || !online(&m.next.cfg, false))
 		return 1;
-	ensure_backend(&m);
-	if (module_install && invoke(&m, NULL, "owned", NULL))
-		return 1;
-	int rc=invoke(&m,NULL,module_install?"start-loaded":"start",NULL);
+	int rc=invoke(&m,NULL,"start",NULL);
 	if(!rc)record_start(name);
 	return rc;
 }
@@ -1396,7 +1404,6 @@ int hosted_menu(const char *device)
 	color = tty && isatty(STDOUT_FILENO) && term && strcmp(term, "dumb") && !getenv("NO_COLOR");
 	setvbuf(stdin, NULL, _IONBF, 0);
 	initial_settings(&m);
-	ensure_backend(&m);
 	screen = tty && isatty(1) && (!term || strcmp(term, "dumb"));
 	if (screen)
 		return navigate(&m);

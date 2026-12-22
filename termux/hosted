@@ -1,0 +1,56 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# SPDX-License-Identifier: GPL-2.0-only
+set -eu
+payload=/data/data/com.termux/files/usr/lib/hosted
+case ${1-} in
+    --help|-h)
+        echo 'hosted                 打开管理菜单，首次运行安装后端'
+        echo 'hosted update [all|hosted|guest|ko]  更新指定运行文件'
+        echo 'hosted vm list         查看已有虚拟机'
+        echo '菜单及虚拟机操作需要 su，升级软件包后执行 hosted update。'
+        exec "$payload/hosted" --help ;;
+esac
+
+# Android su accepts a single shell command. Preserve every argument literally.
+cmd='set -eu
+unset LD_PRELOAD LD_LIBRARY_PATH
+export PATH=/system/bin:/system/xbin
+umask 077
+cd /data/local
+mkdir -p hosted-linux/machine
+cd hosted-linux/machine
+storage=/data/data/com.termux/files/home/.local/share/hosted/disks
+if [ ! -e ../disks ] && [ ! -L ../disks ]; then
+    mkdir -p "$storage"
+    ln -s "$storage" ../disks
+fi
+if [ -L ../disks ]; then
+    [ "$(readlink ../disks)" = "$storage" ] &&
+        [ "$(stat -c %u:%a "$storage")" = 0:700 ] &&
+        [ -d "$storage" ] && [ ! -L "$storage" ] ||
+        { echo "Invalid Hosted storage" >&2; exit 1; }
+fi
+'
+if [[ ${1-} == update ]]; then
+    [[ $# -le 2 ]] || exit 2
+    case ${2-all} in all|hosted|guest|ko) ;; *) exit 2 ;; esac
+    cmd+="component=${2-all}"$'\n'
+else
+    cmd+='component=first'$'\n'
+fi
+cmd+="$(cat "$payload/setup.sh")"$'\n'
+if [[ ${1-} != update ]]; then
+    # Some su implementations discard the caller's environment. Pass only
+    # the scheduling options here, quoted like the command arguments.
+    for key in HOSTED_FOREGROUND_SCHED HOSTED_FOREGROUND_UCLAMP; do
+        if [[ -v $key ]]; then
+            value=${!key}
+            cmd+="export $key='${value//\'/\'\\\'\'}'"$'\n'
+        fi
+    done
+    cmd+='exec ./hosted'
+    for arg in "$@"; do
+        cmd+=" '${arg//\'/\'\\\'\'}'"
+    done
+fi
+exec su -c "$cmd"

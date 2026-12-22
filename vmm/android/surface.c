@@ -47,7 +47,7 @@ static void done(void *context, int fd)
 	struct msghdr h = { .msg_iov = &iov, .msg_iovlen = 1 };
 
 	if (fd >= 0) {
-		cb->reply.flags = HD_FENCE;
+		cb->reply.flags |= HD_FENCE;
 		h.msg_control = u.bytes;
 		h.msg_controllen = sizeof(u.bytes);
 		struct cmsghdr *c = CMSG_FIRSTHDR(&h);
@@ -69,7 +69,15 @@ static void done(void *context, int fd)
 
 static void presented(void *context, ASurfaceTransactionStats *stats)
 {
-	done(context, ASurfaceTransactionStats_getPresentFenceFd(stats));
+	struct callback *cb = context;
+	int fd = ASurfaceTransactionStats_getPresentFenceFd(stats);
+
+	/* SurfaceFlinger can latch a buffer a refresh before the panel presents it.
+	 * Only a real latch can separate these two milestones. The per-buffer
+	 * release callback remains the sole authority for reuse. */
+	if (fd >= 0 && cb->reply.token && ASurfaceTransactionStats_getLatchTime(stats) > 0)
+		cb->reply.flags |= HD_POST_LATCH;
+	done(cb, fd);
 }
 
 static void detach(ASurfaceTransaction *t, ASurfaceControl *layer)

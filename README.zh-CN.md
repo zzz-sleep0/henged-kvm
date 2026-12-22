@@ -8,14 +8,19 @@ Hosted Linux 可以在不依赖 EL2 的 Android ARM64 宿主上运行一个独�
 
 **[下载运行包](https://github.com/zzz-sleep0/hosted-linux-guest/releases/latest)** · [安装说明](#安装运行包)
 
-## 在 KernelSU 中安装
+## 在 Termux 安装
 
-1. 使用包含 `Hosted-Linux.zip` 的新版本。直接在模块管理器安装这个 ZIP，按提示重启。安装器按宿主内核选择 Android 14 / 6.1 或 Android 15 / 6.6。6.6 仅做了离线验证。旧版 v0.1.0 请使用下方的手动安装方式。
-2. 在 root 终端执行 `/data/adb/modules/hosted_linux/machine/hosted`。菜单检测不到 `/dev/hkvm` 时会加载模块。默认不开机加载。
-3. 选择「新建虚拟机」，下载可信 ARM64 rootfs，或从文件导入 rootfs 压缩包或 ext4 镜像。
-4. 选择虚拟机，进入「启动虚拟机 → 启动并连接串口」。单独输入 `.exit` 返回菜单。
+下载 `hosted.deb` 到标准 ARM64 Termux 可读取的目录，执行以下命令。安装使用普通用户，首次部署和管理虚拟机时通过 `su` 请求 root。无需安装管理模块或重启。
 
-在客体内执行 `systemctl poweroff` 正常关机。KO 保持加载，直到手动卸载或重启手机。升级前先关机并卸载 KO。磁盘和配置在 `/data/adb/hosted/`，卸载管理模块时也会保留。原有 `/data/local/tmp/hl` 目录不会自动迁移。两个环境不能同时运行。
+```sh
+apt install ./hosted.deb
+hosted update
+hosted
+```
+
+升级后用 `hosted update` 同步运行文件，也可以指定 `hosted update hosted`、`hosted update ko` 或 `hosted update guest`。虚拟机关闭后再更新。后端按宿主选择 Android 14 / 6.1 或 Android 15 / 6.6 的 KO。6.6 仅离线验证。磁盘库在 Termux 的 `~/.local/share/hosted/disks/`，由 root 管理。运行文件、配置和旧版默认盘位于 `/data/local/hosted-linux/`。清除 Termux 应用数据或卸载 Termux 会删除磁盘库，请先导出。手机安装不需要编译 Guest GBM。
+
+从旧模块迁移时，先关机并卸载已加载的 KO，执行 `hosted update` 后在仓库根目录运行 `su -c 'sh -s' < scripts/migrate-termux.sh`。它移动原有磁盘和配置，停用旧模块并标记卸载。已有同名数据时停止。
 
 ## 当前能力
 
@@ -48,9 +53,7 @@ CI 产物 `hosted-vmm-arm64` 包含单个静态可执行文件。加载配套 KO
 手机上已有配套启动文件和根文件系统后，在 Termux 中打开中文菜单。
 
 ```sh
-tsu
-cd /data/local/tmp/hl/machine
-./hosted
+hosted
 ```
 
 首页按最近成功启动时间排列虚拟机。新建虚拟机或磁盘可通过 curl 从 LXC Images 下载 ARM64 rootfs 并核对 SHA-256，或输入绝对路径导入 rootfs 压缩包、整盘 ext4。启动只使用私有副本，导入后可单独确认删除外部源文件。LXC 容器镜像可能缺少虚拟机启动或串口登录所需的服务。用 ↑ ↓ 选择，Enter 打开，Esc 返回上一级，Ctrl+C 回首页。首页选择「退出 Hosted」退出，后台客体继续运行。串口中按键交给客体，单独输入 `.exit` 返回。
@@ -72,7 +75,7 @@ cd /data/local/tmp/hl/machine
 
 **4 → 4** 建盘时选 **1** 可重设已有用户密码（包括解除 root 密码锁定）或创建普通用户，选 **2** 保持原账户。只在本机隐藏提示下输入密码，仅修改新盘，发行版登录策略仍然有效。
 
-关机并确认镜像未挂载后，选 **4 → 5** 输入目标总容量（整数 GiB）。稀疏扩容需要容纳数据副本和文件系统元数据，后续写入也会消耗宿主空间。**4 → 6** 可查看实占及管理唯一备份 `../rootfs.ext4.bak`。扩容成功或手动备份成功会替换旧备份。恢复会丢弃备份后的修改。启动验证后，关机并选 **4 → 6 → 3** 可删除备份。
+关机并确认镜像未挂载后，选 **4 → 5** 输入目标总容量（整数 GiB）。稀疏扩容需要容纳数据副本和文件系统元数据，后续写入也会消耗宿主空间。**4 → 6** 可查看实占及管理当前盘的备份。默认盘使用 `../rootfs.ext4.bak`，磁盘库使用 `../disks/.bak.磁盘名`。扩容成功或手动备份成功会替换旧备份。恢复会丢弃备份后的修改。启动验证后，关机并选 **4 → 6 → 3** 可删除备份。
 
 也可显式执行 `./hosted menu`。保留了原命令行接口，方便脚本调用。客体已运行时跳过 `start`。
 
@@ -99,7 +102,7 @@ cd /data/local/tmp/hl/machine
 vmm/make-ext4-root rootfs.squashfs rootfs.ext4 4096
 ```
 
-客体关机后，将新镜像放到手机上的上述目录，权限设为 `0600`，并在该目录执行 `touch machine/persistent`。VMM 仍会校验原始 SquashFS 文件，请保留它。转换只读取原始镜像，内存写入层里的临时改动不会迁移。启动后可在客体内执行 `findmnt /` 确认根盘挂载方式。
+客体关机后，将新镜像放到手机上的上述目录，权限设为 `0600`，并在该目录执行 `touch machine/persistent`。显式执行 verify 时仍会校验原始 SquashFS 文件，请保留它。转换只读取原始镜像，内存写入层里的临时改动不会迁移。启动后可在客体内执行 `findmnt /` 确认根盘挂载方式。
 
 可写磁盘支持 `fstrim` 和写零。宿主文件系统支持文件打洞时，丢弃空闲块可释放实际占用的空间。客体在挂载根盘前从 Android 获取一次实时时间，后续校时由客体自行管理。
 
@@ -107,7 +110,7 @@ vmm/make-ext4-root rootfs.squashfs rootfs.ext4 4096
 
 ## 安装运行包
 
-[构建工作流](.github/workflows/build.yml) 只编译一次客体和 VMM，同一份后端源码按 KMI 分别编译。按**宿主内核**的 `uname -r` 选择 Actions 产物。当前目标为 ARM64、4 KiB 页、39 位内核虚拟地址。
+[构建工作流](.github/workflows/release.yml) 只编译一次客体和 VMM，同一份后端源码按 KMI 分别编译。按**宿主内核**的 `uname -r` 选择 Actions 产物。当前目标为 ARM64、4 KiB 页、39 位内核虚拟地址。
 
 | 宿主内核示例 | 运行包 | 单独的模块与固件 |
 |---|---|---|
@@ -131,7 +134,7 @@ sha256sum ../rootfs.squashfs >> checksums
 ./hosted verify
 ```
 
-包内含 VMM、KO、已拼接的固件和 KMI 标记。根文件系统需另备，记录其哈希前请先确认来源。也可在 `chmod` 后直接运行 `./hosted`，选择 **7**。首次使用会校验包内四个文件与宿主版本，确认后生成包含底盘哈希的 `checksums`。已有清单只读校验。能否加载仍由目标内核决定。
+包内含 VMM、KO、已拼接的固件和 KMI 标记。根文件系统需另备，记录其哈希前请先确认来源。也可在 `chmod` 后直接运行 `./hosted`，选择 **6 → 4**。首次使用会校验包内四个文件与宿主版本，确认后生成包含底盘哈希的 `checksums`。已有清单只读校验。能否加载仍由目标内核决定。
 
 ### 先用临时盘试机
 
@@ -145,9 +148,9 @@ sha256sum ../rootfs.squashfs >> checksums
 
 使用运行包时可以跳过以下构建步骤。
 
-1. **客体内核**　通过 GitHub Actions 运行 [build-hosted](.github/workflows/build.yml)。工作流在 ARM64 环境上按编号应用补丁，使用 LLVM 18 构建固定版本的 Linux v7.4-rc5。解压 `guest-arm64-4k`，保留目录结构、隐藏文件 `.config` 和 ABI 头文件。
+1. **客体内核**　通过 GitHub Actions 运行 [guest](.github/workflows/guest.yml)。工作流在 ARM64 环境上按编号应用补丁，使用 LLVM 18 构建固定版本的 Linux v7.4-rc5。解压 `guest-arm64-4k`，保留目录结构、隐藏文件 `.config` 和 ABI 头文件。
 2. **宿主模块**　准备[与目标 Android 内核匹配的构建目录](docs/LOCAL-KO-BUILD.md)，包括生成的头文件、符号 CRC 和所需的 BTF 文件。在原生 ARM64 Linux 环境中设置下方路径，使用新的打包目录。
-3. **VMM**　同一个 hosted 支持网络、KGSL 和 VDRM，按运行参数启用。首次编译需要 libslirp、GLib、PCRE2、磁盘库及 [Android 工具链](vmm/android/README.md)。只改菜单时直接运行 make -C vmm。单改 KO 只需 KDIR。修改客体补丁或手动选择 full 才需要完整构建。
+3. **VMM**　同一个 hosted 支持网络、KGSL 和 VDRM，按运行参数启用。首次编译需要 libslirp、GLib、PCRE2、磁盘库及 [Android 工具链](vmm/android/README.md)。只改菜单时直接运行 make -C vmm。单改 KO 只需 KDIR。修改客体补丁只触发客体内核构建。
 
 ```sh
 GUEST_DIR=/path/to/guest-arm64-4k
@@ -170,6 +173,22 @@ make -C loader/ko-hosted GUEST_DIR="$GUEST_DIR" prepare
 | `machine/input` | `loader/ko-hosted/input` = Image + System.map + guest.dtb + hkvm_layout |
 | `machine/kernel` | 使用包内的 KMI 标记。针对当前宿主单独构建时可使用其完整的 `uname -r` |
 | `machine/checksums` | 确认文件正确后，在 `machine/` 内执行 `sha256sum hosted input hosted_guest.ko kernel ../rootfs.squashfs > checksums` |
+
+## 本地增量开发
+
+普通推送只有改动 Guest 补丁、内核配置、initramfs 或 Guest 共用头文件时才触发 guest。验证成熟后手动运行 release，按 Guest、两套 KMI 的 KO、Android、VMM 和组包顺序构建。默认仅生成产物。在 v* 标签上勾选 publish 才会发布。
+
+从仓库根目录按需单独运行下列目标。guest 只在本地拼接下载的内核和设备树。部署只替换已有独立 machine 目录中的指定文件，拒绝模块软链接。先停机，更新 KO 后重新加载。发行清单仅用于显式核验，本地替换后 verify 会报告差异，无需重写清单。
+
+```sh
+make -j8 hosted
+make -j8 ko KDIR=/path/to/ddk
+make guest GUEST_DIR=/path/to/guest-arm64-4k
+make termux INPUT=/path/to/input KO61=/path/to/6.1.ko KO66=/path/to/6.6.ko
+make deploy-hosted MACHINE=/path/to/machine
+make deploy-ko MACHINE=/path/to/machine
+make deploy-guest MACHINE=/path/to/machine
+```
 
 ## 延伸阅读
 

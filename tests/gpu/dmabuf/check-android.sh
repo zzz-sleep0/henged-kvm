@@ -25,9 +25,7 @@ if [ "$surface" = 1 ]; then
 	done
 fi
 [ -c /dev/kgsl-3d0 ] || fail "KGSL unavailable"
-ctl=/data/adb/modules/hosted_linux/ctl.sh
 ko=/sys/module/hosted_guest
-restore=0
 loaded=0
 finish() {
 	result=$?
@@ -42,17 +40,9 @@ finish() {
 		fi
 		rmmod hosted_guest || fail "test KO still busy"
 	fi
-	if [ "$restore" = 1 ]; then
-		sh "$ctl" load >/dev/null && sh "$ctl" owned || fail "original KO restore failed"
-		echo "RESTORED original KO"
-	fi
 	exit "$result"
 }
-if [ -d "$ko" ]; then
-	[ -f "$ctl" ] && sh "$ctl" owned || fail "unknown owner of running KO"
-	./hosted status | grep -qw vm=empty || fail "VM in use"
-	[ "$(cat "$ko/refcnt")" = 0 ] || fail "KO has references"
-fi
+[ ! -d "$ko" ] || fail "Stop Hosted and unload the active KO first"
 if ! ./owner probe >preflight.log 2>&1 ||
    ! grep -q '^--dmabuf-fd requires foreground run with --gpu kgsl$' preflight.log ||
    ! grep -q '^AHB-PROBE-PASS' preflight.log; then
@@ -61,10 +51,6 @@ if ! ./owner probe >preflight.log 2>&1 ||
 fi
 trap finish EXIT
 trap 'exit 130' INT TERM HUP
-if [ -d "$ko" ]; then
-	sh "$ctl" unload
-	restore=1
-fi
 insmod ./hosted_guest.ko
 loaded=1
 for i in $(seq 1 60); do

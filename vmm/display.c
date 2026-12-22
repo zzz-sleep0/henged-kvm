@@ -35,15 +35,15 @@ struct frame {
 struct display {
 	struct hgpu_ib input[128];
 	unsigned head, queued;
-	int fd;
+	int fd, viewer;
 	pid_t child;
 	const struct buffer_table *pool;
 	struct hd_message layout;
 	struct frame front, previous;
-	struct signal latch;
-	bool pending, broken;
-	int64_t deadline;
-	uint64_t latched, retired, fences, ignored;
+	struct signal latch, panel;
+	bool pending, broken, post_latch;
+	int64_t deadline, panel_deadline;
+	uint64_t latched, retired, fences, ignored, overlapped;
 };
 
 static int64_t now_ms(void)
@@ -92,8 +92,10 @@ static int receive(int sock, struct hd_message *msg, int *fd)
 			}
 		}
 	}
+	bool post = !bad && *fd >= 0 && msg->type == HD_LATCH && msg->token &&
+		    msg->flags == (HD_FENCE | HD_POST_LATCH);
 	if (bad || msg->version != HD_VERSION || msg->reserved ||
-	    msg->flags != (*fd < 0 ? 0U : HD_FENCE)) {
+	    (!post && msg->flags != (*fd < 0 ? 0U : HD_FENCE))) {
 		drop_fd(fd);
 		return n ? -EPROTO : -EPIPE;
 	}
@@ -120,7 +122,8 @@ int display_take(struct buffer_table *t, int fd)
 	if (rc)
 		return rc;
 	drop_fd(&fence);
-	if (m.type != HD_HELLO || m.serial || m.token || m.flags || m.count != t->count ||
+	if (m.type != HD_HELLO || m.serial || m.flags || m.count != t->count ||
+	    (m.refresh_hz && (m.refresh_hz < HGPU_MIN_REFRESH_HZ || m.refresh_hz > HGPU_MAX_REFRESH_HZ)) ||
 	    m.width < 16 || m.width > 8192 || m.height < 16 || m.height > 8192 ||
 	    m.pitch < 4 * m.width || m.pitch % 4 || m.pitch > HGPU_MAX_BO / m.height)
 		return -EINVAL;
@@ -133,8 +136,9 @@ int display_take(struct buffer_table *t, int fd)
 	if (!d)
 		return -ENOMEM;
 	d->fd = fd;
+	d->viewer = -1;
 	d->layout = m;
-	d->latch.fd = d->front.release.fd = d->previous.release.fd = -1;
+	d->panel.fd = d->latch.fd = d->front.release.fd = d->previous.release.fd = -1;
 	t->display = d;
 	return 0;
 }
@@ -166,17 +170,24 @@ void display_reap(pid_t child)
 		;
 }
 
-int display_pool(struct buffer_table *t, int fd, pid_t child)
+int display_pool(struct buffer_table *t, int fd, pid_t child, int viewer)
 {
 	int rc = display_take(t, fd);
 	if (rc)
 		return rc;
 	t->display->child = child;
+	t->display->viewer = viewer;
 	/* Reading pixels is opt-in even when the display is enabled. */
 	const char *capture = getenv("HOSTED_SCANOUT_CAPTURE");
 	if (capture && *capture)
 		t->display->pool = t;
 	return 0;
+}
+
+int display_viewer(const struct display *d, pid_t *child)
+{
+	*child = d ? d->child : 0;
+	return d ? d->viewer : -1;
 }
 
 static int present(struct display *d, uint64_t token)
@@ -194,6 +205,7 @@ static int present(struct display *d, uint64_t token)
 	d->previous = d->front;
 	d->front = (struct frame){ msg.serial, token, { false, -1 } };
 	d->latch = (struct signal){ false, -1 };
+	d->post_latch = false;
 	d->pending = true;
 	d->deadline = now_ms() + FLIP_TIMEOUT_MS;
 	return 0;
@@ -247,13 +259,16 @@ static int collect(struct display *d)
 		}
 		s->received = true;
 		s->fd = fd;
+		if (s == &d->latch)
+			d->post_latch = m.flags & HD_POST_LATCH;
 		d->fences += fd >= 0;
 	}
 	return 0;
 }
 
-/* A readable fd alone does not prove that a sync_file succeeded. */
-static int signaled(struct signal *s)
+/* Only a validated, still-active present fence can travel with the front.
+ * A readable fd or an interrupted lookup cannot prove fence status. */
+static int signaled(struct signal *s, struct signal *defer)
 {
 	if (!s->received)
 		return 0;
@@ -265,27 +280,56 @@ static int signaled(struct signal *s)
 		return errno == EINTR ? 0 : -errno;
 	if (info.status < 0)
 		return -EIO;
-	if (!info.status)
-		return 0;
+	if (!info.status) {
+		if (!defer)
+			return 0;
+		*defer = *s;
+		s->fd = -1;
+		return 1;
+	}
 	drop_fd(&s->fd);
 	return 1;
 }
 
 #include "scanout.h"
 
+/* Allow one physical presentation to overlap rendering the next frame.
+ * The next flip cannot complete until this fence has succeeded. The
+ * original deadline also applies if only input polls follow the flip. */
+static int check_panel(struct display *d)
+{
+	if (d->panel.fd < 0)
+		return 1;
+	int rc = signaled(&d->panel, NULL);
+	if (rc < 0 || (!rc && now_ms() >= d->panel_deadline))
+		return fail_display(d, rc < 0 ? rc : -ETIMEDOUT);
+	return rc;
+}
+
 static int progress(struct display *d)
 {
+	int panel = check_panel(d);
+	if (panel < 0)
+		return panel;
 	if (!d->pending)
 		return 1;
 	int rc = collect(d);
 	if (rc)
 		return fail_display(d, rc);
-	int latch = signaled(&d->latch);
-	int release = d->previous.token ? signaled(&d->previous.release) : 1;
+	int release = d->previous.token ? signaled(&d->previous.release, NULL) : 1;
+	/* A new front is protected until its own release, regardless of whether
+	 * it has reached the panel. Keep first frames, blanks and unconfirmed
+	 * latches synchronous. Never defer the old buffer's release fence. */
+	bool overlap = panel && release > 0 && d->post_latch && d->previous.token && d->front.token;
+	int latch = signaled(&d->latch, overlap ? &d->panel : NULL);
 	if (latch < 0 || release < 0)
 		return fail_display(d, latch < 0 ? latch : release);
-	if (!latch || !release)
+	if (!panel || !latch || !release)
 		return now_ms() >= d->deadline ? fail_display(d, -ETIMEDOUT) : 0;
+	if (d->panel.fd >= 0) {
+		d->panel_deadline = d->deadline;
+		d->overlapped++;
+	}
 	d->latched += d->front.token != 0;
 	if (d->pool) {
 		sample_frame(d, &d->previous, "release");
@@ -311,22 +355,29 @@ int display_request(struct display *d, uint32_t epoch, struct hgpu_packet *p)
 	if (p->session || p->flags || p->size || p->id || p->context || p->count || p->timestamp)
 		return -EINVAL;
 	switch (p->op) {
-	case HGPU_INPUT:
-		if (collect(d))
-			return -EIO;
+	case HGPU_INPUT: {
+		if (check_panel(d) < 0)
+			return -ESHUTDOWN;
+		int rc = collect(d);
+		if (rc)
+			return fail_display(d, rc);
 		while (d->queued && p->count < HGPU_MAX_IB) {
 			p->ib[p->count++] = d->input[d->head++ % 128];
 			d->queued--;
 		}
 		return 0;
+	}
 	case HGPU_DISPLAY_INFO:
 		if (p->addr || p->value)
 			return -EINVAL;
 		p->id = d->layout.width;
 		p->context = d->layout.height;
 		p->size = d->layout.pitch;
+		p->value = d->layout.refresh_hz;
 		return 0;
 	case HGPU_DISPLAY_FLIP:
+		if (check_panel(d) < 0)
+			return -ESHUTDOWN;
 		if (p->addr != d->front.token || (p->value &&
 		    ((p->value >> 32) != epoch || (uint32_t)p->value - 1 >= d->layout.count)))
 			return fail_display(d, -ESTALE);
@@ -376,12 +427,16 @@ void display_close(struct display *d)
 {
 	if (!d)
 		return;
+	if (d->overlapped)
+		fprintf(stderr, "scanout: overlapped=%llu\n", (unsigned long long)d->overlapped);
 	fprintf(stderr, "scanout: latched=%llu retired=%llu fences=%llu ignored=%llu broken=%d\n",
 		(unsigned long long)d->latched, (unsigned long long)d->retired,
 		(unsigned long long)d->fences, (unsigned long long)d->ignored, d->broken);
+	drop_fd(&d->panel.fd);
 	drop_fd(&d->latch.fd);
 	drop_fd(&d->previous.release.fd);
 	drop_fd(&d->front.release.fd);
+	drop_fd(&d->viewer);
 	drop_fd(&d->fd);
 	display_reap(d->child);
 	free(d);

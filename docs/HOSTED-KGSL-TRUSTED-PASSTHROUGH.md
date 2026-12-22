@@ -56,6 +56,45 @@ pending contexts since the VMM cannot infer every resource from the IB list.
 Before a display flip the VMM also drains clients that imported the target
 slot. Android release fences still govern buffer reuse.
 
+## Confirmed retirement and sync files
+
+Patch 0058 uses 256 bytes of existing ring v4 page padding for 32 atomic
+context/timestamp pairs. The host clears a slot on context creation, successful
+submission and destruction. Only a confirmed retirement of the latest
+submission publishes a pair. The Guest checks the session generation and
+requires both fields to match the latest local submission. A collision or
+an older VMM with zeroed padding falls back to the existing ring request.
+
+Patch 0059 exports an unsignaled dma_fence for a known pending latest
+timestamp. A worker pins the file, issues short KGSL waits and drops the
+client lock between attempts. It reports errors through the fence and uses
+a 1500 ms deadline. Successful context destruction drains before reuse.
+Duplicate exports share the pending fence. Older timestamps and occupied
+slots retain the synchronous path. This keeps one outstanding request group
+per session. It does not replace Android release fences.
+
+Patch 0065 remembers past completions across subsequent submissions. Each
+open file has 32 context slots. Two 64-bit masks per slot track the submitted
+and confirmed timestamps within 63 ticks of the latest submission. A successful
+wait, a retired timestamp query or an exact shared retirement record can
+confirm a submitted timestamp. The Guest samples the shared word before
+publishing another submit, including a batch. A missed update costs a request.
+
+A WAIT can return locally only for an exact match in both masks after the
+ring checks pass. A retired timestamp query can return only the confirmed
+latest stamp. Skipped timestamps and older stamps outside the window go
+to the worker. A timeout leaves the wait unconfirmed. Context changes,
+timestamp reuse and wrap discard the old window. A nonzero reset status or
+a failed ring operation other than a wait timeout clears all windows on
+the file. The ring layout and the host retirement barriers are unchanged.
+
+Run `make -C tests/gpu check-wait-reuse` on a Linux development host to
+test the patched Guest ring path with a mock worker. No GPU is required.
+
+For scanout the VMM sends all relevant worker barriers before waiting for
+replies. A failed barrier still requires consuming the other outstanding
+replies before processing another control operation.
+
 ## Measurement
 
 Use the same machine package, disk, CPU count, RAM and drivers for each

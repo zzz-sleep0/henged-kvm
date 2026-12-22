@@ -341,38 +341,6 @@ int main(int argc, char **argv)
 	struct snapshot prepared = {0};
 	bool ram_set = false;
 
-	/* A KernelSU app shortcut can launch us with cwd=/ . */
-	char executable[256];
-	ssize_t len = readlink("/proc/self/exe", executable, sizeof(executable)-1);
-	if (len > 0) {
-		executable[len] = 0;
-		if (!strcmp(executable, "/data/adb/modules/hosted_linux/machine/hosted") &&
-		    chdir("/data/adb/hosted/machine")) {
-			/* The controller creates the private directory and package links
-			 * before processing any command, including on older installs. */
-			if (errno != ENOENT)
-				die("Open Hosted data directory");
-			pid_t child = fork();
-			if (child < 0)
-				die("fork");
-			if (!child) {
-				if (!freopen("/dev/null", "w", stdout))
-					_exit(1);
-				execl("/system/bin/sh", "sh", "/data/adb/modules/hosted_linux/ctl.sh",
-				      "status", NULL);
-				_exit(1);
-			}
-			int status;
-			while (waitpid(child, &status, 0) < 0)
-				if (errno != EINTR)
-					die("waitpid");
-			if (!WIFEXITED(status) || WEXITSTATUS(status))
-				fail("Cannot initialize Hosted data directory", NULL);
-			if (chdir("/data/adb/hosted/machine"))
-				die("Open Hosted data directory");
-		}
-	}
-
 	if (argc >= 2 && !strcmp(argv[1], "vm")) {
 		if (argc == 3 && !strcmp(argv[2],"list")) return profile_list();
 		if (argc == 4 && (!strcmp(argv[2],"create") || !strcmp(argv[2],"show") ||

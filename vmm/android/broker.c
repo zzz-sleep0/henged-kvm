@@ -3,12 +3,14 @@
  * layer changes on viewer attach/detach. Android callbacks outlive it. */
 #define _GNU_SOURCE
 #include "surface.h"
+#include "../../abi/hosted-gpu.h"
 #include <android/surface_control_jni.h>
 #include <errno.h>
 #include <stdbool.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -86,7 +88,8 @@ static int flip(struct view *v, struct hd_message m)
 	return ack(v->client, m, HD_LATCH);
 }
 
-JNIEXPORT jint JNICALL Java_org_hosted_linux_Broker_stream(JNIEnv *env, jclass cls, jint fd)
+JNIEXPORT jint JNICALL Java_org_hosted_linux_Broker_stream(JNIEnv *env, jclass cls, jint fd,
+							  jint refresh)
 {
 	struct view *v = &display;
 	int result = 1;
@@ -104,6 +107,8 @@ JNIEXPORT jint JNICALL Java_org_hosted_linux_Broker_stream(JNIEnv *env, jclass c
 	}
 	struct hd_message hello = { .version = HD_VERSION, .type = HD_HELLO,
 		.width = 1280, .height = 720, .pitch = 5120, .count = 3 };
+	if (refresh >= (int)HGPU_MIN_REFRESH_HZ && refresh <= (int)HGPU_MAX_REFRESH_HZ)
+		hello.refresh_hz = refresh;
 	if (send(fd, &hello, sizeof(hello), MSG_NOSIGNAL) != sizeof(hello))
 		goto done;
 	pthread_mutex_lock(&v->lock);
@@ -144,7 +149,7 @@ done:
 }
 
 JNIEXPORT void JNICALL Java_org_hosted_linux_Broker_window(JNIEnv *env, jclass cls, jobject root,
-							  jint width, jint height)
+							  jint width, jint height, jint viewer_fd)
 {
 	struct view *v = &display;
 	ASurfaceControl *next = NULL;
@@ -156,6 +161,16 @@ JNIEXPORT void JNICALL Java_org_hosted_linux_Broker_window(JNIEnv *env, jclass c
 		}
 	}
 	pthread_mutex_lock(&v->lock);
+	/* Serialize edges with the parent swap. A resize, replay or second
+	 * detach does not change visibility. The counter starts at zero. */
+	if (viewer_fd >= 0 && !!v->parent != !!next) {
+		int rc;
+		do {
+			rc = eventfd_write(viewer_fd, 1);
+		} while (rc && errno == EINTR);
+		if (rc)
+			perror("viewer visibility");
+	}
 	detach(v);
 	hosted_hide(&v->parent);
 	v->parent = next;

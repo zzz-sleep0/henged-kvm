@@ -22,6 +22,7 @@
 
 #include "gpu.h"
 #include "gpu-ring.h"
+#include "util-hint.h"
 #include "display.h"
 #include "buffer.h"
 #include "../abi/kgsl-info.h"
@@ -62,6 +63,7 @@ struct gpu_context {
 struct gpu_backend {
 	pthread_mutex_t lock;
 	struct gpu_ring_worker ring;
+	unsigned util_min;
 	uint32_t features;
 	struct gpu_batch batch;
 	struct gpu_worker workers[GPU_WORKERS];
@@ -224,6 +226,7 @@ struct gpu_rpc {
 	uint64_t serial, bytes, imports, submits, retired, waits;
 	uint64_t external_imports, external_releases, guest_imports, guest_releases;
 	int result;
+	int hint; /* Host only. 0 = normal RPC, -1 = reset, positive = set. */
 };
 
 static bool rpc_transfer(int sock, struct gpu_rpc *rpc, bool tx)
@@ -270,8 +273,16 @@ static void worker_loop(struct gpu_backend *parent, int sock)
 		_exit(1);
 	g->epoch = parent->epoch;
 	g->serial = parent->serial;
+	g->util_min = parent->util_min;
 	struct gpu_rpc rpc;
 	while (rpc_transfer(sock, &rpc, false)) {
+		if (rpc.hint) {
+			int rc = util_hint(&g->util_min, rpc.hint > 0 ? rpc.hint : 0);
+			if (rc)
+				fprintf(stderr, "foreground: worker uclamp failed (%d)\n", rc);
+			gpu_ring_hint(&g->ring, rpc.hint);
+			continue;
+		}
 		/* Only the parent presents buffers. A flip RPC here is a
 		 * retirement barrier for a token imported by this client.
 		 */
@@ -311,11 +322,21 @@ static int reap_worker(struct gpu_worker *w)
 	return pid < 0 || !WIFEXITED(status) || WEXITSTATUS(status) ? -ESHUTDOWN : 0;
 }
 
-static int worker_call(struct gpu_backend *g, struct gpu_worker *w, struct hgpu_packet *p,
-		       uint64_t serial)
+static int worker_send(struct gpu_backend *g, struct gpu_worker *w,
+		       const struct hgpu_packet *p, uint64_t serial)
 {
 	struct gpu_rpc rpc = { .packet = *p, .serial = serial };
-	if (!rpc_transfer(w->sock, &rpc, true) || !rpc_transfer(w->sock, &rpc, false)) {
+	if (rpc_transfer(w->sock, &rpc, true))
+		return 0;
+	g->bytes -= w->bytes;
+	reap_worker(w);
+	return -ESHUTDOWN;
+}
+
+static int worker_receive(struct gpu_backend *g, struct gpu_worker *w, struct hgpu_packet *p)
+{
+	struct gpu_rpc rpc;
+	if (!rpc_transfer(w->sock, &rpc, false)) {
 		g->bytes -= w->bytes;
 		reap_worker(w);
 		return -ESHUTDOWN;
@@ -341,6 +362,45 @@ static int worker_call(struct gpu_backend *g, struct gpu_worker *w, struct hgpu_
 	     rpc.result == -ESHUTDOWN) && reap_worker(w))
 		return -ESHUTDOWN;
 	return rpc.result;
+}
+
+static int worker_call(struct gpu_backend *g, struct gpu_worker *w, struct hgpu_packet *p,
+		       uint64_t serial)
+{
+	int rc = worker_send(g, w, p, serial);
+	return rc ? rc : worker_receive(g, w, p);
+}
+
+/* The device loop owns the RPC sockets. Issue all independent waits before
+ * collecting any reply. Even on failure consume every outstanding reply so
+ * the next CLOSE cannot mistake an old barrier for its own response.
+ */
+static int scanout_barrier(struct gpu_backend *g, const struct hgpu_packet *p, uint32_t index)
+{
+	struct gpu_worker *sent[GPU_WORKERS];
+	unsigned count = 0;
+	int rc = 0;
+
+	for (unsigned i = 0; i < GPU_WORKERS; i++) {
+		struct gpu_worker *w = &g->workers[i];
+		if (!w->ring || !(w->slots & (1U << index)))
+			continue;
+		if (worker_send(g, w, p, 0)) {
+			rc = -ESHUTDOWN;
+			break;
+		}
+		sent[count++] = w;
+	}
+	pthread_mutex_lock(&g->lock);
+	if (drain_client(g))
+		rc = -ESHUTDOWN;
+	pthread_mutex_unlock(&g->lock);
+	for (unsigned i = 0; i < count; i++) {
+		struct hgpu_packet reply;
+		if (worker_receive(g, sent[i], &reply))
+			rc = -ESHUTDOWN;
+	}
+	return rc;
 }
 
 static int close_workers(struct gpu_backend *g)
@@ -395,6 +455,40 @@ static int route_client(struct gpu_backend *g, struct hgpu_packet *p, uint64_t s
 		return worker_call(g, w, p, serial);
 	}
 	return -ESTALE;
+}
+
+/* The device loop also owns fork/waitpid, so no PID can be recycled
+ * between collecting this list and a scheduling change in that loop. */
+unsigned gpu_worker_pids(const struct gpu_backend *g, pid_t *pids, unsigned capacity)
+{
+	unsigned count = 0;
+	for (unsigned i = 0; g && i < GPU_WORKERS && count < capacity; i++)
+		if (g->workers[i].pid > 0)
+			pids[count++] = g->workers[i].pid;
+	return count;
+}
+
+/* The single-threaded device loop calls this between requests. Workers
+ * process changes in socket order, without generating a Guest reply. New
+ * workers inherit both the setting and the ownership tag from this loop. */
+void gpu_foreground_hint(struct gpu_backend *g, unsigned minimum)
+{
+	if (!minimum && !g->util_min)
+		return;
+	int rc = util_hint(&g->util_min, minimum);
+	if (rc) {
+		fprintf(stderr, "foreground: VMM uclamp failed (%d)\n", rc);
+		if (minimum)
+			return;
+	} else {
+		fprintf(stderr, "foreground: VMM uclamp.min=%u\n", minimum);
+	}
+	struct gpu_rpc rpc = { .hint = minimum ? (int)minimum : -1 };
+	for (unsigned i = 0; i < GPU_WORKERS; i++) {
+		struct gpu_worker *w = &g->workers[i];
+		if (w->pid && !rpc_transfer(w->sock, &rpc, true))
+			fprintf(stderr, "foreground: worker %d hint not delivered\n", w->pid);
+	}
 }
 
 int gpu_backend_free(struct gpu_backend *g)
@@ -587,6 +681,16 @@ fail:
 	return rc;
 }
 
+/* The client mutex serializes ring submissions with display barriers.
+ * Clear on every successful submit, even across timestamp wrap or ID reuse.
+ */
+static void publish_retirement(struct gpu_backend *g, uint32_t id, uint64_t word)
+{
+	if (g->ring.map)
+		__atomic_store_n(&g->ring.map->retired[id % HGPU_MAX_CONTEXTS],
+				 word, __ATOMIC_RELEASE);
+}
+
 static int create_context(struct gpu_backend *g, struct hgpu_packet *p)
 {
 	struct gpu_context *slot = find_ctx(g, 0);
@@ -600,6 +704,7 @@ static int create_context(struct gpu_backend *g, struct hgpu_packet *p)
 		return -errno;
 	if (!req.context)
 		return -EIO;
+	publish_retirement(g, req.context, 0);
 	slot->id = req.context;
 	p->context = req.context;
 	p->flags = req.flags;
@@ -611,7 +716,8 @@ static void retire(struct gpu_backend *g, struct gpu_context *ctx, uint32_t time
 	/* A successful wait on the newest timestamp retires the whole ordered
 	 * prefix. Equality also works across 32-bit KGSL timestamp wrap.
 	 */
-	if (ctx->latest == timestamp) {
+	if (ctx->submitted && ctx->latest == timestamp) {
+		publish_retirement(g, ctx->id, ((uint64_t)ctx->id << 32) | timestamp);
 		g->retired += ctx->pending;
 		ctx->pending = 0;
 	}
@@ -690,6 +796,7 @@ static int submit(struct gpu_backend *g, struct hgpu_packet *p,
 	}
 	if (ioctl(g->fd, HK_SUBMIT, &req))
 		return -errno;
+	publish_retirement(g, ctx->id, 0);
 	g->submits++;
 	p->timestamp = req.timestamp;
 	ctx->submitted = true;
@@ -781,6 +888,7 @@ static int client_request(struct gpu_backend *g, struct hgpu_packet *p, uint64_t
 			return -ESHUTDOWN;
 		if (ioctl(g->fd, HK_DESTROY, &req))
 			return -errno;
+		publish_retirement(g, slot->id, 0);
 		*slot = (struct gpu_context){0};
 		return 0;
 	}
@@ -841,16 +949,8 @@ int gpu_request(struct gpu_backend *g, struct hgpu_packet *p, __u64 serial)
 		uint32_t index = (uint32_t)p->value - 1;
 		if (index >= g->buffers->count)
 			return -ESTALE;
-		pthread_mutex_lock(&g->lock);
-		int rc = drain_client(g);
-		pthread_mutex_unlock(&g->lock);
-		if (rc)
-			return rc;
-		for (unsigned i = 0; i < GPU_WORKERS; i++) {
-			struct gpu_worker *w = &g->workers[i];
-			if (w->ring && (w->slots & (1U << index)) && worker_call(g, w, p, 0))
-				return -ESHUTDOWN;
-		}
+		if (scanout_barrier(g, p, index))
+			return -ESHUTDOWN;
 	}
 	if (g->trace_scanout && p->op == HGPU_DISPLAY_FLIP) {
 		uint64_t token = p->value;
@@ -887,7 +987,8 @@ int gpu_request(struct gpu_backend *g, struct hgpu_packet *p, __u64 serial)
 		uint64_t generation = ((uint64_t)g->epoch << 32) | g->serial;
 		if (!g->features || p->size != HGPU_RING_BYTES || p->value != generation)
 			return -EINVAL;
-		return gpu_ring_start(&g->ring, g, g->transport, serial, generation, g->features);
+		return gpu_ring_start(&g->ring, g, g->transport, serial, generation, g->features,
+				      g->util_min);
 	}
 	int rc = dispatch_client(g, p, serial);
 	if (rc == -ESHUTDOWN)

@@ -11,6 +11,7 @@
 #include <unistd.h>
 
 #include "gpu-ring.h"
+#include "util-hint.h"
 #include "../abi/hosted-io.h"
 
 _Static_assert(!(HGPU_RING_ENTRIES & HGPU_RING_MASK), "ring must be a power of two");
@@ -122,6 +123,15 @@ static void *ring_loop(void *arg)
 	while (!__atomic_load_n(&w->stop, __ATOMIC_ACQUIRE)) {
 		uint32_t head = __atomic_load_n(&r->request_head, __ATOMIC_ACQUIRE);
 
+		/* Check once per dispatch or wake, outside the busy poll. Only
+		 * the thread itself updates its own scheduling attributes. */
+		if ((!spins || head != (uint32_t)w->sequence) &&
+		    __atomic_load_n(&w->pending_hint, __ATOMIC_RELAXED)) {
+			int hint = __atomic_exchange_n(&w->pending_hint, 0, __ATOMIC_ACQUIRE);
+			int err = util_hint(&w->util_min, hint > 0 ? hint : 0);
+			if (err)
+				fprintf(stderr, "foreground: ring uclamp failed (%d)\n", err);
+		}
 		if (head != (uint32_t)w->sequence) {
 			uint64_t arrival = monotonic_ns();
 			uint64_t gap = last && arrival >= last ? arrival - last : UINT64_MAX;
@@ -182,7 +192,7 @@ static void *ring_loop(void *arg)
 }
 
 int gpu_ring_start(struct gpu_ring_worker *w, struct gpu_backend *client, int transport,
-		   uint64_t serial, uint64_t generation, uint32_t features)
+		   uint64_t serial, uint64_t generation, uint32_t features, unsigned util_min)
 {
 	struct hgpu_ring *r;
 	int rc;
@@ -210,7 +220,8 @@ int gpu_ring_start(struct gpu_ring_worker *w, struct gpu_backend *client, int tr
 	rc = send_notice(transport, HIO_GPU_RING_BIND, serial, kick);
 	if (!rc) {
 		*w = (struct gpu_ring_worker){ .map = r, .client = client,
-			.transport = transport, .kick = kick, .generation = generation };
+			.transport = transport, .kick = kick, .generation = generation,
+			.util_min = util_min };
 		rc = -pthread_create(&w->thread, NULL, ring_loop, w);
 		if (!rc)
 			return 0;
@@ -220,6 +231,21 @@ int gpu_ring_start(struct gpu_ring_worker *w, struct gpu_backend *client, int tr
 unmap:
 	munmap(r, HGPU_RING_BYTES);
 	return rc;
+}
+
+/* The control thread also serializes ring start and stop. Coalesce quick
+ * detach/attach cycles and wake a sleeping ring without a fake request. */
+void gpu_ring_hint(struct gpu_ring_worker *w, int hint)
+{
+	if (!w->map)
+		return;
+	__atomic_store_n(&w->pending_hint, hint, __ATOMIC_RELEASE);
+	while (eventfd_write(w->kick, 1)) {
+		if (errno != EINTR) {
+			perror("foreground: ring wake");
+			break;
+		}
+	}
 }
 
 int gpu_ring_stop(struct gpu_ring_worker *w)

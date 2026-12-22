@@ -151,6 +151,20 @@ static int mock_ioctl(int fd, unsigned long cmd, void *arg)
 
 #include "../abi/hosted-display.h"
 
+/* The ring sets its hint on the ring thread. Forked workers count their
+ * changes in a shared test page so no host scheduler changes are needed. */
+static unsigned *changes, ring_min;
+int util_hint(unsigned *owned, unsigned minimum)
+{
+	assert(*owned == (minimum ? 0u : 420u));
+	*owned = minimum;
+	if (changes)
+		__atomic_add_fetch(changes, 1, __ATOMIC_RELAXED);
+	else
+		__atomic_store_n(&ring_min, minimum, __ATOMIC_RELEASE);
+	return 0;
+}
+
 static int attach_test_display(struct buffer_table *t)
 {
 	int pair[2];
@@ -163,7 +177,7 @@ static int attach_test_display(struct buffer_table *t)
 	}
 	assert(!socketpair(AF_UNIX, SOCK_SEQPACKET, 0, pair));
 	assert(send(pair[0], &hello, sizeof(hello), 0) == sizeof(hello));
-	assert(!display_pool(t, pair[1], 0));
+	assert(!display_pool(t, pair[1], 0, -1));
 	return pair[0];
 }
 
@@ -203,12 +217,61 @@ static void reuse_test(struct gpu_backend *g, struct buffer_table *table)
 	table->count = count;
 }
 
+/* Both requests must arrive before either reply. Reject the first and
+ * check that accounting from the second still reaches the parent. */
+static void *barrier_peer(void *arg)
+{
+	int *sockets = arg;
+	struct gpu_rpc rpc[2];
+
+	for (int i = 0; i < 2; i++) {
+		struct timeval limit = { .tv_sec = 3 };
+		assert(!setsockopt(sockets[i], SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof(limit)));
+		assert(rpc_transfer(sockets[i], &rpc[i], false));
+		assert(rpc[i].packet.op == HGPU_DISPLAY_FLIP && rpc[i].packet.value == 1);
+	}
+	rpc[0].result = -EIO;
+	rpc[1].retired = 7;
+	for (int i = 0; i < 2; i++)
+		assert(rpc_transfer(sockets[i], &rpc[i], true));
+	return NULL;
+}
+
+static void barrier_test(void)
+{
+	struct gpu_backend *g = gpu_backend_new(6, NULL);
+	struct hgpu_packet p = { .op = HGPU_DISPLAY_FLIP, .value = 1 };
+	pthread_t thread;
+	int peers[2];
+
+	assert(g);
+	for (int i = 0; i < 2; i++) {
+		int pair[2];
+		assert(!socketpair(AF_UNIX, SOCK_SEQPACKET, 0, pair));
+		g->workers[i] = (struct gpu_worker){ .ring = true, .sock = pair[0], .slots = 1 };
+		peers[i] = pair[1];
+	}
+	assert(!pthread_create(&thread, NULL, barrier_peer, peers));
+	assert(scanout_barrier(g, &p, 0) == -ESHUTDOWN);
+	assert(!pthread_join(thread, NULL));
+	assert(g->retired == 7 && p.value == 1);
+	for (int i = 0; i < 2; i++) {
+		close(peers[i]);
+		close(g->workers[i].sock);
+	}
+	gpu_backend_free(g);
+	puts("PASS parallel scanout barriers and error reply draining");
+}
+
 static void worker_test(void)
 {
 	struct buffer_table table = { .app_uid = 10000 };
 	int peer = attach_test_display(&table);
 	struct gpu_backend *g = gpu_backend_new(6, &table);
 	struct hgpu_packet p;
+	changes = mmap(NULL, sizeof(*changes), PROT_READ | PROT_WRITE,
+		       MAP_ANONYMOUS | MAP_SHARED, -1, 0);
+	assert(changes != MAP_FAILED);
 	unsigned ids[GPU_WORKERS];
 	for (unsigned i = 0; i < GPU_WORKERS; i++) {
 		p = (struct hgpu_packet){ .op = HGPU_OPEN };
@@ -222,6 +285,13 @@ static void worker_test(void)
 		p = (struct hgpu_packet){ .op = HGPU_CREATE, .session = ids[i], .flags = HK_NORMAL_CONTEXT };
 		assert(!gpu_request(g, &p, 2) && p.context == 17);
 	}
+	pid_t pids[GPU_WORKERS];
+	assert(gpu_worker_pids(g, pids, GPU_WORKERS) == GPU_WORKERS);
+	for (unsigned i = 0; i < GPU_WORKERS; i++)
+		assert(pids[i] > 0 && pids[i] == g->workers[i].pid);
+	assert(gpu_worker_pids(g, pids, 1) == 1);
+	gpu_foreground_hint(g, 420);
+	gpu_foreground_hint(g, 0);
 	assert(g->bytes == GPU_WORKERS * sizeof(mem) && g->imports == GPU_WORKERS);
 	p = (struct hgpu_packet){ .op = HGPU_OPEN };
 	assert(gpu_request(g, &p, 1) == -EBUSY);
@@ -246,6 +316,10 @@ static void worker_test(void)
 	assert(!gpu_request(g, &p, 0));
 	p = (struct hgpu_packet){ .op = HGPU_RESET };
 	assert(!gpu_request(g, &p, 0) && !g->bytes && g->external_imports == 1 && g->external_releases == 1);
+	assert(!gpu_worker_pids(g, pids, GPU_WORKERS));
+	assert(__atomic_load_n(changes, __ATOMIC_ACQUIRE) == 2 * (1 + GPU_WORKERS));
+	assert(!munmap(changes, sizeof(*changes)));
+	changes = NULL;
 	assert(slot_token(g, 0) != a);
 	p = (struct hgpu_packet){ .op = HGPU_CLOSE, .session = ids[1] };
 	assert(gpu_request(g, &p, 0) == -ESTALE);
@@ -486,6 +560,7 @@ static void poll_budget_test(void)
 
 static void ring_test(void)
 {
+	_Static_assert(HGPU_RING_BYTES == 32 * 4096, "v4 KO mapping must not grow");
 	alarm(20);
 	timeout = false;
 	int fd = memfd_create("test-kgsl", MFD_CLOEXEC);
@@ -515,6 +590,13 @@ static void ring_test(void)
 	assert(kick == g->ring.kick);
 	while (!__atomic_load_n(&r->sleeping, __ATOMIC_ACQUIRE))
 		sched_yield();
+	gpu_ring_hint(&g->ring, 420);
+	while (__atomic_load_n(&ring_min, __ATOMIC_ACQUIRE) != 420)
+		sched_yield();
+	gpu_ring_hint(&g->ring, -1);
+	while (__atomic_load_n(&ring_min, __ATOMIC_ACQUIRE))
+		sched_yield();
+	assert(!r->completion_head && !r->error);
 
 	p = (struct hgpu_packet){ .op = HGPU_PROPERTY, .id = HK_DEVICE_INFO, .session = session };
 	for (unsigned i = 0; i < HGPU_RING_ENTRIES * 4; i++) {
@@ -568,10 +650,17 @@ static void ring_test(void)
 	assert(commands == before + 1 && waits == waited);
 	struct hgpu_packet wait = { .op = HGPU_WAIT, .context = 17, .session = session,
 				    .timestamp = commands, .value = 1500 };
+	timeout = true;
+	assert(publish(r, kick, &wait, 1).status == -ETIMEDOUT);
+	assert(!r->retired[17]);
+	timeout = false;
+	waited++;
 	assert(!publish(r, kick, &wait, 1).status);
 	assert(!publish(r, kick, &wait, 1).status && g->submits == g->retired);
 	assert(waits == waited + 1);
+	assert(r->retired[17] == ((17ULL << 32) | (unsigned)commands));
 	assert(!publish(r, kick, &p, 1).status);
+	assert(!r->retired[17]);
 	struct hgpu_packet ts = { .op = HGPU_TIMESTAMP, .context = 17, .session = session, .value = 2 };
 	assert(publish(r, kick, &ts, 1).timestamp == (unsigned)commands);
 	assert(g->submits == g->retired);
@@ -585,6 +674,7 @@ static void ring_test(void)
 	assert(publish(r, kick, &p, 1).status == -EINVAL);
 	release.value = 0;
 	assert(!publish(r, kick, &release, 1).status && waits == waited + 1);
+	assert(r->retired[17] == ((17ULL << 32) | (unsigned)commands));
 	assert(!maps && !imports);
 	assert(publish(r, kick, &release, 1).status == -ENOENT);
 	assert(g->submits == g->retired);
@@ -711,6 +801,7 @@ int main(void)
 	poll_budget_test();
 	ring_test();
 	ring_fault_test();
+	barrier_test();
 	worker_test();
 	puts("PASS GPU imports, context ownership, bounds, completion and VM reset");
 }

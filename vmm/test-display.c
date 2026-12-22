@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* Real seqpacket and SCM_RIGHTS. Only the kernel fence status is simulated. */
+/* Real seqpacket and SCM_RIGHTS with controlled fence status and time. */
 #define _GNU_SOURCE
 #include <assert.h>
 #include <dirent.h>
@@ -14,11 +14,22 @@
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 #include "buffer.h"
 #include "display.h"
 #include "../abi/hosted-display.h"
 #include "../abi/hosted-gpu.h"
+
+static time_t elapsed;
+int __real_clock_gettime(clockid_t clock, struct timespec *t);
+int __wrap_clock_gettime(clockid_t clock, struct timespec *t)
+{
+	int rc = __real_clock_gettime(clock, t);
+	if (!rc && clock == CLOCK_MONOTONIC)
+		t->tv_sec += elapsed;
+	return rc;
+}
 
 static int failed, interrupted;
 int __wrap_ioctl(int fd, unsigned long cmd, ...)
@@ -63,7 +74,7 @@ static void send_msg(struct hd_message m, int fd, unsigned count)
 	struct iovec iov = { &m, sizeof(m) };
 	struct msghdr h = { .msg_iov = &iov, .msg_iovlen = 1 };
 	if (count) {
-		m.flags = HD_FENCE;
+		m.flags |= HD_FENCE;
 		h.msg_control = u.buf;
 		h.msg_controllen = CMSG_SPACE(count * sizeof(int));
 		struct cmsghdr *hdr = CMSG_FIRSTHDR(&h);
@@ -129,13 +140,30 @@ static void finish(void)
 		close(peer);
 }
 
+static void viewer_lifetime(void)
+{
+	int pair[2], viewer = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+	pid_t child;
+	assert(viewer >= 0 && display_viewer(NULL, &child) == -1 && !child);
+	assert(!socketpair(AF_UNIX, SOCK_SEQPACKET, 0, pair));
+	peer = pair[0];
+	send_msg(hello, -1, 0);
+	assert(!display_pool(&table, pair[1], 0, viewer));
+	assert(display_viewer(table.display, &child) == viewer && !child);
+	finish();
+	assert(fcntl(viewer, F_GETFD) < 0 && errno == EBADF);
+	assert(!connect_owner(hello, SOCK_SEQPACKET));
+	assert(display_viewer(table.display, &child) == -1 && !child);
+	finish();
+}
+
 static void rotation(void)
 {
 	assert(!connect_owner(hello, SOCK_SEQPACKET));
 	struct hgpu_packet info = { .op = HGPU_DISPLAY_INFO };
 	struct display *d = table.display;
 	assert(!display_request(d, 1, &info));
-	assert(info.id == 32 && info.context == 32 && info.size == 128);
+	assert(info.id == 32 && info.context == 32 && info.size == 128 && !info.value);
 	struct hd_message first = flip(0, c);
 	assert(!ready(first) && display_held(d, c) && !display_held(d, b));
 	reply(first, HD_LATCH, -1);
@@ -159,7 +187,11 @@ static void rotation(void)
 	struct hd_message third = flip(a, b);
 	reply(second, HD_RELEASE, -1);
 	assert(!ready(third));
-	reply(third, HD_LATCH, sync);
+	eventfd_t value;
+	assert(!eventfd_read(sync, &value));
+	reply(third, HD_LATCH, sync); /* a legacy latch must finish synchronously */
+	assert(!ready(third) && display_held(d, a));
+	assert(!eventfd_write(sync, 1));
 	assert(ready(third) == 1);
 	struct hd_message fourth = flip(b, c);
 	reply(fourth, HD_LATCH, -1);
@@ -174,6 +206,101 @@ static void rotation(void)
 	assert(!display_drain(d));
 	close(sync);
 	finish();
+}
+
+static void panel_reply(struct hd_message m, int fd)
+{
+	m.flags = HD_POST_LATCH;
+	reply(m, HD_LATCH, fd);
+}
+
+static void overlap(void)
+{
+	struct hd_message layout = hello;
+	layout.refresh_hz = 120;
+	assert(!connect_owner(layout, SOCK_SEQPACKET));
+	struct display *d = table.display;
+	struct hgpu_packet info = { .op = HGPU_DISPLAY_INFO };
+	assert(!display_request(d, 1, &info) && info.value == 120);
+	int first = eventfd(0, EFD_CLOEXEC), panel = eventfd(0, EFD_CLOEXEC);
+	int release = eventfd(0, EFD_CLOEXEC), next = eventfd(0, EFD_CLOEXEC);
+	assert(first >= 0 && panel >= 0 && release >= 0 && next >= 0);
+	struct hd_message one = flip(0, a);
+	panel_reply(one, first);
+	assert(!ready(one)); /* first modeset */
+	assert(!eventfd_write(first, 1) && ready(one) == 1);
+
+	struct hd_message two = flip(a, b);
+	panel_reply(two, panel);
+	reply(one, HD_RELEASE, release);
+	assert(!ready(two) && display_held(d, a) && display_held(d, b));
+	assert(!eventfd_write(release, 1));
+	assert(ready(two) == 1 && !display_held(d, a) && display_held(d, b));
+	assert(ready(two) == 1); /* status is idempotent while the panel is busy */
+
+	struct hd_message three = flip(b, c);
+	reply(two, HD_RELEASE, -1);
+	panel_reply(three, next);
+	assert(!ready(three) && display_held(d, b) && display_held(d, c));
+	assert(!eventfd_write(panel, 1));
+	interrupted = 1;
+	assert(!ready(three) && !interrupted);
+	assert(ready(three) == 1 && !display_held(d, b) && display_held(d, c));
+	struct hd_message blank = flip(c, 0);
+	reply(blank, HD_LATCH, -1);
+	reply(three, HD_RELEASE, -1);
+	assert(!ready(blank) && display_held(d, c));
+	assert(!eventfd_write(next, 1) && ready(blank) == 1);
+	assert(!display_drain(d) && !display_held(d, c));
+	close(first);
+	close(panel);
+	close(release);
+	close(next);
+	finish();
+}
+
+static void panel_faults(void)
+{
+	for (unsigned i = 0; i < 7; i++) {
+		assert(!connect_owner(hello, SOCK_SEQPACKET));
+		struct hd_message one = flip(0, a);
+		reply(one, HD_LATCH, -1);
+		assert(ready(one) == 1);
+		struct hd_message two = flip(a, b);
+		int fd = eventfd(0, EFD_CLOEXEC);
+		assert(fd >= 0);
+		if (i == 0) {
+			one.flags = HD_POST_LATCH;
+			reply(one, HD_RELEASE, fd);
+		} else if (i == 6) {
+			panel_reply(two, -1); /* invalid even if input reads it first */
+			struct hgpu_packet input = { .op = HGPU_INPUT };
+			assert(display_request(table.display, 1, &input) == -ESHUTDOWN);
+			assert(ready(two) == -ESHUTDOWN && display_held(table.display, a));
+			close(fd);
+			finish();
+			continue;
+		} else {
+			reply(one, HD_RELEASE, -1);
+			panel_reply(two, i == 1 ? -1 : fd);
+		}
+		if (i < 3) {
+			failed = i == 2;
+			assert(ready(two) == -ESHUTDOWN && display_held(table.display, a));
+		} else {
+			assert(ready(two) == 1);
+			failed = i != 5;
+			if (i == 5)
+				elapsed += 5; /* keep the original deadline even on idle input polls */
+			struct hgpu_packet req = i != 4 ? (struct hgpu_packet){ .op = HGPU_INPUT }
+				: (struct hgpu_packet){ .op = HGPU_DISPLAY_FLIP, .addr = b, .value = c };
+			assert(display_request(table.display, 1, &req) == -ESHUTDOWN);
+		}
+		failed = 0;
+		assert(display_held(table.display, b) && display_drain(table.display) == -ESHUTDOWN);
+		close(fd);
+		finish();
+	}
 }
 
 static void reboot(void)
@@ -214,6 +341,13 @@ static void faults(void)
 	layout.height++;
 	assert(connect_owner(layout, SOCK_SEQPACKET) == -EINVAL);
 	assert(connect_owner(hello, SOCK_STREAM) == -EPROTOTYPE);
+	layout = hello;
+	layout.refresh_hz = HGPU_MIN_REFRESH_HZ - 1;
+	assert(connect_owner(layout, SOCK_SEQPACKET) == -EINVAL);
+	layout.refresh_hz = HGPU_MAX_REFRESH_HZ + 1;
+	assert(connect_owner(layout, SOCK_SEQPACKET) == -EINVAL);
+	layout.refresh_hz = (1ULL << 32) + 60;
+	assert(connect_owner(layout, SOCK_SEQPACKET) == -EINVAL);
 	for (unsigned i = 0; i < 5; i++) {
 		assert(!connect_owner(hello, SOCK_SEQPACKET));
 		struct hd_message m = flip(0, c);
@@ -275,7 +409,10 @@ int main(void)
 	seat();
 	alarm(8);
 	unsigned n = fdcount();
+	viewer_lifetime();
 	rotation();
+	overlap();
+	panel_faults();
 	reboot();
 	faults();
 	assert(n == fdcount());
