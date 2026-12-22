@@ -75,6 +75,30 @@ with tempfile.TemporaryDirectory() as d:
     step(esc, '保存配置更改')
     step(enter, '硬件与启动')
     assert cfg.read_text().startswith('hosted-v3 768 1 kgsl vdrm\n')
+    hint = root / 'vms/.uclamp-demo'
+
+    def vm_show():
+        return subprocess.check_output([exe, 'vm', 'show', 'demo'], cwd=root / 'machine',
+                                       text=True, timeout=3)
+
+    assert 'uclamp.min=' not in vm_show()
+    for bad in (b'0', b'1025', b'42\x00', b'-5', b'12345', b'42\n0', b' 30'):
+        hint.write_bytes(bad)
+        assert 'uclamp.min=' not in vm_show()
+    hint.unlink()
+    other = root / 'vms/.uclamp-other'
+    other.write_text('420\n')
+    hint.symlink_to(other)
+    assert 'uclamp.min=' not in vm_show()
+    hint.unlink()
+    hint.write_text('1024\n')
+    hint.chmod(0o600)
+    assert 'uclamp.min=1024' in vm_show()
+    hint.write_text('420\n')
+    assert 'uclamp.min=420' in vm_show()
+    hint.chmod(0o666)
+    assert 'uclamp.min=' not in vm_show()
+    hint.chmod(0o600)
     step(esc, '退出 Hosted')
     step(enter, '显示  VDRM')
     step(down * 2 + enter, '关闭 VDRM 显示与输入')
@@ -84,6 +108,8 @@ with tempfile.TemporaryDirectory() as d:
     step(esc, '保存配置更改')
     step(enter, '硬件与启动')
     assert cfg.read_text() == old_profile
+    assert 'uclamp.min=' not in vm_show()
+    print('PASS per-VM VDRM scheduling hint, validation and non-VDRM fallback')
     step(esc, '退出 Hosted')
     print('PASS per-VM KGSL opt-in, cancel, save, reload and disable')
     step(b'\x1b[A\r', '1049l')
@@ -119,3 +145,5 @@ with tempfile.TemporaryDirectory() as d:
     step(b'\033[A\r','1049l')
     assert p.wait(timeout=3)==0
     print('PASS rootfs copy, confirmed removal and last-start order')
+    subprocess.run([exe, 'vm', 'delete', 'demo', 'confirm'], cwd=root / 'machine', check=True)
+    assert not hint.exists() and other.read_text() == '420\n'

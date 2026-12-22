@@ -25,7 +25,9 @@ make -C vmm hosted
 
 ### 运行时核对
 
-在 Termux 中可以按次设置，例如 `HOSTED_FOREGROUND_UCLAMP=420 hosted vm start Arch`。该示例保留自动切组，420 仅为测试值，启动器会显式转交两个调度变量。需要关闭时可用 `HOSTED_FOREGROUND_SCHED=off hosted vm start Arch`。这两个选项不写入虚拟机配置。
+在 Termux 中可以按次设置，例如 `HOSTED_FOREGROUND_UCLAMP=420 hosted vm start Arch`。启动器会显式转交两个调度变量。需要关闭前台调度时可用 `HOSTED_FOREGROUND_SCHED=off hosted vm start Arch`。
+
+要为指定的 VDRM 虚拟机保存默认提示，可在宿主私有的 `vms` 目录中放置 `.uclamp-虚拟机名` 文件。例如 `/data/local/hosted-linux/vms/.uclamp-Arch` 中写入一行 `420`，归 root 所有，权限 0600。用 `hosted vm show Arch` 查看已保存的默认值。菜单和命令行在启动时读取它，显式传入的环境变量优先，传入 `HOSTED_FOREGROUND_UCLAMP=0` 可单次停用提示。删除提示文件可恢复默认行为。删除虚拟机配置时也会移除此文件。
 
 在宿主的 `machine` 目录读取 `vmm.log` 后，可用下面的命令核对 VMM 实际状态。切换一次窗口后重新读取。显示代理和 KGSL 子进程的分组也可在各自的 `/proc/PID/cgroup` 中查看。
 

@@ -183,6 +183,40 @@ int profile_load(const char *name, struct profile *p)
 	return rc;
 }
 
+/* Keep optional host scheduling hints separate from the versioned guest
+ * record, so old launchers can still read and edit the same VM. */
+unsigned profile_uclamp(const char *name)
+{
+	if (!valid(name))
+		return 0;
+	int dir = directory();
+	if (dir < 0)
+		return 0;
+	char path[80], buf[6];
+	snprintf(path, sizeof(path), ".uclamp-%s", name);
+	int fd = openat(dir, path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+	close(dir);
+	if (fd < 0)
+		return 0;
+	struct stat st;
+	ssize_t n = 0;
+	if (!fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_uid == geteuid() &&
+	    !(st.st_mode & 022) && st.st_size > 0 && st.st_size < (off_t)sizeof(buf))
+		n = read(fd, buf, sizeof(buf));
+	close(fd);
+	if (n <= 0 || n != st.st_size)
+		return 0;
+	if (buf[n - 1] == '\n')
+		n--;
+	if (n < 1 || n > 4)
+		return 0;
+	buf[n] = 0;
+	if (strspn(buf, "0123456789") != (size_t)n)
+		return 0;
+	unsigned value = strtoul(buf, NULL, 10);
+	return value <= 1024 ? value : 0;
+}
+
 static int update(const char *name, const struct profile *p, bool replace, long owner)
 {
 	if (!valid(name))
@@ -215,7 +249,13 @@ static int update(const char *name, const struct profile *p, bool replace, long 
 			rc = unlinkat(dir, name, 0);
 		else if (sub >= 0 && !unlinkat(sub, "config", 0))
 			rc = unlinkat(dir, name, AT_REMOVEDIR);
-		if (!rc) { char marker[128]; snprintf(marker,sizeof(marker),".boot-%s",name); unlinkat(dir,marker,0); }
+		if (!rc) {
+			char marker[128];
+			snprintf(marker, sizeof(marker), ".boot-%s", name);
+			unlinkat(dir, marker, 0);
+			snprintf(marker, sizeof(marker), ".uclamp-%s", name);
+			unlinkat(dir, marker, 0);
+		}
 	} else if (exists == replace) {
 		char tmp[] = VMS ".save-XXXXXX";
 		if (lstat(p->disk, &st) || !S_ISREG(st.st_mode) || !st.st_size || !mkdtemp(tmp))

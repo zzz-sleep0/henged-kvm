@@ -213,6 +213,11 @@ static void config_summary(const struct menu *m, bool details)
 		heading_line("GPU   KGSL · 使用宿主 GPU");
 	if (m->vdrm)
 		heading_line("显示  VDRM · 键盘 / 鼠标 / 触控");
+	if (details && m->vdrm) {
+		unsigned min = profile_uclamp(m->vm);
+		if (min)
+			heading_print("前台  默认 uclamp.min=%u（可按次覆盖）\n", min);
+	}
 	if (details || o->kernel)
 		heading_print("内核  %s\n", o->kernel ? o->kernel : "默认 Hosted input");
 	if (details || o->initrd)
@@ -1025,6 +1030,18 @@ static int invoke(struct menu *m, const struct view *v, const char *action, cons
 			o.vm_name = m->vm;
 			struct buffer_table buffers = {0};
 			if (m->vdrm && (!strncmp(action, "start", 5) || !strcmp(action, "run"))) {
+				/* Only the launch child inherits this VM's default. */
+				if (!getenv("HOSTED_FOREGROUND_UCLAMP")) {
+					unsigned min = profile_uclamp(m->vm);
+					if (min) {
+						char value[12];
+						snprintf(value, sizeof(value), "%u", min);
+						if (setenv("HOSTED_FOREGROUND_UCLAMP", value, 0)) {
+							perror("HOSTED_FOREGROUND_UCLAMP");
+							exit(1);
+						}
+					}
+				}
 				buffers.app_uid = viewer_uid();
 				o.buffers = &buffers;
 			}
