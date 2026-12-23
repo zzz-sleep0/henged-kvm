@@ -4,26 +4,19 @@
 import argparse
 import hashlib
 from pathlib import Path
-import shutil
+from ko_artifact import read_ko
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('ko', type=Path)
-parser.add_argument('input', type=Path)
-parser.add_argument('--kmi', required=True)
-parser.add_argument('--vmm', type=Path)
+parser.add_argument('--kmi', required=True, choices=('android14-6.1', 'android15-6.6'))
 parser.add_argument('--output', type=Path, required=True)
 args = parser.parse_args()
+data = read_ko(args.ko, args.kmi)
 out = args.output
 out.mkdir(mode=0o700, parents=True)
 (out / 'kernel').write_text(args.kmi + '\n')
-shutil.copyfile(args.ko, out / 'hosted_guest.ko')
-if args.vmm:
-    shutil.copyfile(args.vmm, out / 'hosted')
-    (out / 'hosted').chmod(0o700)
-    shutil.copyfile(args.input, out / 'input')
-else:
-    (out / 'hosted-linux-guest').mkdir()
-    shutil.copyfile(args.input, out / 'hosted-linux-guest/input')
+(out / 'henged_kvm.ko').write_bytes(data)
+(out / 'henged_kvm.ko').chmod(0o600)
 files = sorted(f for f in out.rglob('*') if f.is_file())
 with (out / 'SHA256SUMS').open('w') as manifest:
     for f in files:

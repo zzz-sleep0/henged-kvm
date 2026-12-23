@@ -1,0 +1,22 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# SPDX-License-Identifier: GPL-2.0-only
+# Select by host KMI. Loading remains an explicit action in a root shell.
+set -eu
+payload=/data/data/com.termux/files/usr/lib/henged-kvm
+case ${1-} in
+    ko-path)
+        release=$(uname -r)
+        case "$release" in
+            6.1.*-android14-*) kmi=android14-6.1 ;;
+            6.6.*-android15-*) kmi=android15-6.6 ;;
+            *) echo "Unsupported host KMI $release" >&2; exit 1 ;;
+        esac
+        printf '%s/%s.ko\n' "$payload" "$kmi" ;;
+    --help|-h|'')
+        printf '%s\n' 'henged-kvm ko-path    Print the module path for the running Android KMI.' \
+            'Run in a root shell with no other KVM implementation loaded.' \
+            '  insmod "$(henged-kvm ko-path)"' \
+            '  qemu-system-aarch64 -accel kvm -M virt -cpu host -smp 1 -m 512M ...' \
+            '  rmmod henged_kvm' ;;
+    *) echo 'Use henged-kvm ko-path or henged-kvm --help.' >&2; exit 2 ;;
+esac

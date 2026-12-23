@@ -1,0 +1,24 @@
+#!/bin/sh
+exec >/dev/console 2>&1
+printf '\nHENGE-CHECK begin\n'
+cat /etc/alpine-release
+uname -r
+cat /proc/mounts | grep -E ' / | /boot/efi '
+cat /proc/interrupts | grep -E 'virtio|Err:'
+ip -4 addr show dev eth0
+ip route
+cat /etc/resolv.conf
+ping -c 1 -W 4 10.0.2.2 && echo HENGE-CHECK gateway
+nslookup images.linuxcontainers.org 10.0.2.3 && echo HENGE-CHECK dns
+if [ -f /var/tmp/henge-persistent-test ]; then
+    printf 'HENGE-CHECK recovered '
+    cat /var/tmp/henge-persistent-test
+else
+    cat /proc/sys/kernel/random/boot_id >/var/tmp/henge-persistent-test
+    sync
+    printf 'HENGE-CHECK created '
+    cat /var/tmp/henge-persistent-test
+fi
+printf 'HENGE-CHECK current '
+cat /proc/sys/kernel/random/boot_id
+echo HENGE-CHECK done

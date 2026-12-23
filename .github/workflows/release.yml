@@ -10,77 +10,29 @@ permissions:
   contents: read
   actions: read
 jobs:
-  guest:
-    uses: ./.github/workflows/guest.yml
-
-  embedded:
-    needs: module
+  portable:
     runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-      - name: Prepare private Android link inputs
-        run: |
-          ndk=$(find "$ANDROID_HOME/ndk" -name aarch64-linux-android36-clang | sort -V | tail -1)
-          if [ -z "$ndk" ]; then
-            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;29.0.14206865"
-            ndk=$(find "$ANDROID_HOME/ndk" -name aarch64-linux-android36-clang | sort -V | tail -1)
-          fi
-          export ANDROID_CC="$ndk"
-          export ANDROID_JAR=$(find "$ANDROID_HOME/platforms" -name android.jar | sort -V | tail -1)
-          export PATH="$(dirname "$(find "$ANDROID_HOME/build-tools" -name d8 | sort -V | tail -1)"):$PATH"
-          vmm/android/build.sh "$PWD/obj" embedded
-      - uses: actions/upload-artifact@v4
-        with:
-          name: link-objects
-          path: obj/
-          retention-days: 1
-
-  vmm:
-    needs: embedded
-    runs-on: ubuntu-24.04-arm
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v4
-        with:
-          name: link-objects
-          path: vmm/.build/android
-      - name: Build and test the standalone ARM64 VMM
+      - name: Test the portable core, loader and unprivileged EFI fixture
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential libssl-dev libext2fs-dev comerr-dev zlib1g-dev libslirp-dev libglib2.0-dev libpcre2-dev \
-            e2fsprogs squashfs-tools libcrypt-dev libarchive-dev libsquashfs-dev libacl1-dev libattr1-dev libbz2-dev liblzma-dev liblz4-dev libzstd-dev
-          sudo apt-get install -y libvulkan-dev glslang-tools spirv-tools libegl-dev libgles-dev libgbm-dev libdrm-dev pkg-config
-          # Compile only. Real GPU tests require an opt-in KGSL machine.
-          make -C tests/gpu
-          make -C guest/gbm check
-          make -C vmm -j"$(nproc)" check
-          vmm/hosted --help
-          tar -czf hosted-vmm-arm64.tar.gz -C vmm hosted
-          sha256sum hosted-vmm-arm64.tar.gz > SHA256SUMS
-      - uses: actions/upload-artifact@v4
-        with:
-          name: hosted-vmm-arm64
-          if-no-files-found: error
-          path: |
-            hosted-vmm-arm64.tar.gz
-            SHA256SUMS
-      - name: Build disposable test disks
+          sudo apt-get install -y clang llvm lld device-tree-compiler
+          make CC=clang check efi
+          python3 scripts/make-efi-disk.py probe.img
+          test "$(stat -c %s probe.img)" = 67108864
+      - name: Compile the arm64 KVM UAPI regression with the NDK
+        shell: bash
         run: |
-          sh scripts/make-smoke-disks.sh smoke
-          mkdir test-media
-          tar -czf test-media/hosted-smoke-arm64.tar.gz smoke
-          (cd test-media && sha256sum *.tar.gz > SHA256SUMS)
-      - uses: actions/upload-artifact@v4
-        with:
-          name: hosted-smoke-arm64
-          path: test-media/
-          if-no-files-found: error
+          set -euo pipefail
+          ndk=$(find "$ANDROID_HOME/ndk" -name aarch64-linux-android26-clang | sort -V | tail -1)
+          test -x "$ndk"
+          "$ndk" -std=gnu11 -Wall -Wextra -Werror -O2 -pthread tools/test-ko-kvm.c -o test-ko-kvm
 
   module:
-    needs: guest
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
@@ -101,7 +53,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Build the module with checked modpost and bundled KallRecon
+      - name: Build the module with checked modpost
         shell: bash
         run: |
           docker run --rm -v "$PWD:/work" -w /work --entrypoint /bin/bash "$DDK_IMAGE" \
@@ -112,59 +64,10 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: ko-${{ matrix.kmi }}
-          path: loader/ko-hosted/hosted_guest.ko
-
-  machine:
-    needs: [module, guest, vmm]
-    runs-on: ubuntu-24.04
-    strategy:
-      max-parallel: 1
-      matrix:
-        kmi: [android14-6.1, android15-6.6]
-    env:
-      KMI: ${{ matrix.kmi }}
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          name: ko-${{ matrix.kmi }}
-      - uses: actions/download-artifact@v4
-        with:
-          name: guest-arm64-4k
-          path: guest
-      - uses: actions/download-artifact@v4
-        with:
-          name: hosted-vmm-arm64
-          path: userspace
-      - name: Assemble machine
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y device-tree-compiler libfdt1
-          (cd userspace && tar -xzf hosted-vmm-arm64.tar.gz hosted)
-          make -C loader/ko-hosted prepare GUEST_DIR="$PWD/guest"
-          pair=(hosted_guest.ko loader/ko-hosted/input --kmi "$KMI")
-          python3 scripts/bundle-ko.py "${pair[@]}" --output bundle
-          python3 scripts/bundle-ko.py "${pair[@]}" --vmm userspace/hosted --output machine
-          (cd bundle && sha256sum -c SHA256SUMS)
-          (cd machine && sha256sum -c SHA256SUMS)
-          python3 scripts/test-machine-package.py bundle machine userspace/hosted "$KMI"
-          mkdir release
-          tar -czf "release/hosted-machine-$KMI.tar.gz" machine
-          (cd release && sha256sum *.tar.gz > SHA256SUMS)
-      - uses: actions/upload-artifact@v4
-        with:
-          name: hosted-${{ matrix.kmi }}
-          path: bundle/
-          if-no-files-found: error
-      - uses: actions/upload-artifact@v4
-        with:
-          name: hosted-machine-${{ matrix.kmi }}
-          path: release/
-          if-no-files-found: error
+          path: loader/ko-hosted/henged_kvm.ko
 
   distribution:
-    needs: machine
-    if: needs.machine.result == 'success'
+    needs: [module, portable]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -173,43 +76,26 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
-          github-token: ${{ github.token }}
-          run-id: ${{ github.run_id }}
-          pattern: hosted-machine-*
+          pattern: ko-*
           path: packages
-      - name: Check downloaded packages across KMIs
-        shell: bash
+      - name: Assemble and verify the modules and KMI selector
         run: |
+          set -euo pipefail
+          mkdir assets
           for kmi in android14-6.1 android15-6.6; do
-            (
-              cd "packages/hosted-machine-$kmi"
-              sha256sum -c SHA256SUMS
-              tar -xzf "hosted-machine-$kmi.tar.gz"
-              cd machine
-              sha256sum -c SHA256SUMS
-              test "$(cat kernel)" = "$kmi"
-              test "$(stat -c %a .)" = 700
-              test "$(stat -c %a hosted)" = 700
-              readelf -p .modinfo hosted_guest.ko | grep -F "vermagic=${kmi#*-}."
-            )
+            python3 scripts/bundle-ko.py "packages/ko-$kmi/henged_kvm.ko" --kmi "$kmi" --output "$kmi"
+            (cd "$kmi" && sha256sum -c SHA256SUMS)
+            tar -czf "assets/henged-kvm-$kmi.tar.gz" "$kmi"
           done
-          a=packages/hosted-machine-android14-6.1/machine
-          b=packages/hosted-machine-android15-6.6/machine
-          cmp "$a/input" "$b/input"
-          cmp "$a/hosted" "$b/hosted"
-          python3 scripts/package-termux.py "$a/hosted" "$a/input" \
-            "$a/hosted_guest.ko" "$b/hosted_guest.ko" hosted.deb --version "1.${{ github.run_number }}.${{ github.run_attempt }}"
-          dpkg-deb -x hosted.deb unpacked
-          prefix=unpacked/data/data/com.termux/files/usr
-          bash -n "$prefix/bin/hosted"
-          sh -n "$prefix/lib/hosted/setup.sh"
-          cmp "$a/hosted" "$prefix/lib/hosted/hosted"
-          cmp "$a/input" "$prefix/lib/hosted/input"
-          sha256sum hosted.deb > hosted.deb.sha256
+          python3 scripts/package-termux.py android14-6.1/henged_kvm.ko android15-6.6/henged_kvm.ko \
+            assets/henged-kvm.deb --version "1.${{ github.run_number }}.${{ github.run_attempt }}"
+          python3 scripts/test-machine-package.py android14-6.1 android15-6.6 assets/henged-kvm.deb
+          (cd assets && sha256sum *.tar.gz henged-kvm.deb > SHA256SUMS)
       - uses: actions/upload-artifact@v4
         with:
-          name: hosted-termux
-          path: hosted.deb*
+          name: henged-kvm
+          if-no-files-found: error
+          path: assets/
 
   release:
     if: inputs.publish && startsWith(github.ref, 'refs/tags/v')
@@ -217,33 +103,23 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      actions: read
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
-          pattern: hosted-machine-*
-          path: packages
-      - uses: actions/download-artifact@v4
-        with:
-          name: hosted-termux
+          name: henged-kvm
           path: assets
-      - name: Publish both verified machine archives together
+      - name: Publish verified Henge modules
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          (cd assets && sha256sum -c hosted.deb.sha256)
-          for kmi in android14-6.1 android15-6.6; do
-            name="hosted-machine-$kmi"
-            dir="packages/$name"
-            (cd "$dir" && sha256sum -c SHA256SUMS)
-            cp "$dir/$name.tar.gz" assets/
-            cp "$dir/SHA256SUMS" "assets/$name.tar.gz.sha256"
-          done
-          gh release create "$TAG" --verify-tag --title "Hosted Linux $TAG" \
+          (cd assets && sha256sum -c SHA256SUMS)
+          gh release create "$TAG" --verify-tag --title "henged-kvm $TAG" \
             --notes-file "docs/releases/$TAG.md" \
             assets/*

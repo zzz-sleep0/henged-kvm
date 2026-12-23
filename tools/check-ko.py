@@ -88,6 +88,11 @@ class Module:
         names = self.contents(sh.link, SHT_STRTAB)
         imports = set()
         entries = {"init_module", "cleanup_module"}
+        entries.update({"hv_classify", "hv_gpr_fields", "hv_translate_emit", "hv_translate_place",
+                        "hv_translate_block", "hv_emit_a64", "hv_dispatch", "hv_sp_switch",
+                        "hv_take_exception", "hv_eret", "hv_wait_ready", "hosted_dbt_resume", "dbt_bus_reset",
+                        "dbt_bus_complete", "henge_map", "henge_set_slot", "henge_reg_ioctl",
+                        "henge_irqfd", "henge_ioeventfd", "henge_routes", "henge_msi", "dbt_its_msi"})
         layout = {}
         symbols = self.contents(index, SHT_SYMTAB)
         for offset, info, _, target, value, size in SYMBOL.iter_unpack(symbols):
@@ -97,7 +102,9 @@ class Module:
             if not target:
                 imports.add(name)
             elif name in {"switch_blob_start", "switch_blob_end", "switch_guest_call",
-                          "irq_stub_blob_start", "irq_stub_blob_end", "hosted_return_gate"}:
+                          "irq_stub_blob_start", "irq_stub_blob_end", "hosted_return_gate",
+                          "hv_enter_native", "hv_test_enter", "hv_test_publish", "hosted_dbt_ioctl", "hosted_dbt_run", "hosted_dbt_prepare",
+                          "dbt_firmware_mmio", "dbt_blk_mmio", "hosted_dbt_receive"}:
                 layout[name] = (target, value)
             elif name in entries and (info & 15) == STT_FUNC:
                 code = self.contents(target, SHT_PROGBITS)
@@ -107,16 +114,8 @@ class Module:
                     entries.remove(name)
         if entries:
             raise ValueError(f"missing module function(s) {', '.join(sorted(entries))}")
-        if len(layout) != 6:
-            raise ValueError("missing hosted switch or IRQ page symbols")
-        for prefix, entry, delta, limit in (
-                ("switch", "switch_guest_call", 0, 0x800),
-                ("irq_stub", "hosted_return_gate", 0x100, 0x1000)):
-            section, start = layout[prefix + "_blob_start"]
-            last, end = layout[prefix + "_blob_end"]
-            if (last != section or not delta < end - start <= limit or
-                    layout[entry] != (section, start + delta)):
-                raise ValueError(f"bad {prefix} code size or {entry} offset")
+        if layout:
+            raise ValueError("Henge module contains legacy switch, private ioctl or offline board symbols")
         return imports
 
 

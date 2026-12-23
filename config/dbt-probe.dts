@@ -1,0 +1,29 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/dts-v1/;
+
+/* A minimal early-boot fixture. No physical host peripherals or addresses. */
+/ {
+	compatible = "hosted,dbt-probe";
+	model = "Hosted A64 translation probe";
+	#address-cells = <2>;
+	#size-cells = <2>;
+
+	chosen {
+		bootargs = "nokaslr";
+	};
+
+	memory@40000000 {
+		device_type = "memory";
+		reg = <0 0x40000000 0 0x04000000>;
+	};
+
+	cpus {
+		#address-cells = <1>;
+		#size-cells = <0>;
+		cpu@0 {
+			device_type = "cpu";
+			compatible = "arm,arm-v8";
+			reg = <0>;
+		};
+	};
+};

@@ -1,0 +1,31 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/include/ "dbt-board.dts"
+
+/ {
+	aliases {
+		serial0 = "/pl011@9000000";
+	};
+
+	chosen {
+		/delete-property/ bootargs;
+	};
+
+	flash@0 {
+		compatible = "cfi-flash";
+		bank-width = <4>;
+		reg = <0 0 0 0x4000000>, <0 0x4000000 0 0x4000000>;
+	};
+
+	fw-cfg@9020000 {
+		compatible = "qemu,fw-cfg-mmio";
+		reg = <0 0x09020000 0 0x18>;
+	};
+
+	pl031@9010000 {
+		compatible = "arm,pl031", "arm,primecell";
+		reg = <0 0x09010000 0 0x1000>;
+		interrupts = <0 2 4>;
+		clocks = <&clk>;
+		clock-names = "apb_pclk";
+	};
+};

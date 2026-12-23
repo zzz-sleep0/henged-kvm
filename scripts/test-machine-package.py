@@ -1,43 +1,47 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Cross-check the two release layouts before publishing either artifact."""
+"""Validate per-KMI release archives and the two-module Termux package."""
 import argparse
 import hashlib
 from pathlib import Path
-import runpy
-import struct
-import sys
+import subprocess
+import tempfile
 
 
-def check(directory, expected):
-    actual = {p.relative_to(directory).as_posix() for p in directory.rglob('*') if p.is_file()}
-    if actual != set(expected) | {'SHA256SUMS'}:
-        sys.exit(f'Unexpected package contents in {directory}: {actual}')
-    digests = [f'{hashlib.sha256(data).hexdigest()}  {name}'
-               for name, data in expected.items()]
-    if sorted((directory / 'SHA256SUMS').read_text().splitlines()) != sorted(digests):
-        sys.exit(f'Manifest mismatch in {directory}')
-    for name, data in expected.items():
-        if (directory / name).read_bytes() != data:
-            sys.exit(f'Content mismatch for {directory / name}')
+from ko_artifact import ROOT, read_ko
+
+
+def files(directory):
+    if any(f.is_symlink() for f in directory.rglob('*')):
+        raise ValueError(f'unexpected symlink in {directory}')
+    return {str(p.relative_to(directory)): p.read_bytes() for p in directory.rglob('*') if p.is_file()}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('bundle', type=Path)
-    parser.add_argument('machine', type=Path)
-    parser.add_argument('vmm', type=Path)
-    parser.add_argument('target')
+    parser.add_argument('ko61', type=Path)
+    parser.add_argument('ko66', type=Path)
+    parser.add_argument('deb', type=Path)
     args = parser.parse_args()
-    shared = {'hosted_guest.ko': (args.bundle / 'hosted_guest.ko').read_bytes(),
-              'kernel': (args.target + '\n').encode('ascii')}
-    data = (args.bundle / 'hosted-linux-guest/input').read_bytes()
-    check(args.bundle, {**shared, 'hosted-linux-guest/input': data})
-    check(args.machine, {**shared, 'input': data, 'hosted': args.vmm.read_bytes()})
-    if (args.machine.stat().st_mode & 0o777 != 0o700 or
-            (args.machine / 'hosted').stat().st_mode & 0o777 != 0o700):
-        sys.exit('Expected private machine directory and executable VMM')
-    print(f'PASS {args.target} module, KMI, ordered firmware, VMM, permissions and manifests')
+    expected = {'bin/henged-kvm': (ROOT / 'termux/henged-kvm').read_bytes()}
+    for kmi, directory in [('android14-6.1', args.ko61), ('android15-6.6', args.ko66)]:
+        data = read_ko(directory / 'henged_kvm.ko', kmi)
+        contents = {'kernel': (kmi + '\n').encode(), 'henged_kvm.ko': data}
+        manifest = ''.join(f'{hashlib.sha256(contents[k]).hexdigest()}  {k}\n' for k in sorted(contents))
+        contents['SHA256SUMS'] = manifest.encode()
+        if files(directory) != contents:
+            raise ValueError(f'invalid {kmi} bundle or checksums')
+        expected[f'lib/henged-kvm/{kmi}.ko'] = data
+    with tempfile.TemporaryDirectory() as tmp:
+        subprocess.run(['dpkg-deb', '-x', args.deb, tmp], check=True)
+        prefix = 'data/data/com.termux/files/usr/'
+        if files(Path(tmp)) != {prefix + k: v for k, v in expected.items()}:
+            raise ValueError('package contents differ from the verified bundles')
+        command = Path(tmp) / prefix / 'bin/henged-kvm'
+        if command.stat().st_mode & 0o777 != 0o755:
+            raise ValueError('KMI selector is not executable')
+        subprocess.run(['bash', '-n', command], check=True)
+    print('PASS Henge module bundles, KMI labels, checksums and Termux package')
 
 
 if __name__ == '__main__':
