@@ -2,6 +2,16 @@
 
 [English](README.md) · 简体中文
 
+## vTEE v10 · 事件模型
+
+当前开发聚焦于 [vTEE 独立组件](tests/vtee/README.md)。它以显式事件驱动虚拟状态，覆盖时间、中断、控制台、设备权限、每组最多 8 个逻辑端点和异常组退役。模型独立编译，不依赖仓库原有执行器。v10 是模型版本号。
+
+运行 `make -C tests/vtee CC=clang check` 即可在用户态测试。QMP 联调另用无磁盘 QEMU TCG 实例。当前未验证原生客体执行或硬件强制隔离。
+
+[设计理念、架构演进与验证](docs/VTEE-ARCHITECTURE.zh-CN.md) · [Hosted Linux 42 份补丁审计](docs/VTEE-HOSTED-AUDIT.zh-CN.md)
+
+## 历史内核后端
+
 在没有可用 EL2/KVM 的 ARM64 Android 测试设备上，使用原版 QEMU、EDK2 和未打补丁的 AArch64 客体。内核模块 henged_kvm.ko 注册标准 /dev/kvm，提供一部分 ARM64 KVM 接口。QEMU 负责 RAM、固件、磁盘、网络和串口。Henge 预译入口，并在取指时继续翻译随后加载的代码。
 
 **只在测试设备上运行可信镜像。** 当前是软件执行器，QMP 显示 KVM enabled 只说明 QEMU 已使用模块接口。单 vCPU、4 KiB 页、部分 A64 和 FP/SIMD 指令，性能与硬件虚拟化差异很大。没有任意客体安全隔离保证。详见[隔离责任和验收](docs/KVM-STATE.zh-CN.md)。

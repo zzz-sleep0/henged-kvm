@@ -2,6 +2,16 @@
 
 English · [简体中文](README.zh-CN.md)
 
+## vTEE v10 · event model
+
+Current development focuses on [vTEE](tests/vtee/README.md), an independent C11 model of virtual machine events. It has no dependency on the kernel execution backend. It models time, interrupts, console input, device policy, up to eight logical CPU endpoints per group and recovery after inconsistent state. The tests compare selected behaviors against Hosted Linux v0.3.0.
+
+Run `make -C tests/vtee CC=clang check` for local tests without a VM. The separate QMP test uses a diskless QEMU TCG instance. Neither test demonstrates native guest execution or hardware-enforced isolation. vTEE is a project name and carries no TEE security certification.
+
+[Architecture and evidence (中文)](docs/VTEE-ARCHITECTURE.zh-CN.md) · [42-patch audit (中文)](docs/VTEE-HOSTED-AUDIT.zh-CN.md)
+
+## Historical kernel backend
+
 Run a stock AArch64 VM on an Android ARM64 test device without usable EL2. The `henged_kvm.ko` module registers `/dev/kvm` and provides a subset of the ARM64 KVM API. Stock QEMU owns guest RAM, firmware, serial ports, PCI, storage and networking. Henge translates reachable entry blocks and decodes later code on demand, including the OS that GRUB decompresses and programs loaded by Linux.
 
 **Use trusted images on a test device.** The vCPU is a software implementation. KVM enabled in QMP confirms the selected API. It does not establish hardware acceleration, arbitrary guest compatibility or isolation against malicious guests. This implementation supports one vCPU, a 4 KiB stage 1 granule and a subset of A64 and FP/SIMD. Booting a full OS can take many minutes.
