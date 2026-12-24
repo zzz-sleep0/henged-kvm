@@ -1,4 +1,4 @@
-# vTEE 内核服务加载测试准备
+# vTEE 内核服务加载与设备测试
 
 [整机设计](../../docs/VTEE-ARCHITECTURE.zh-CN.md) · [状态机](../../tests/vtee/) · [诊断接口](api.h)
 
@@ -37,9 +37,22 @@ make -C loader/vtee CC=clang KDIR="$KDIR" KMI=android14-6.1 preflight
 
 先检查 ioctl 返回值，再读模型 status 和 value。输出缓冲区复制失败时，操作可能已经提交。遇到 EFAULT 不要自动重放有副作用的请求。测试程序的两个模式共用断言，离线模式直接调用分派函数，设备模式经真实文件描述符调用 ioctl。
 
-## 下一轮加载验收
+## 2026-12-24 首次真机记录
 
-本轮止于加载前。仅在可恢复的授权测试设备上按设备正常的模块加载策略进行。若内核拒绝，保留原始错误及内核日志，核对构建树、签名和授权条件。
+测试源码为 [9aa7477](https://github.com/zzz-sleep0/henged-kvm/commit/9aa747726b8fa4a91e23bcce6d50be44aa6a7aa1) 的诊断模块和 smoke。测试前已校验本地包 SHA-256。设备运行 6.1.157-android14-11-o-g7cdd565ce1ed，模块构建版本为 6.1.166-dirty。已安装模块覆盖 15/15 项导入符号 CRC。SELinux 保持 Enforcing，内核正常接受了此未签名模块。结果仅适用于本次设备和构建。
+
+| 阶段 | 实测 |
+|---|---|
+| 加载 | henged_vtee 进入 Live，字符设备 /dev/henged-vtee 为 root:root 0600，本轮设备号 10:93 |
+| 设备测试 | smoke --device 输出 PASS kernel device ioctl，覆盖下方第 3 项所列事件 |
+| 回收 | 描述符关闭后 refcnt 为 0，正常卸载后模块与设备节点均消失 |
+| 日志 | 卸载后检查最近 150 行内核日志，未匹配 henged、BUG、WARNING、Oops 或 panic。内核 tainted 值前后均为 4612 |
+
+模块 SHA-256 为 05fc5384ab80d39779fce3f06a9c1f15db048213a761529bc099e3d8233f218c。仅完成一轮显式事件测试，未验证并发压力、KVM_RUN 或客体执行。
+
+## 复测流程
+
+仅在可恢复的授权测试设备上按设备正常的模块加载策略进行。若内核拒绝，保留原始错误及内核日志，核对构建树、签名和授权条件。
 
 1. 加载前保存模块散列、内核版本与预检输出。确认没有同名模块或节点。
 2. 加载后确认模块已注册、设备节点与访问权限正确。运行 `loader/vtee/smoke --device`。设备路径失败时程序会直接退出，不会回退到离线分派。

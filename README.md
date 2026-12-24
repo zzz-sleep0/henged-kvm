@@ -6,7 +6,7 @@ English · [简体中文开发指南](README.zh-CN.md)
 
 The long-term goal is to run stock QEMU, firmware and unmodified guests on ARM64 platforms without usable EL2. We want to describe virtual hardware through public interfaces and avoid dependencies on guest function addresses, private structure layouts or binary signatures.
 
-**The [ARM64 diagnostic module](loader/vtee/) now builds with the explicit-event core. It has not been loaded.** Complete event coverage, host control over a running guest, memory isolation and exception routing remain open questions. vTEE is the project name and v10 is the model version. The tests establish neither hardware-backed security nor native guest performance.
+**The [ARM64 diagnostic module](loader/vtee/) passed one load, device ioctl and unload cycle on Android 14 arm64.** Complete event coverage, host control over a running guest, memory isolation and exception routing remain open questions. vTEE is the project name and v10 is the model version. The tests establish neither hardware-backed security nor native guest performance.
 
 ## How the machine fits together
 
@@ -80,7 +80,7 @@ Each of four slots holds a group of 1–8 logical endpoints. The caller serializ
 
 Two follow-up areas deserve attention.
 
-- **Validate the kernel service.** The [load test guide](loader/vtee/README.md) covers build and preflight. Stale secondary input is rejected in offline dispatch. Device ioctl validation remains pending.
+- **Extend [device tests](loader/vtee/README.md).** Exercise concurrent callers, duplicated descriptors and slot exhaustion on the device.
 - **Extend behavioral comparisons.** Choose one gap in the [42-patch audit](docs/VTEE-HOSTED-AUDIT.zh-CN.md). Document the input, expected state, rejection conditions and a counterexample. Compare implementations only over shared semantics. Keep Linux-specific boot and scheduler details in compatibility notes.
 
 ## Before submitting
