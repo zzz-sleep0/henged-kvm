@@ -76,11 +76,7 @@ The four-slot instance manager and eight-endpoint group are separate test models
 
 ## Where to contribute next
 
-**Suggested first PR — define what happens to queued input across reset.** The `delayed_io()` test in [io.c](tests/vtee/io.c) already covers closing and reopening an instance. An ordinary reset preserves the handle generation. The caller still owns the external queue.
-
-1. Write a failing test that queues byte A, resets the same instance before reading A, then sends B.
-2. Specify the reset boundary and stale-input policy in the adapter. Preserve queued input across an ordinary pause and resume.
-3. Show that the new session receives only B, a second instance is unaffected and the dropped input has a recorded reason. This policy is proposed work.
+[The socket adapter](tests/vtee/io.c) now tracks the instance handle and reset count per queue. Host and guest resets invalidate old input. Pause and resume preserve it. Run `make -C tests/vtee CC=clang check-io` to verify stale input rejection and independent peer delivery.
 
 Two follow-up areas deserve attention.
 
