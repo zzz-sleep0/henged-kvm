@@ -3,7 +3,7 @@
 [架构与验证边界](../../docs/VTEE-ARCHITECTURE.zh-CN.md) · [参考补丁清单](../../docs/VTEE-HOSTED-AUDIT.zh-CN.md)
 
 在仓库根目录运行 `make -C tests/vtee CC=clang CFLAGS=-O2 check`。
-仅用于离线测试。这里的 vTEE 是项目代号，不提供可信执行环境或硬件隔离。
+本目录的测试离线运行，核心源文件同时编入[内核测试模块](../../loader/vtee/)。这里的 vTEE 是项目代号，不提供可信执行环境或硬件隔离。
 
 调用方创建实例并为每个实例串行调用。事件只携带编号和一个整数。
 实例指针来自可信调用方，不接受来自客体的地址。vt_report 返回快照。

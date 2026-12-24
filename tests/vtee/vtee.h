@@ -1,8 +1,24 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #ifndef VTEE_H
 #define VTEE_H
+#ifdef __KERNEL__
+#include <linux/limits.h>
+#ifndef UINT64_C
+#define UINT64_C(n) n##ULL
+#endif
+#ifndef UINT64_MAX
+#define UINT64_MAX U64_MAX
+#endif
+#ifndef UINT32_MAX
+#define UINT32_MAX U32_MAX
+#endif
+#ifndef INT64_MAX
+#define INT64_MAX S64_MAX
+#endif
+#else
 #include <stdbool.h>
 #include <stdint.h>
+#endif
 
 /* The trusted caller selects the instance. No guest-supplied target or address. */
 /* Caller-owned storage; only the core writes these fields. Zero is inactive. */

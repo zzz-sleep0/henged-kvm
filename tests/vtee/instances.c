@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "instances.h"
+#ifndef __KERNEL__
 #include <stddef.h>
+#endif
 
 bool vt_open(struct vt_instances *pool, uint64_t hz, int64_t boot_ns,
              uint32_t devices, struct vt_handle *out)

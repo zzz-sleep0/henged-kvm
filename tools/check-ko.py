@@ -80,7 +80,7 @@ class Module:
             raise ValueError(f"{name} section lacks SHF_ALLOC")
         return self.contents(index, SHT_PROGBITS)
 
-    def check_symbols(self):
+    def check_symbols(self, vtee=False):
         index = self.index(".symtab")
         sh = self.sections[index]
         if sh.entsize != SYMBOL.size or sh.size % SYMBOL.size:
@@ -88,17 +88,25 @@ class Module:
         names = self.contents(sh.link, SHT_STRTAB)
         imports = set()
         entries = {"init_module", "cleanup_module"}
-        entries.update({"hv_classify", "hv_gpr_fields", "hv_translate_emit", "hv_translate_place",
-                        "hv_translate_block", "hv_emit_a64", "hv_dispatch", "hv_sp_switch",
-                        "hv_take_exception", "hv_eret", "hv_wait_ready", "hosted_dbt_resume", "dbt_bus_reset",
-                        "dbt_bus_complete", "henge_map", "henge_set_slot", "henge_reg_ioctl",
-                        "henge_irqfd", "henge_ioeventfd", "henge_routes", "henge_msi", "dbt_its_msi"})
+        if vtee:
+            entries.update({"vt_service_dispatch", "vt_open_group", "vt_check_group",
+                            "vt_close", "vt_group_submit", "vt_group_lifecycle",
+                            "vt_group_revoke", "vt_group_quarantine", "vt_console_push",
+                            "vt_secondary", "vt_submit", "vt_ipi_send", "vt_tick"})
+        else:
+            entries.update({"hv_classify", "hv_gpr_fields", "hv_translate_emit", "hv_translate_place",
+                            "hv_translate_block", "hv_emit_a64", "hv_dispatch", "hv_sp_switch",
+                            "hv_take_exception", "hv_eret", "hv_wait_ready", "hosted_dbt_resume", "dbt_bus_reset",
+                            "dbt_bus_complete", "henge_map", "henge_set_slot", "henge_reg_ioctl",
+                            "henge_irqfd", "henge_ioeventfd", "henge_routes", "henge_msi", "dbt_its_msi"})
         layout = {}
         symbols = self.contents(index, SHT_SYMTAB)
         for offset, info, _, target, value, size in SYMBOL.iter_unpack(symbols):
             if info >> 4 != STB_GLOBAL:  # Exclude local and weak symbols.
                 continue
             name = string_at(names, offset)
+            if vtee and name.startswith(("hv_", "henge_", "dbt_", "hosted_")):
+                raise ValueError(f"unexpected legacy symbol in vTEE module: {name}")
             if not target:
                 imports.add(name)
             elif name in {"switch_blob_start", "switch_blob_end", "switch_guest_call",
@@ -215,11 +223,12 @@ def main():
     parser.add_argument("--kmi", choices=SUPPORTED_KMIS, help="validate a GKI release target")
     parser.add_argument("--gki", type=Path, action="append", default=[], metavar="ANDROID_DIR",
                         help="compare CRCs with abi_gki_aarch64.stg in ANDROID_DIR (repeatable)")
+    parser.add_argument("--vtee", action="store_true", help="check the standalone vTEE service")
     args = parser.parse_args()
     module = Module(args.module.read_bytes())
     if not module.section(".gnu.linkonce.this_module"):
         sys.exit("empty .gnu.linkonce.this_module section")
-    imports = module.check_symbols()
+    imports = module.check_symbols(args.vtee)
     config = set((args.kdir / ".config").read_text(encoding="utf-8").splitlines())
     expected = expected_vermagic(args.kdir, config)
     if args.kmi:
