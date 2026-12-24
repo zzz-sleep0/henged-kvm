@@ -1,46 +1,94 @@
-# henged-kvm
+# henged-kvm · vTEE v10
 
-English · [简体中文](README.zh-CN.md)
+English · [简体中文开发指南](README.zh-CN.md)
 
-## vTEE v10 · event model
+**Start in [tests/vtee/](tests/vtee/).** The complete C11 prototype lives there. Run a timer test and trace one event through the model before changing anything. You can do this without root, a kernel module, a guest image or QEMU.
 
-Current development focuses on [vTEE](tests/vtee/README.md), an independent C11 model of virtual machine events. It has no dependency on the kernel execution backend. It models time, interrupts, console input, device policy, up to eight logical CPU endpoints per group and recovery after inconsistent state. The tests compare selected behaviors against Hosted Linux v0.3.0.
+The long-term goal is to run stock QEMU, firmware and unmodified guests on ARM64 platforms without usable EL2. We want to describe virtual hardware through public interfaces and avoid dependencies on guest function addresses, private structure layouts or binary signatures.
 
-Run `make -C tests/vtee CC=clang check` for local tests without a VM. The separate QMP test uses a diskless QEMU TCG instance. Neither test demonstrates native guest execution or hardware-enforced isolation. vTEE is a project name and carries no TEE security certification.
+**Today vTEE is a userspace model of explicitly submitted events.** Complete event coverage, host control over a running guest, memory isolation and exception routing remain open questions. vTEE is the project name and v10 is the model version. The tests establish neither hardware-backed security nor native guest performance.
 
-[Architecture and evidence (中文)](docs/VTEE-ARCHITECTURE.zh-CN.md) · [42-patch audit (中文)](docs/VTEE-HOSTED-AUDIT.zh-CN.md)
+## Run your first test
 
-## Historical kernel backend
-
-Run a stock AArch64 VM on an Android ARM64 test device without usable EL2. The `henged_kvm.ko` module registers `/dev/kvm` and provides a subset of the ARM64 KVM API. Stock QEMU owns guest RAM, firmware, serial ports, PCI, storage and networking. Henge translates reachable entry blocks and decodes later code on demand, including the OS that GRUB decompresses and programs loaded by Linux.
-
-**Use trusted images on a test device.** The vCPU is a software implementation. KVM enabled in QMP confirms the selected API. It does not establish hardware acceleration, arbitrary guest compatibility or isolation against malicious guests. This implementation supports one vCPU, a 4 KiB stage 1 granule and a subset of A64 and FP/SIMD. Booting a full OS can take many minutes.
-
-## Boot a distribution
-
-Follow the [Alpine QCOW2 instructions](docs/ALPINE-QCOW2.md) for an ARM64 virtual machine from Linux Containers. They cover EDK2, GRUB, a writable overlay, a serial console and repeatable cold boots. No guest kernel build is needed.
-
-## Build and test
-
-Use a configured ARM64 kernel output tree with matching Module.symvers and LLVM tools. Select the host KMI independently from the guest. The release workflow pins the two DDK images for android14-6.1 and android15-6.6. The latter has offline build validation only on the current test setup.
+On Linux or Termux with pthreads, Clang and GNU Make, start at the repository root.
 
 ~~~sh
-make CC=clang check efi
-make check-unicorn
-make ko KDIR=/path/to/gki-output KMI=android14-6.1
-make -C loader/ko-hosted verify-prebuilt KDIR=/path/to/gki-output KMI=android14-6.1
+cd tests/vtee
+make CC=clang check-claim
+make CC=clang check
 ~~~
 
-The portable tests use Clang, LLVM, LLD, dtc and Python. Differential tests require Unicorn C headers and the library. The Termux package can be assembled with `make termux KO61=/path/61.ko KO66=/path/66.ko`. It contains both modules and a KMI selector, `henged-kvm ko-path`. The previous cooperative guest patches, private device ABI and bundled VMM have been retired. The device models under `tests/offline/` are test fixtures only.
+The first test checks 48 combinations of timer claim and completion. The second runs the local suite, including event ordering, local sockets, device permissions, concurrent senders and fault recovery. **Run the remaining commands from tests/vtee.**
 
-Live checks require a matching module already loaded, CAP_SYS_ADMIN and no preexisting KVM implementation. The module checks permissions internally even if Android ueventd gives the device a permissive mode. It checks the VM creator's address space on subsequent operations. Do not force module loading or replace another KVM device.
+## Follow an event through the architecture
 
-* `make check-kvm` exercises VM and vCPU file descriptors, register access, memory slots, interrupt routing, eventfds, ITS and cancellation.
-* `make check-qemu IMAGE=/path/Image BIOS=/path/edk2` boots a small PID 1 fixture directly and through a disposable EFI disk. Use `EFI_DTB=1` for a GKI guest without ACPI.
-* `make check-lxc QCOW2=/path/disk.qcow2 BIOS=/path/edk2 LOGS=/path/new-state ROUNDS=2` boots a preinstalled Alpine VM, requests ACPI shutdown at the login prompt and checks the overlay. This runs no credentials through the test.
+Suppose a timer expires again while the consumer is still handling the first expiration. A single flag for both pending and active events could lose the second notification when the first completes.
 
-## Execution boundary
+~~~text
+Owner selects an instance or logical endpoint
+          │
+          ├─ vt_submit()        explicit request
+          ├─ vt_tick()          advance logical time
+          └─ vt_console_push()  incoming byte
+                       │
+                       ▼
+             Private state in vtee.c
+                       │
+          ┌────────────┴─────────────┐
+          ▼                          ▼
+   vtee_reply for this call     vt_report() snapshot
+~~~
 
-Each block contains up to 16 data operations. No executable host mapping is made from guest bytes. Fetch checks permissions and revalidates the shared snapshot before following a cached edge. Software page walks resolve to an IPA and then a QEMU memory slot. Host pins are temporary. The vCPU maintains separate architectural state for the guest, including control registers, exceptions, timers and interrupt state. Unimplemented operations exit to QEMU with diagnostics. The module provides no live migration interface or long-term MMU notifier protocol.
+1. In [claim.c](tests/vtee/claim.c), `due()` sets the comparator and advances time until the event is pending.
+2. In [vtee.c](tests/vtee/vtee.c), `VT_CLAIM_TIMER` marks that event active.
+3. After rearming and a second expiration, `timer_active` and `timer_pending` can both be true.
+4. `VT_COMPLETE_TIMER` retires the first claim. The second event remains deliverable. The test also checks that a different instance cannot complete the claim.
 
-[Isolation checklist in Chinese](docs/KVM-STATE.zh-CN.md) · [Henge attribution](loader/ko-hosted/henge/UPSTREAM) · [License](COPYING)
+The caller supplies events, chooses their destination, advances the clock and serializes access. The core checks permissions, updates private state and returns a result. It has no polling thread or instruction translator. Connecting this model to a standard KVM interface and a guest execution environment remains future work.
+
+## Find the code for your change
+
+| Task | Read first | Focused check |
+|---|---|---|
+| Request arguments, results and permissions | [vtee.h](tests/vtee/vtee.h), `required()` and `vt_submit()` in [vtee.c](tests/vtee/vtee.c) | `make CC=clang check-profiles` |
+| Timers and wait deadlines | [clock.c](tests/vtee/clock.c), [wait.c](tests/vtee/wait.c) | `make CC=clang check-clock check-wait` |
+| Input arriving after instance teardown | [io.c](tests/vtee/io.c), [instances.c](tests/vtee/instances.c) | `make CC=clang check-io` |
+| Logical CPUs, IPIs and group resets | [smp.c](tests/vtee/smp.c), [smp-test.c](tests/vtee/smp-test.c) | `make CC=clang check-smp` |
+| Diagnosing and retiring inconsistent groups | [health.c](tests/vtee/health.c), [smp.h](tests/vtee/smp.h) | `make CC=clang check-health` |
+| When an event must affect computation | Correct and deliberately late paths in [flow.c](tests/vtee/flow.c) | `make CC=clang check-flow` |
+
+The four-slot instance manager and eight-endpoint group are separate test models. Group access is serialized under an external lock. These limits do not describe a machine running four guests with eight physical cores each.
+
+## Where to contribute next
+
+**Suggested first PR — define what happens to queued input across reset.** The `delayed_io()` test in [io.c](tests/vtee/io.c) already covers closing and reopening an instance. An ordinary reset preserves the handle generation. The caller still owns the external queue.
+
+1. Write a failing test that queues byte A, resets the same instance before reading A, then sends B.
+2. Specify the reset boundary and stale-input policy in the adapter. Preserve queued input across an ordinary pause and resume.
+3. Show that the new session receives only B, a second instance is unaffected and the dropped input has a recorded reason. This policy is proposed work.
+
+Two follow-up areas deserve attention.
+
+- **Align instance and endpoint lifecycles.** Define which endpoints a reset, shutdown, revocation or slot reuse affects. Test a secondary-initiated reset with a pending IPI and a separate healthy instance.
+- **Extend behavioral comparisons.** Choose one gap in the [42-patch audit](docs/VTEE-HOSTED-AUDIT.zh-CN.md). Document the input, expected state, rejection conditions and a counterexample. Compare implementations only over shared semantics. Keep Linux-specific boot and scheduler details in compatibility notes.
+
+## Before submitting
+
+~~~sh
+make CC=clang check
+make prepare-release
+make CC=clang check-release
+python3 report.py --skip-qmp
+~~~
+
+The reference suite uses Python 3, Git and sha256sum. The preparation step checks the local cache and Git history first, then downloads missing files from a pinned Hosted Linux v0.3.0 commit and verifies their hashes. Reporting also uses llvm-nm and llvm-size. Skipping QMP yields a `partial` report.
+
+For the full report, supply an AArch64 QEMU binary and EFI firmware.
+
+~~~sh
+QEMU=/path/to/qemu-system-aarch64 BIOS=/path/to/code.fd python3 report.py
+~~~
+
+Read `.build/report/acceptance.md` or `.build/report/acceptance.json`. The QMP test observes pause, resume, reset and shutdown on a diskless TCG instance. Include the checks you ran, omissions and differences from the reference behavior in your PR.
+
+[Architecture and evidence (中文)](docs/VTEE-ARCHITECTURE.zh-CN.md) · [API and model history (中文)](tests/vtee/README.md) · [Historical backend guide](https://github.com/zzz-sleep0/henged-kvm/blob/8df27091b9e61faa243d6ba4725bb096ddf346a0/README.md) · [License](COPYING)

@@ -1,42 +1,94 @@
-# henged-kvm
+# henged-kvm · vTEE v10
 
 [English](README.md) · 简体中文
 
-## vTEE v10 · 事件模型
+**接手开发从 [tests/vtee/](tests/vtee/) 开始。** 这里是新架构的完整 C11 原型。先跑一次定时器测试，再沿着一次事件读代码，就能开始贡献。无需 root、内核模块、客体镜像或 QEMU。
 
-当前开发聚焦于 [vTEE 独立组件](tests/vtee/README.md)。它以显式事件驱动虚拟状态，覆盖时间、中断、控制台、设备权限、每组最多 8 个逻辑端点和异常组退役。模型独立编译，不依赖仓库原有执行器。v10 是模型版本号。
+项目的长期目标是在没有可用 EL2 的 ARM64 平台上，让原版 QEMU、固件和未经修改的客体系统协同运行。我们希望通过标准接口定义虚拟硬件行为，避免依赖某个 Linux 版本的函数地址、私有结构偏移或二进制特征码。
 
-运行 `make -C tests/vtee CC=clang check` 即可在用户态测试。QMP 联调另用无磁盘 QEMU TCG 实例。当前未验证原生客体执行或硬件强制隔离。
+**当前交付的是用户态事件模型。** 它能处理调用方明确提交的事件。真实客体如何产生完整的事件流、宿主如何保持控制、内存和异常如何隔离，都还没有验证。vTEE 是项目代号，v10 是模型版本。不能据此认定已经具备硬件 TEE、同 EL1 安全隔离或原生执行性能。
 
-[设计理念、架构演进与验证](docs/VTEE-ARCHITECTURE.zh-CN.md) · [Hosted Linux 42 份补丁审计](docs/VTEE-HOSTED-AUDIT.zh-CN.md)
+## 第一次运行
 
-## 历史内核后端
+在支持 pthread 的 Linux 或 Termux 环境准备 Clang 和 GNU Make，从仓库根目录执行：
 
-在没有可用 EL2/KVM 的 ARM64 Android 测试设备上，使用原版 QEMU、EDK2 和未打补丁的 AArch64 客体。内核模块 henged_kvm.ko 注册标准 /dev/kvm，提供一部分 ARM64 KVM 接口。QEMU 负责 RAM、固件、磁盘、网络和串口。Henge 预译入口，并在取指时继续翻译随后加载的代码。
+~~~sh
+cd tests/vtee
+make CC=clang check-claim
+make CC=clang check
+~~~
 
-**只在测试设备上运行可信镜像。** 当前是软件执行器，QMP 显示 KVM enabled 只说明 QEMU 已使用模块接口。单 vCPU、4 KiB 页、部分 A64 和 FP/SIMD 指令，性能与硬件虚拟化差异很大。没有任意客体安全隔离保证。详见[隔离责任和验收](docs/KVM-STATE.zh-CN.md)。
+第一条测试应通过 48 组定时器领取与完成用例。第二条运行本地回归，覆盖事件顺序、真实本地套接字、设备权限、多端点通信和故障恢复。**后续命令都在 tests/vtee 目录执行。**
 
-[移植进度与真机验收](docs/PORT-STATUS.zh-CN.md)
+## 一次事件怎样走完新架构
 
-## 构建和验证
+以定时器为例。客体正在处理第一次到期事件时，第二次到期了。此时如果用一个布尔值同时表示“有事件”和“正在处理”，第一次处理结束时就可能把第二次通知清掉。
 
-需要配置好的 ARM64 GKI 构建目录，含匹配的 Module.symvers 和 LLVM 工具链。按宿主 KMI 选择 android14-6.1 或 android15-6.6，客体内核版本独立。发布工作流中的两个 DDK 已按 digest 固定。不要强制加载不匹配的模块。
+~~~text
+调用方选择目标实例或逻辑端点
+          │
+          ├─ vt_submit()       发出请求
+          ├─ vt_tick()         推进逻辑时间
+          └─ vt_console_push() 输入字节
+                       │
+                       ▼
+              实例私有状态 vtee.c
+                       │
+          ┌────────────┴────────────┐
+          ▼                         ▼
+   vtee_reply 本次结果       vt_report() 状态快照
+~~~
 
-```sh
-make CC=clang check efi
-make check-unicorn
-make ko KDIR=/path/to/gki-output KMI=android14-6.1
-make -C loader/ko-hosted verify-prebuilt KDIR=/path/to/gki-output KMI=android14-6.1
-```
+1. [claim.c](tests/vtee/claim.c) 的 `due()` 设置比较值并推进时间，产生待处理事件。
+2. [vtee.c](tests/vtee/vtee.c) 的 `VT_CLAIM_TIMER` 领取当前事件，记录正在处理的状态。
+3. 再次设定并到期后，`timer_active` 和 `timer_pending` 可以同时成立。
+4. `VT_COMPLETE_TIMER` 只结束上一次领取。第二次通知仍可投递。测试还会检查另一个实例不能完成这次领取。
 
-普通环境下的 make check 不访问设备。make check-unicorn 需要 Unicorn C 开发库。构建双 KMI 安装包可用 make termux KO61=/path/61.ko KO66=/path/66.ko。包中只有两个模块和 henged-kvm ko-path 选择器。旧版本的合作式客体、私有设备接口、自研 VMM 和管理命令已移除。tests/offline 下的设备模型仅用于测试。
+这个例子说明了架构分工。调用方负责事件来源、目标选择、时间推进和串行化。核心负责判断操作是否允许、更新私有状态和返回结果。核心没有后台轮询线程，也不依赖指令翻译器。标准 KVM 接口与实际执行环境的连接仍是后续工作。
 
-## 从 Alpine ARM64 系统盘启动
+## 按任务找代码
 
-[LXC 镜像说明](docs/ALPINE-QCOW2.md)包含原始盘下载、独立写入层、固件变量、交互串口和回归命令。QEMU 需要支持 KVM，另需 qemu-img、Python、curl 和 EDK2 的两份 64 MiB 固件。不要覆盖已有 /dev/kvm。模块要求 CAP_SYS_ADMIN 和创建 VM 的同一进程地址空间。设备上实际节点权限可能由 Android ueventd 设置。
+| 想改什么 | 从哪里读起 | 最小验证命令 |
+|---|---|---|
+| 事件参数、返回值与设备权限 | [vtee.h](tests/vtee/vtee.h)、[vtee.c](tests/vtee/vtee.c) 的 `required()` 和 `vt_submit()` | `make CC=clang check-profiles` |
+| 定时器和等待期限 | [clock.c](tests/vtee/clock.c)、[wait.c](tests/vtee/wait.c) | `make CC=clang check-clock check-wait` |
+| 外部输入、实例销毁后迟到的数据 | [io.c](tests/vtee/io.c)、[instances.c](tests/vtee/instances.c) | `make CC=clang check-io` |
+| 逻辑 vCPU、IPI 和整组复位 | [smp.c](tests/vtee/smp.c)、[smp-test.c](tests/vtee/smp-test.c) | `make CC=clang check-smp` |
+| 故障诊断与异常组退役 | [health.c](tests/vtee/health.c)、[smp.h](tests/vtee/smp.h) | `make CC=clang check-health` |
+| 计算何时需要看见事件 | [flow.c](tests/vtee/flow.c) 的正确路径与故意延迟的对照 | `make CC=clang check-flow` |
 
-## 其他测试
+四槽实例管理器和八端点组是两套独立测试模型。当前没有实现“四台虚拟机各跑八个物理核心”。组内调用由外部锁串行化。
 
-加载匹配模块后，make check-kvm 验证标准 KVM UAPI。make check-qemu IMAGE=/path/Image BIOS=/path/edk2 可通过直接加载和 EFI 测试盘分别运行测试 PID 1。若 Android GKI 关闭了 ACPI，额外设置 EFI_DTB=1。完整发行版检查使用 make check-lxc，见上述说明。
+## 接下来做什么
 
-[Henge 来源和本地修改](loader/ko-hosted/henge/UPSTREAM) · [许可证](COPYING)
+**建议第一个 PR 处理复位前排队、复位后才到达的输入。** 当前 [io.c](tests/vtee/io.c) 的 `delayed_io()` 已验证关闭并重开实例的情况。普通复位会保留句柄代次，外部队列如何处理仍由调用方决定。
+
+1. 先写一条失败用例。把字节 A 排入外部队列，在读取前复位同一实例，复位完成后再发送 B。
+2. 在适配器中明确复位边界和旧输入的处理约定。保留正常暂停与恢复期间已经排队的输入。
+3. 验收时证明新会话只收到 B、另一个实例完全不受影响，并记录旧输入被丢弃的原因。这个设计提议尚未实现。
+
+后续优先处理两项工作：
+
+- **统一实例与端点的生命周期。** 先写清复位、关机、撤销和槽位复用分别影响哪些端点。测试至少覆盖从核发起复位、待处理 IPI 和另一个健康实例。
+- **补充跨实现的语义证据。** 从 [42 份补丁审计](docs/VTEE-HOSTED-AUDIT.zh-CN.md) 选择一项未覆盖行为，写出输入、预期状态、拒绝条件与反例。只有行为范围一致时才做差分对照。Linux 专用启动和调度细节保留为兼容性记录。
+
+## 提交前验证
+
+~~~sh
+make CC=clang check
+make prepare-release
+make CC=clang check-release
+python3 report.py --skip-qmp
+~~~
+
+`prepare-release` 准备 Hosted Linux v0.3.0 的参考文件，优先使用本地缓存和 Git 历史，缺失时从固定提交下载并校验散列。差分测试需要 Python 3、Git 和 sha256sum。报告还需要 llvm-nm 和 llvm-size。跳过 QMP 时整体结果为 `partial`。
+
+如有 AArch64 QEMU 和 EFI 固件，运行完整报告：
+
+~~~sh
+QEMU=/path/to/qemu-system-aarch64 BIOS=/path/to/code.fd python3 report.py
+~~~
+
+结果写入 `.build/report/acceptance.md` 和 `.build/report/acceptance.json`。QMP 测试使用无磁盘的 TCG 实例，验证暂停、恢复、复位和退出通知。提交时说明实际运行了哪些测试、跳过了哪些，以及行为与参考实现有哪些差异。
+
+[架构设计与验证边界](docs/VTEE-ARCHITECTURE.zh-CN.md) · [接口说明与版本记录](tests/vtee/README.md) · [历史后端文档](https://github.com/zzz-sleep0/henged-kvm/blob/8df27091b9e61faa243d6ba4725bb096ddf346a0/README.zh-CN.md) · [许可证](COPYING)
