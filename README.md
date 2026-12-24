@@ -72,7 +72,7 @@ The caller supplies events, chooses their destination, advances the clock and se
 | Diagnosing and retiring inconsistent groups | [smp.c](tests/vtee/smp.c) / [health.c](tests/vtee/health.c), [smp.h](tests/vtee/smp.h) | `make CC=clang check-health` |
 | When an event must affect computation | Correct and deliberately late paths in [flow.c](tests/vtee/flow.c) | `make CC=clang check-flow` |
 
-The four-slot instance manager and eight-endpoint group are separate test models. Group access is serialized under an external lock. These limits do not describe a machine running four guests with eight physical cores each.
+Each of four slots holds a group of 1–8 logical endpoints. The caller serializes pool access. Run `make -C tests/vtee CC=clang check-groups` for [cross-instance and capacity tests](tests/vtee/groups.c). These tests use no physical vCPU execution.
 
 ## Where to contribute next
 
@@ -80,7 +80,7 @@ The four-slot instance manager and eight-endpoint group are separate test models
 
 Two follow-up areas deserve attention.
 
-- **Align instance and endpoint lifecycles.** Define which endpoints a reset, shutdown, revocation or slot reuse affects. Test a secondary-initiated reset with a pending IPI and a separate healthy instance.
+- **Route delayed input to secondary endpoints.** Bind input to the group handle, group reset count and endpoint. Verify that a restarted secondary cannot receive pre-reset data.
 - **Extend behavioral comparisons.** Choose one gap in the [42-patch audit](docs/VTEE-HOSTED-AUDIT.zh-CN.md). Document the input, expected state, rejection conditions and a counterexample. Compare implementations only over shared semantics. Keep Linux-specific boot and scheduler details in compatibility notes.
 
 ## Before submitting

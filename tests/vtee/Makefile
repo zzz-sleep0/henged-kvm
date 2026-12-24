@@ -25,7 +25,7 @@ check-flow:
 check: check-io
 check-io:
 	@set -eu; bin=$$(mktemp ./vtee-io.XXXXXX); trap 'rm -f "$$bin"' EXIT; \
-	$(CC) $(CFLAGS) -std=c11 -Wall -Wextra -Werror -UNDEBUG -pthread vtee.c instances.c io.c -o "$$bin"; \
+	$(CC) $(CFLAGS) -std=c11 -Wall -Wextra -Werror -UNDEBUG -pthread vtee.c smp.c instances.c io.c -o "$$bin"; \
 	"$$bin"
 .PHONY: check-qmp
 check-qmp:
@@ -61,7 +61,7 @@ check-release: check-smp-release
 	@set -eu; (cd .build && sha256sum -c ../hosted-0.3.sha256 >/dev/null); \
 	bin=$$(mktemp ./vtee-ref.XXXXXX); trap 'rm -f "$$bin"' EXIT; \
 	for suite in wait claim clock profiles; do \
-		$(CC) $(CFLAGS) -std=c11 -Wall -Wextra -Werror -UNDEBUG -DHOSTED_REFERENCE -I.build vtee.c instances.c "$$suite.c" -o "$$bin"; \
+		$(CC) $(CFLAGS) -std=c11 -Wall -Wextra -Werror -UNDEBUG -DHOSTED_REFERENCE -I.build vtee.c smp.c instances.c "$$suite.c" -o "$$bin"; \
 		"$$bin"; \
 	done
 
@@ -80,7 +80,7 @@ check-clock:
 check: check-profiles
 check-profiles:
 	@set -eu; bin=$$(mktemp ./vtee-profiles.XXXXXX); trap 'rm -f "$$bin"' EXIT; \
-	$(CC) $(CFLAGS) -std=c11 -Wall -Wextra -Werror -UNDEBUG vtee.c instances.c profiles.c -o "$$bin"; \
+	$(CC) $(CFLAGS) -std=c11 -Wall -Wextra -Werror -UNDEBUG vtee.c smp.c instances.c profiles.c -o "$$bin"; \
 	"$$bin"
 
 .PHONY: check-smp check-smp-release
@@ -102,3 +102,10 @@ check-health:
 .PHONY: report
 report:
 	python3 report.py
+
+.PHONY: check-groups
+check: check-groups
+check-groups:
+	@set -eu; bin=$$(mktemp ./vtee-groups.XXXXXX); trap 'rm -f "$$bin"' EXIT; \
+	$(CC) $(CFLAGS) -std=c11 -Wall -Wextra -Werror -UNDEBUG vtee.c smp.c instances.c groups.c -o "$$bin"; \
+	"$$bin"

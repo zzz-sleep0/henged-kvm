@@ -72,7 +72,7 @@ make CC=clang check
 | 故障诊断与异常组退役 | [smp.c](tests/vtee/smp.c) / [health.c](tests/vtee/health.c)、[smp.h](tests/vtee/smp.h) | `make CC=clang check-health` |
 | 计算何时需要看见事件 | [flow.c](tests/vtee/flow.c) 的正确路径与故意延迟的对照 | `make CC=clang check-flow` |
 
-四槽实例管理器和八端点组是两套独立测试模型。当前没有实现“四台虚拟机各跑八个物理核心”。组内调用由外部锁串行化。
+四槽管理器每槽容纳一个组，每组 1 至 8 个逻辑端点。调用方串行访问整个池。[双实例与容量测试](tests/vtee/groups.c) 用 `make -C tests/vtee CC=clang check-groups` 运行，不涉及物理核心。
 
 ## 接下来做什么
 
@@ -80,7 +80,7 @@ make CC=clang check
 
 后续优先处理两项工作：
 
-- **统一实例与端点的生命周期。** 先写清复位、关机、撤销和槽位复用分别影响哪些端点。测试至少覆盖从核发起复位、待处理 IPI 和另一个健康实例。
+- **多端点外部输入。** 为延迟输入绑定组句柄、整组复位次数和目标端点，验证从核重新上线时不会接收复位前的输入。
 - **补充跨实现的语义证据。** 从 [42 份补丁审计](docs/VTEE-HOSTED-AUDIT.zh-CN.md) 选择一项未覆盖行为，写出输入、预期状态、拒绝条件与反例。只有行为范围一致时才做差分对照。Linux 专用启动和调度细节保留为兼容性记录。
 
 ## 提交前验证

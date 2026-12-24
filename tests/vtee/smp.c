@@ -58,9 +58,15 @@ struct vt_health vt_group_quarantine(struct vt_group *g)
 
 bool vt_group_init(struct vt_group *g, unsigned count, uint32_t profile, uint64_t hz)
 {
+    return vt_group_init_clock(g, count, profile, hz, 0);
+}
+
+bool vt_group_init_clock(struct vt_group *g, unsigned count, uint32_t profile,
+                         uint64_t hz, int64_t boot_ns)
+{
     if (!count || count > VT_MAX_CPUS || (count > 1 && !(profile & VT_BIT(VT_IRQ))))
         return false;
-    if (!vt_init_profile(&g->cpu[0], hz, 0, profile))
+    if (!vt_init_profile(&g->cpu[0], hz, boot_ns, profile))
         return false;
     for (unsigned i = 1; i < VT_MAX_CPUS; i++)
         vt_clear(&g->cpu[i]);

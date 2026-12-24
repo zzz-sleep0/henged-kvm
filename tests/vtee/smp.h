@@ -22,6 +22,8 @@ struct vt_health {
 struct vt_health vt_group_audit(const struct vt_group *g);
 /* Explicit owner operation. Invalid groups are retired, never resumed. */
 struct vt_health vt_group_quarantine(struct vt_group *g);
+bool vt_group_init_clock(struct vt_group *g, unsigned count, uint32_t profile,
+                         uint64_t hz, int64_t boot_ns);
 bool vt_group_init(struct vt_group *g, unsigned count, uint32_t profile, uint64_t hz);
 enum vtee_status vt_secondary(struct vt_group *g, unsigned caller, unsigned target);
 enum vtee_status vt_ipi_send(struct vt_group *g, unsigned target, unsigned number);
