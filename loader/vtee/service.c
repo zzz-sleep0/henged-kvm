@@ -6,6 +6,13 @@
 #endif
 #include "service.h"
 
+/* The diagnostic machine profile belongs to the service, independent of transport. */
+int vt_service_open(struct vt_instances *pool, struct vt_handle *out)
+{
+    return vt_open_group(pool, VT_MAX_CPUS, 1000000000, 0, VT_SUPPORTED, out)
+           ? 0 : -ENOSPC;
+}
+
 int vt_service_dispatch(struct vt_instances *pool, struct vt_handle h, struct hvtest_msg *m)
 {
     struct vt_health health;

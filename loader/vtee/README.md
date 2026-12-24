@@ -26,9 +26,9 @@ make -C loader/vtee CC=clang KDIR="$KDIR" KMI=android14-6.1 preflight
 
 ## 模块如何持有状态
 
-- [module.c](module.c) 每次独立 open 创建一个组，最后一个文件引用释放时关闭。dup 共享同一组。四槽用尽返回 ENOSPC。每组八个逻辑端点，初始仅端点 0 在线，时钟为显式推进的 1 GHz 模型。
+- [module.c](module.c) 每次独立 open 创建一个组，最后一个文件引用释放时关闭。dup 共享同一组。四槽用尽返回 ENOSPC。模块只提供文件绑定、存储、同步与用户内存复制。
 - 文件私有数据保存宿主选定的句柄。一个互斥锁串行化分配、组审计、事件交付和释放。用户内存复制在锁外完成。没有后台线程。
-- [service.c](service.c) 在每次交付前检查组状态。异常组退役时返回 EIO，旧句柄随后返回 ENODEV。组复位次数取自端点 0。除 HV_INFO 外，调用方都要提供事件产生时的 epoch，过期返回 ESTALE。不要给老输入补填最新 epoch。
+- [service.c](service.c) 通过 `vt_service_open` 统一定义诊断机器的端点数、时钟和设备集合。每组八个逻辑端点，初始仅端点 0 在线，时钟为显式推进的 1 GHz 模型。离线与设备入口共用该配置。服务在每次交付前检查组状态。异常组退役时返回 EIO，旧句柄随后返回 ENODEV。组复位次数取自端点 0。除 HV_INFO 外，调用方都要提供事件产生时的 epoch，过期返回 ESTALE。不要给老输入补填最新 epoch。
 - [Kbuild](Kbuild) 通过三个独立编译单元复用 tests/vtee 中的核心、拓扑和实例源码。测试 main、套接字和 QMP 适配器不会链接进模块。
 
 ## 诊断请求与结果
@@ -49,6 +49,10 @@ make -C loader/vtee CC=clang KDIR="$KDIR" KMI=android14-6.1 preflight
 | 日志 | 卸载后检查最近 150 行内核日志，未匹配 henged、BUG、WARNING、Oops 或 panic。内核 tainted 值前后均为 4612 |
 
 模块 SHA-256 为 05fc5384ab80d39779fce3f06a9c1f15db048213a761529bc099e3d8233f218c。仅完成一轮显式事件测试，未验证并发压力、KVM_RUN 或客体执行。
+
+## 服务配置统一后的复测
+
+模块 SHA-256 为 a927112a95701c9ff15615d0105757404d7b946ef75dd1050db01ab2712c874a。离线分派与真机 ioctl 均通过，两个独立实例的启动端点和从端点均读回 1 GHz。关闭后引用计数为 0，卸载后模块和节点均消失。
 
 ## 复测流程
 

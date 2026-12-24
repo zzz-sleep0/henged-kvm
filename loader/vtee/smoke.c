@@ -56,10 +56,12 @@ int main(int argc, char **argv)
             CHECK(ioctl(device[i], HV_IOCTL, NULL) == -1 && errno == EFAULT);
             CHECK(ioctl(device[i], _IO('V', 0x52), 0) == -1 && errno == ENOTTY);
         } else {
-            CHECK(vt_open_group(&pool, VT_MAX_CPUS, 1000000000, 0, VT_SUPPORTED, &handle[i]));
+            CHECK(vt_service_open(&pool, &handle[i]) == 0);
         }
         CHECK(expect(i, HV_INFO, 0, 0, 0, 0, VT_OK) == 1);
+        CHECK(expect(i, HV_REQUEST, 0, VT_READ_HZ, 0, 0, VT_OK) == 1000000000);
         expect(i, HV_START, 1, 0, 0, 0, VT_OK);
+        CHECK(expect(i, HV_REQUEST, 1, VT_READ_HZ, 0, 0, VT_OK) == 1000000000);
     }
     expect(0, HV_START, VT_MAX_CPUS, 0, 0, 0, -EINVAL);
     expect(0, HV_INPUT, 1, 0, 256, 0, -EINVAL);

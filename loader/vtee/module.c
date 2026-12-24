@@ -13,16 +13,16 @@ static struct vt_instances pool;
 static int service_open(struct inode *inode, struct file *file)
 {
     struct vt_handle *h = kzalloc(sizeof(*h), GFP_KERNEL);
-    bool opened;
+    int ret;
 
     if (!h)
         return -ENOMEM;
     mutex_lock(&pool_lock);
-    opened = vt_open_group(&pool, VT_MAX_CPUS, 1000000000, 0, VT_SUPPORTED, h);
+    ret = vt_service_open(&pool, h);
     mutex_unlock(&pool_lock);
-    if (!opened) {
+    if (ret) {
         kfree(h);
-        return -ENOSPC;
+        return ret;
     }
     file->private_data = h;
     return 0;
