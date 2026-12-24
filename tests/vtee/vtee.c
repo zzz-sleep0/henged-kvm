@@ -100,7 +100,7 @@ bool vt_device_line(struct vtee *vm, bool high)
 struct vtee_report vt_report(const struct vtee *vm)
 {
     bool pending = vm->running && vm->enabled && vm->ticks >= vm->compare;
-    bool device = vm->running && vm->device_line;
+    bool device = vm->running && (vm->device_line || vm->cpu_lines);
     bool console = vm->running && vm->rx_kick;
     bool future = vm->running && !vm->paused && vm->enabled && !pending;
     return (struct vtee_report){

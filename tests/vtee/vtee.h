@@ -39,7 +39,7 @@ struct vtee {
     uint64_t tls, ticks, compare, resets;
     bool enabled, masked, running, device_line, paused, event_latch;
     bool timer_active;
-    uint8_t ipis;
+    uint8_t ipis, cpu_lines;
     uint32_t hz;
     uint64_t boot_ns;
     uint8_t rx[VT_RX_SIZE], head, count;

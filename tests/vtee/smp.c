@@ -28,7 +28,7 @@ struct vt_health vt_group_audit(const struct vt_group *g)
                  (!(c->devices & VT_BIT(VT_TIME)) || !(c->devices & VT_BIT(VT_IRQ)))))
                 f |= VT_BAD_PROFILE;
         } else if (c->paused || c->enabled || c->timer_active || c->ipis ||
-                   c->device_line || c->count || c->rx_kick || c->event_latch) {
+                   c->device_line || c->cpu_lines || c->count || c->rx_kick || c->event_latch) {
             f |= VT_BAD_LIFECYCLE;
         }
         if (c->count > VT_RX_SIZE || c->head >= VT_RX_SIZE ||
@@ -36,7 +36,8 @@ struct vt_health vt_group_audit(const struct vt_group *g)
             f |= VT_BAD_QUEUE;
         if ((c->timer_active || c->enabled) && !(c->devices & VT_BIT(VT_TIMER)))
             f |= VT_BAD_TIMER;
-        if ((c->ipis || c->device_line || c->rx_kick) && !(c->devices & VT_BIT(VT_IRQ)))
+        if (c->cpu_lines > 3 || ((c->ipis || c->device_line || c->cpu_lines || c->rx_kick) &&
+                                !(c->devices & VT_BIT(VT_IRQ))))
             f |= VT_BAD_IRQ;
         if (f)
             h.affected |= VT_BIT(i);

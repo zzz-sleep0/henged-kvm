@@ -6,3 +6,6 @@
 Module.symvers
 modules.order
 /smoke
+/control
+/kvm-smoke
+/ram-test

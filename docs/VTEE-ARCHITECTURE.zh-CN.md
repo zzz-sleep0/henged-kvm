@@ -47,7 +47,7 @@ Hosted Linux Guest 曾把请求端写进 Linux 补丁，把响应端放在宿主
 
 ## 已编译的内核服务
 
-[独立测试模块](../loader/vtee/README.md) 把下列对象编入 henged_vtee.ko。每次打开测试节点都绑定独立组，文件私有句柄选择实例。内核模块持有锁，vTEE 只处理显式事件。离线测试和 ioctl 共用 [分派函数](../loader/vtee/service.c)。[首次真机测试](../loader/vtee/README.md) 已通过加载、设备 ioctl 和卸载。
+[独立测试模块](../loader/vtee/README.md) 把下列对象编入 henged_vtee.ko。每次打开测试节点都绑定独立组，文件私有句柄选择实例。内核模块持有锁，vTEE 处理显式事件和探测模式下的单次等待请求。离线测试和 ioctl 共用 [分派函数](../loader/vtee/service.c)。[首次真机测试](../loader/vtee/README.md) 已通过加载、设备 ioctl 和卸载。
 
 ## v10 的真实对象关系
 
@@ -156,3 +156,17 @@ QEMU=/path/to/qemu-system-aarch64 BIOS=/path/to/code.fd python3 report.py
 [补丁审计](VTEE-HOSTED-AUDIT.zh-CN.md)覆盖 42 个文件的职责。差分测试只覆盖等待、定时器、事件领取及 IPI 的公共行为。8 个逻辑端点不代表 8 个真实 vCPU。QMP 通知能证明生命周期变化，无法证明操作发生前已获得处理器控制权。
 
 下一阶段分别验证事件来源、不可响应时的停止行为、内存与异常归属及系统级兼容性。在这些问题得到独立验证前，不能据此宣布同 EL1 原生执行安全、完整 KVM 兼容或接近硬件虚拟化性能。
+
+## KVM 能力声明由谁决定
+
+vTEE 定义虚拟机配置。KVM 适配层把已验证的服务行为和已实现的接口映射到 KVM_CHECK_EXTENSION。未知项默认返回 0。需要数值的扩展按对应接口返回上限或位图。服务内部的 VT_CPU_CAPS、设备集合和 KVM 扩展编号各有含义，不能直接互转。
+
+| 层次 | 示例 | 声明依据 |
+|---|---|---|
+| 服务模型 | 8 个逻辑端点、虚拟 IRQ、显式时钟 | 由 vTEE 配置和事件测试决定 |
+| KVM 用户态接口 | KVM_CAP_MAX_VCPUS、KVM_CAP_IRQFD | 还需验证 vCPU 文件创建与运行、eventfd 注册与撤销等对应行为 |
+| 客体可见硬件 | CPU ID、虚拟中断控制器、定时器 | 与选定机器、设备描述和实际执行语义保持一致 |
+
+本地 QEMU 源码快照的 kvm_required_capabilities 要求 KVM_CAP_USER_MEMORY、KVM_CAP_DESTROY_MEMORY_REGION_WORKS、KVM_CAP_JOIN_MEMORY_REGIONS_WORKS、KVM_CAP_INTERNAL_ERROR_DATA、KVM_CAP_IOEVENTFD、KVM_CAP_IOEVENTFD_ANY_LENGTH。ARM 的 kvm_arch_required_capabilities 还要求 KVM_CAP_DEVICE_CTRL。缺项会中止该快照的 KVM 初始化。该清单只覆盖两张必选表，后续机器和 CPU 初始化还有额外要求。换版本时重新核对 accel/kvm/kvm-all.c 与 target/arm/kvm.c。
+
+接入时先固定 QEMU 版本和机器配置。每个扩展记录查询作用域、返回值、依赖的服务行为、对应 ioctl 和正反例测试。创建 VM 时保存选定的能力配置，区分系统可提供的上限和单台 VM 实际启用的功能。诊断节点使用私有事件协议。独立的 [KVM 入口](../loader/vtee/kvm.c) 支持 VM 级能力查询、内存槽和 eventfd 路由。创建 VM 时调用 vt_service_open，创建 vCPU 时根据服务的端点数量分配文件描述符和共享运行页。设备测试的事件由用户态显式提交。[真机测试](../loader/vtee/README.md) 覆盖从已登记内存读取一个 A64 字、处理 WFI 和生成带指令字节的退出数据。尚无通用执行路径。能力声明只能约束接口契约，无法使同 EL1 执行自动产生陷入。

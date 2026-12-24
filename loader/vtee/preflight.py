@@ -1,11 +1,19 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
 """Compare a diagnostic module with local Android module metadata, without loading."""
+import argparse
 import gzip
+import hashlib
 from pathlib import Path
 import os
 import runpy
 
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('--kdir', type=Path, help='also verify Module.symvers and GKI CRCs')
+parser.add_argument('--gki', type=Path, help='directory with the arm64 STG snapshot')
+args = parser.parse_args()
+if args.gki and not args.kdir:
+    parser.error('--gki requires --kdir')
 here = Path(__file__).resolve().parent
 tools = runpy.run_path(str(here.parents[1] / 'tools/check-ko.py'))
 Module = tools['Module']
@@ -16,6 +24,19 @@ required = candidate.check_symbols(vtee=True) | {'module_layout'}
 expected = dict(records(candidate, False))
 if not required <= expected.keys():
     raise SystemExit('Incomplete module version table')
+
+
+exports = {}
+if args.kdir:
+    symvers = args.kdir / 'Module.symvers'
+    tools['check_versions'](candidate, False, required, symvers)
+    tools['check_gki'](args.gki or args.kdir / 'source/android', required, expected)
+    for row in symvers.read_text().splitlines():
+        fields = row.split()
+        if len(fields) >= 4 and fields[1] in required:
+            exports[fields[1]] = fields[3]
+    print('Verified Module.symvers and GKI CRCs:', len(required))
+print('module SHA256:', hashlib.sha256(raw).hexdigest())
 
 
 def magic(module):
@@ -47,7 +68,7 @@ signed = raw.endswith(b'~Module signature appended~\n')
 print('signature trailer:', signed, 'signature protection:', 'CONFIG_MODULE_SIG_PROTECT=y' in config)
 if 'CONFIG_MODULE_SIG_FORCE=y' in config and not signed:
     raise SystemExit('Host requires signed modules')
-seen = set()
+seen = {}
 checked = skipped = 0
 for root in (Path('/system_dlkm/lib/modules') / release, Path('/vendor/lib/modules')):
     for path in root.rglob('*.ko'):
@@ -65,9 +86,15 @@ for root in (Path('/system_dlkm/lib/modules') / release, Path('/vendor/lib/modul
         for symbol in required.intersection(versions):
             if versions[symbol] != expected[symbol]:
                 raise SystemExit(f'CRC mismatch for {symbol} in {path}')
-            seen.add(symbol)
+            seen[symbol] = seen.get(symbol, 0) + 1
+if args.kdir:
+    print('symbol CRC export local_reference_count')
+    for symbol in sorted(required):
+        print(symbol, f'{expected[symbol]:#010x}', exports.get(symbol, 'unknown'),
+              seen.get(symbol, 0))
 print(f'{len(seen)}/{len(required)} CRCs corroborated by installed modules, '
       f'{checked} checked, {skipped} skipped')
-if required - seen:
-    raise SystemExit('No local reference for: ' + ', '.join(sorted(required - seen)))
+missing = required.difference(seen)
+if missing:
+    raise SystemExit('INCOMPLETE local reference coverage: ' + ', '.join(sorted(missing)))
 print('PASS metadata comparison only. Kernel acceptance and device access remain untested.')

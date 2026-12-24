@@ -1,5 +1,13 @@
 # 纯 EL1 下的 KVM 隔离责任
 
+## vTEE 探测路径
+
+当前实现见 [loader/vtee](../loader/vtee/README.md)。Android 14 的 6.1 和 Android 15 的 6.6 在 arm64/kvm/handle_exit.c 的 kvm_handle_wfx 中处理 WFI 陷入，硬件提供异常路由、世界切换与 Stage 2 地址约束。历史 Hosted 0019、0040 和 [等待语义](VTEE-SOURCES.zh-CN.md) 说明本地事件、IPI 与等待之间的关系。旧 translate.c 的 WFI 对应退出，dispatch.c 的等待依赖原执行器。
+
+本次 vTEE 只在显式 KVM_RUN 时检查单个 4 字节输入。复位态 PC 按 GPA 解释，必须位于创建进程登记的内存槽中。地址缺失返回 EFAULT。服务在组锁内核验端点和代次，空闲 WFI 报告 HLT，PC 加 4。已有待处理事件返回 EAGAIN，其他指令报告 EMULATION 并保留 PC。没有原生跳转、代码发布、物理中断变更或自动陷入。测试见 [kvm-smoke.c](../loader/vtee/kvm-smoke.c)，[QMP 探测](../loader/vtee/probe.py) 全程保持暂停。通用客体执行、强制停止与地址隔离仍待解决。
+
+## 历史执行器
+
 Henge 通过标准 KVM 文件描述符接收原版 QEMU 的机器配置。客体 EL1 和 EL0 都是软件 vCPU 中的状态。原版 Linux、EFI 可执行文件、内核模块和用户进程共用同一条译码路径。引擎不把客体字节跳转成宿主 EL1 指令。未经实现的操作使本次运行退出，禁止回退到裸执行。
 
 每项修改先按[显式陷入、隐式隔离和等效操作](HENGE-EL1.zh-CN.md)推导，再用本页的验收项检查实现。

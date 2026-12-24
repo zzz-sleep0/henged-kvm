@@ -14,13 +14,23 @@ verify: modules
 	python3 ../../tools/check-ko.py --vtee henged_vtee.ko "$(KDIR)" --kmi "$(KMI)" --gki "$(GKI)"
 smoke: smoke.c api.h service.h service.c ../../tests/vtee/*.h ../../tests/vtee/vtee.c ../../tests/vtee/smp.c ../../tests/vtee/instances.c
 	$(CC) -std=gnu11 -Wall -Wextra -Werror -O2 -I../../tests/vtee smoke.c service.c state.c topology.c pool.c -o $@
-test: smoke
+test: smoke ram-test
 	./smoke
+	./ram-test
 clean:
 	+$(BUILD) clean
-	$(RM) smoke
+	$(RM) smoke control kvm-smoke ram-test
 
 .PHONY: preflight
-preflight: verify test
-	python3 preflight.py
-	sha256sum henged_vtee.ko smoke
+preflight: verify test kvm-smoke
+	sha256sum henged_vtee.ko smoke kvm-smoke
+	python3 preflight.py --kdir "$(KDIR)" --gki "$(GKI)"
+
+control: control.c api.h ../../tests/vtee/vtee.h
+	$(CC) -std=gnu11 -Wall -Wextra -Werror -O2 -I../../tests/vtee control.c -o $@
+
+kvm-smoke: kvm-smoke.c api.h ../../tests/vtee/vtee.h
+	$(CC) -std=gnu11 -Wall -Wextra -Werror -O2 -I../../tests/vtee $< -o $@
+
+ram-test: ram.c ram.h ram-test.c
+	$(CC) -std=gnu11 -Wall -Wextra -Werror -O2 ram.c ram-test.c -o $@

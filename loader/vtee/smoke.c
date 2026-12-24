@@ -7,6 +7,7 @@
 #include <sys/ioctl.h>
 #include <unistd.h>
 #include "service.h"
+#include "instances.h"
 
 _Static_assert(sizeof(struct hvtest_msg) == 32, "unexpected ioctl layout");
 static struct vt_instances pool;
@@ -18,7 +19,7 @@ static int device[2] = {-1, -1};
 static int transfer(int id, struct hvtest_msg *m)
 {
     if (device[id] < 0)
-        return vt_service_dispatch(&pool, handle[id], m);
+        return vt_service_dispatch(&pool, &handle[id], m);
     return ioctl(device[id], HV_IOCTL, m) < 0 ? -errno : 0;
 }
 
@@ -37,6 +38,24 @@ static uint64_t expect(int id, unsigned op, unsigned cpu, unsigned event,
         CHECK(m.epoch == epoch + (status == VT_OK && (op == HV_RESET ||
               (op == HV_REQUEST && event == VT_RESET))));
     return m.value;
+}
+
+static void check_session_lifetime(void)
+{
+    int original = device[0];
+    int alias = dup(original);
+    CHECK(alias >= 0);
+    expect(0, HV_REQUEST, 0, VT_WRITE_TLS, 42, 0, VT_OK);
+    CHECK(!close(original));
+    device[0] = alias;
+    CHECK(expect(0, HV_REQUEST, 0, VT_READ_TLS, 0, 0, VT_OK) == 42);
+    CHECK(!expect(1, HV_REQUEST, 0, VT_READ_TLS, 0, 0, VT_OK));
+    CHECK(!close(alias));
+    device[0] = open("/dev/henged-vtee", O_RDWR | O_CLOEXEC);
+    CHECK(device[0] >= 0);
+    CHECK(!expect(0, HV_REQUEST, 0, VT_READ_TLS, 0, 0, VT_OK));
+    expect(0, HV_START, 1, 0, 0, 0, VT_OK);
+    puts("PASS dup shares state, independent open and reopen start clean");
 }
 
 int main(int argc, char **argv)
@@ -63,6 +82,10 @@ int main(int argc, char **argv)
         expect(i, HV_START, 1, 0, 0, 0, VT_OK);
         CHECK(expect(i, HV_REQUEST, 1, VT_READ_HZ, 0, 0, VT_OK) == 1000000000);
     }
+    CHECK(vt_service_pool_size() == sizeof(pool));
+    CHECK(vt_service_session_size() == sizeof(handle[0]));
+    if (argc == 2)
+        check_session_lifetime();
     expect(0, HV_START, VT_MAX_CPUS, 0, 0, 0, -EINVAL);
     expect(0, HV_INPUT, 1, 0, 256, 0, -EINVAL);
     expect(0, HV_IPI, 1, 0, UINT64_MAX, 0, -EINVAL);
@@ -93,7 +116,7 @@ int main(int argc, char **argv)
         if (argc == 2)
             CHECK(!close(device[i]));
         else
-            CHECK(vt_close(&pool, handle[i]));
+            vt_service_close(&pool, &handle[i]);
     }
     if (argc == 1) {
         struct vt_handle next;

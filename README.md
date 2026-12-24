@@ -6,7 +6,9 @@ English · [简体中文开发指南](README.zh-CN.md)
 
 The long-term goal is to run stock QEMU, firmware and unmodified guests on ARM64 platforms without usable EL2. We want to describe virtual hardware through public interfaces and avoid dependencies on guest function addresses, private structure layouts or binary signatures.
 
-**The [ARM64 diagnostic module](loader/vtee/) passed one load, device ioctl and unload cycle on Android 14 arm64.** Complete event coverage, host control over a running guest, memory isolation and exception routing remain open questions. vTEE is the project name and v10 is the model version. The tests establish neither hardware-backed security nor native guest performance.
+**Stock QEMU 11.1.4 passed KVM discovery on Android 14 arm64.** The [probe](loader/vtee/probe.py) confirmed both `enabled=true` and `present=true` for paused `none` and `virt` machines with a userspace interrupt controller. See the [module test guide](loader/vtee/README.md).
+
+**Boot status**　The KVM-only Alpine qcow2 run reached QMP but returned EFAULT at PC=0 on resume. The earlier login prompt used TCG. Complete event coverage, host control over a running guest, memory isolation and exception routing remain open questions. vTEE is the project name and v10 is the model version. The tests establish neither hardware-backed security nor native guest performance.
 
 ## How the machine fits together
 
@@ -16,12 +18,12 @@ The design explores running both kernels at EL1 for trusted workloads. Ordinary 
 
 | Proposed component | Responsibility | What runs in v10 |
 |---|---|---|
-| Stock QEMU | Configure the machine, RAM, firmware images and devices through the appropriate machine and KVM interfaces | A separate test observes QMP lifecycle events |
-| Host module | Own /dev/kvm, VM and vCPU lifetimes, memory slots, scheduling and event routing | Diagnostic /dev/henged-vtee service built, no KVM_RUN integration |
+| Stock QEMU | Configure the machine, RAM, firmware images and devices through the appropriate machine and KVM interfaces | KVM discovery verified through QMP while paused |
+| Host module | Own /dev/kvm, VM and vCPU lifetimes, memory slots, scheduling and event routing | [Optional KVM probe](loader/vtee/kvm.c) supports descriptors, RAM-backed requests, eventfd notifications and shared run pages. KVM_RUN handles a single diagnostic WFI or an error exit |
 | Embedded vTEE | Interpret requests against advertised capabilities and maintain guest-local hardware state | C11 state transitions for explicit events |
 | Stock EDK2 and guest OS | Use the same virtual hardware from boot onward without a guest agent | Synchronous event capture remains open |
 
-The working path is **test caller → selected instance or endpoint → vTEE → reply and snapshot**. The timer example below tests state semantics. Event acquisition and execution resumption need separate validation.
+The offline path is **test caller → selected instance or endpoint → vTEE → reply and snapshot**. The timer example below tests state semantics. Event acquisition and execution resumption need separate validation.
 
 ## Run your first test
 
