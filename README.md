@@ -8,6 +8,21 @@ The long-term goal is to run stock QEMU, firmware and unmodified guests on ARM64
 
 **Today vTEE is a userspace model of explicitly submitted events.** Complete event coverage, host control over a running guest, memory isolation and exception routing remain open questions. vTEE is the project name and v10 is the model version. The tests establish neither hardware-backed security nor native guest performance.
 
+## How the machine fits together
+
+[Architecture and event sequences (中文)](docs/VTEE-ARCHITECTURE.zh-CN.md) · [Primary sources and code map (中文)](docs/VTEE-SOURCES.zh-CN.md) · [Hosted patch audit (中文)](docs/VTEE-HOSTED-AUDIT.zh-CN.md)
+
+The design explores running both kernels at EL1 for trusted workloads. Ordinary computation would run directly on the CPU. Operations affecting shared hardware would produce guest-local effects. For example, masking guest interrupts should defer guest notification while the host keeps handling input. Performance and same-level control remain unproven.
+
+| Proposed component | Responsibility | What runs in v10 |
+|---|---|---|
+| Stock QEMU | Configure the machine, RAM, firmware images and devices through the appropriate machine and KVM interfaces | A separate test observes QMP lifecycle events |
+| Host module | Own /dev/kvm, VM and vCPU lifetimes, memory slots, scheduling and event routing | Userspace instance tests only, no KVM_RUN integration |
+| Embedded vTEE | Interpret requests against advertised capabilities and maintain guest-local hardware state | C11 state transitions for explicit events |
+| Stock EDK2 and guest OS | Use the same virtual hardware from boot onward without a guest agent | Synchronous event capture remains open |
+
+The working path is **test caller → selected instance or endpoint → vTEE → reply and snapshot**. The timer example below tests state semantics. Event acquisition and execution resumption need separate validation.
+
 ## Run your first test
 
 On Linux or Termux with pthreads, Clang and GNU Make, start at the repository root.
@@ -54,7 +69,7 @@ The caller supplies events, chooses their destination, advances the clock and se
 | Timers and wait deadlines | [clock.c](tests/vtee/clock.c), [wait.c](tests/vtee/wait.c) | `make CC=clang check-clock check-wait` |
 | Input arriving after instance teardown | [io.c](tests/vtee/io.c), [instances.c](tests/vtee/instances.c) | `make CC=clang check-io` |
 | Logical CPUs, IPIs and group resets | [smp.c](tests/vtee/smp.c), [smp-test.c](tests/vtee/smp-test.c) | `make CC=clang check-smp` |
-| Diagnosing and retiring inconsistent groups | [health.c](tests/vtee/health.c), [smp.h](tests/vtee/smp.h) | `make CC=clang check-health` |
+| Diagnosing and retiring inconsistent groups | [smp.c](tests/vtee/smp.c) / [health.c](tests/vtee/health.c), [smp.h](tests/vtee/smp.h) | `make CC=clang check-health` |
 | When an event must affect computation | Correct and deliberately late paths in [flow.c](tests/vtee/flow.c) | `make CC=clang check-flow` |
 
 The four-slot instance manager and eight-endpoint group are separate test models. Group access is serialized under an external lock. These limits do not describe a machine running four guests with eight physical cores each.

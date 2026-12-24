@@ -8,6 +8,21 @@
 
 **当前交付的是用户态事件模型。** 它能处理调用方明确提交的事件。真实客体如何产生完整的事件流、宿主如何保持控制、内存和异常如何隔离，都还没有验证。vTEE 是项目代号，v10 是模型版本。不能据此认定已经具备硬件 TEE、同 EL1 安全隔离或原生执行性能。
 
+## 整机怎么分工
+
+[架构设计与事件时序](docs/VTEE-ARCHITECTURE.zh-CN.md) · [原始资料与源码对照](docs/VTEE-SOURCES.zh-CN.md) · [42 份补丁审计](docs/VTEE-HOSTED-AUDIT.zh-CN.md)
+
+设想让宿主内核和客体内核都在 EL1，普通计算直接交给 CPU。需要改变虚拟硬件状态时，只让客体看到属于它的效果。例如，客体关中断之后，宿主仍能处理设备输入，vTEE 保留客体的待处理通知，等客体解除屏蔽再呈现。这个弱隔离方案面向可信客体实验，性能和控制能力都需要实测。
+
+| 目标组件 | 负责什么 | v10 进度 |
+|---|---|---|
+| 原版 QEMU | 配置机器、分配 RAM、提供固件镜像和设备模型，通过 KVM UAPI 管理 VM | 独立测试能读取 QMP 生命周期通知 |
+| 宿主内核模块 | 提供 /dev/kvm，管理 VM、vCPU、内存槽和调度，把事件交给正确实例 | 用户态模拟实例选择与生命周期，尚未接通 KVM_RUN |
+| 模块内的 vTEE | 解释请求，按能力更新客体私有的虚拟硬件状态，返回结果和就绪原因 | 已实现显式事件的 C11 状态机 |
+| 原版 EDK2 与客体 OS | 从启动开始使用同一套虚拟硬件，无需安装客体代理 | 尚未验证如何完整取得同步操作 |
+
+目前能跑通的链路是 **测试调用方 → 指定实例或端点 → vTEE → 返回值与状态快照**。接手时先区分事件来源、状态语义和执行恢复这三个问题。下面的定时器测试覆盖其中的状态语义。
+
 ## 第一次运行
 
 在支持 pthread 的 Linux 或 Termux 环境准备 Clang 和 GNU Make，从仓库根目录执行：
@@ -54,7 +69,7 @@ make CC=clang check
 | 定时器和等待期限 | [clock.c](tests/vtee/clock.c)、[wait.c](tests/vtee/wait.c) | `make CC=clang check-clock check-wait` |
 | 外部输入、实例销毁后迟到的数据 | [io.c](tests/vtee/io.c)、[instances.c](tests/vtee/instances.c) | `make CC=clang check-io` |
 | 逻辑 vCPU、IPI 和整组复位 | [smp.c](tests/vtee/smp.c)、[smp-test.c](tests/vtee/smp-test.c) | `make CC=clang check-smp` |
-| 故障诊断与异常组退役 | [health.c](tests/vtee/health.c)、[smp.h](tests/vtee/smp.h) | `make CC=clang check-health` |
+| 故障诊断与异常组退役 | [smp.c](tests/vtee/smp.c) / [health.c](tests/vtee/health.c)、[smp.h](tests/vtee/smp.h) | `make CC=clang check-health` |
 | 计算何时需要看见事件 | [flow.c](tests/vtee/flow.c) 的正确路径与故意延迟的对照 | `make CC=clang check-flow` |
 
 四槽实例管理器和八端点组是两套独立测试模型。当前没有实现“四台虚拟机各跑八个物理核心”。组内调用由外部锁串行化。
