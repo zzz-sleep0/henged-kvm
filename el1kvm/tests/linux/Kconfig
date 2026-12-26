@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: GPL-2.0
+
+# MMU_NOTIFIER has no prompt. Enable it for this out-of-tree consumer
+# without selecting in-kernel KVM or an unrelated device driver.
+config SH_TEST_KVM_MODULE
+	bool "Build MMU notification support for the external test module"
+	depends on MMU && MODULES
+	select MMU_NOTIFIER

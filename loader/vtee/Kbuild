@@ -1,4 +1,0 @@
-# SPDX-License-Identifier: GPL-2.0-only
-obj-m := henged_vtee.o
-henged_vtee-y := module.o kvm.o regs.o ram.o notify.o service.o state.o topology.o pool.o
-ccflags-y += -I$(src)/../../tests/vtee

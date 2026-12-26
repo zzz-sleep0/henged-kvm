@@ -1,5 +1,0 @@
-# SPDX-License-Identifier: GPL-2.0-only
-# The only entry is the Henge dispatcher. There is no EL1 switch or hostcall ABI.
-obj-m := henged_kvm.o
-include $(src)/engine.mk
-henged_kvm-y := dbt-device.o kvm-api.o kvm-memory.o kvm-events.o kvm-regs.o $(ENGINE_SOURCES:.c=.o)

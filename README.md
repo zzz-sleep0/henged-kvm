@@ -1,107 +1,70 @@
-# henged-kvm · vTEE v10
+# henged-kvm · Sparse-Henge
 
-English · [简体中文开发指南](README.zh-CN.md)
+**如果 Android 和虚拟机里的 Linux 都运行在物理 EL1，客体执行一条写页表寄存器的指令时，谁来接管？**
 
-**Start in [tests/vtee/](tests/vtee/).** The complete C11 prototype lives there. Run a timer test and trace one event through the model before changing anything. You can do this without root, a kernel module, a guest image or QEMU.
+Sparse-Henge 是面向 ARM64 的实验性同级虚拟化引擎。原版 QEMU 通过 `/dev/kvm` 创建虚拟机，加载 EDK2 和磁盘，模拟设备。内核模块 `el1kvm.ko` 实现部分 KVM UAPI，让固件和客体内核在物理 EL1 执行，客体应用在 EL0 执行。整个过程无需占用 EL2。
 
-The long-term goal is to run stock QEMU, firmware and unmodified guests on ARM64 platforms without usable EL2. We want to describe virtual hardware through public interfaces and avoid dependencies on guest function addresses, private structure layouts or binary signatures.
+[架构与同级虚拟化原理](ARCHITECTURE.zh-CN.md) · [与 ARM64 KVM 的差距](KVM-GAPS.zh-CN.md) · [源码与测试](el1kvm/) · [早期原型与参考后端](RESEARCH.zh-CN.md)
 
-**Stock QEMU 11.1.4 passed KVM discovery on Android 14 arm64.** The [probe](loader/vtee/probe.py) confirmed both `enabled=true` and `present=true` for paused `none` and `virt` machines with a userspace interrupt controller. See the [module test guide](loader/vtee/README.md).
+> **仅供可信客体实验。** 宿主和客体共享特权级，隔离依赖指令识别、影子页表和异常接管。当前实现尚未建立与硬件 EL2 等同的隔离保证。内核模块出错可能使宿主崩溃。请使用可恢复的测试设备。
 
-**Boot status**　The KVM-only Alpine qcow2 run reached QMP but returned EFAULT at PC=0 on resume. The earlier login prompt used TCG. Complete event coverage, host control over a running guest, memory isolation and exception routing remain open questions. vTEE is the project name and v10 is the model version. The tests establish neither hardware-backed security nor native guest performance.
+## 一页代码，两个视图
 
-## How the machine fits together
+客体内核既能执行一页代码，也能把同一页当作数据读取。若直接改写原页，客体校验代码时就会读到虚拟化引擎留下的改动。
 
-[Architecture and event sequences (中文)](docs/VTEE-ARCHITECTURE.zh-CN.md) · [Primary sources and code map (中文)](docs/VTEE-SOURCES.zh-CN.md) · [Hosted patch audit (中文)](docs/VTEE-HOSTED-AUDIT.zh-CN.md)
+Sparse-Henge 用**幽灵内存**保留客体可见的原始字节，按需建立执行副本。普通指令沿用原始编码，需要接管的操作在副本中改写。CPU 取指、客体读取自身代码、修改后重新执行，分别经过不同的路径。
 
-The design explores running both kernels at EL1 for trusted workloads. Ordinary computation would run directly on the CPU. Operations affecting shared hardware would produce guest-local effects. For example, masking guest interrupts should defer guest notification while the host keeps handling input. Performance and same-level control remain unproven.
+```text
+原版 QEMU   virt / GICv2 / VirtIO / EDK2 / qcow2
+    │
+    └── /dev/kvm → KVM_RUN → vCPU
+                               ├── 影子页表与幽灵内存
+                               ├── EL1 执行窗口与私有异常向量
+                               └── 异常注入、定时器与设备退出
+```
 
-| Proposed component | Responsibility | What runs in v10 |
-|---|---|---|
-| Stock QEMU | Configure the machine, RAM, firmware images and devices through the appropriate machine and KVM interfaces | KVM discovery verified through QMP while paused |
-| Host module | Own /dev/kvm, VM and vCPU lifetimes, memory slots, scheduling and event routing | [Optional KVM probe](loader/vtee/kvm.c) supports descriptors, RAM-backed requests, eventfd notifications and shared run pages. KVM_RUN handles a single diagnostic WFI or an error exit |
-| Embedded vTEE | Interpret requests against advertised capabilities and maintain guest-local hardware state | C11 state transitions for explicit events |
-| Stock EDK2 and guest OS | Use the same virtual hardware from boot onward without a guest agent | Synchronous event capture remains open |
+一次 `KVM_RUN` 可以从 [run.c](el1kvm/run.c) 读起。映射和执行副本由 [shadow.c](el1kvm/shadow.c) 管理，[entry.S](el1kvm/entry.S) 切换上下文，[el1.c](el1kvm/el1.c) 处理退出，[traps.c](el1kvm/traps.c) 维护虚拟系统寄存器语义。
 
-The offline path is **test caller → selected instance or endpoint → vTEE → reply and snapshot**. The timer example below tests state semantics. Event acquisition and execution resumption need separate validation.
+## 真机上走到了哪一步
 
-## Run your first test
+以下记录来自 Android 14、Linux 6.1 ARM64 手机和原版 QEMU 11.1.4。各行使用不同的负载，vCPU 数量表示相应测试的配置。
 
-On Linux or Termux with pthreads, Clang and GNU Make, start at the repository root.
+| 负载 | 观测结果 |
+| --- | --- |
+| [Debian ARM64，单核](docs/2026-12-26-distro/README.zh-CN.md) | 从 EDK2 和 qcow2 启动，验证用户空间、持久化与关机路径。 |
+| [Linux 与 BusyBox，双核](docs/2026-12-26-smp/README.zh-CN.md) | 两颗物理核上的客体执行窗口出现重叠，Linux 启动两个 CPU 并运行 PID 1。 |
+| [四核与八核专项](el1kvm/tests/check_smp.py) | 覆盖原子递增、核间中断、页表失效和次级核启停。 |
+| [Ubuntu Server 24.04，四核](el1kvm/tests/check_ubuntu.py) | 验证 DHCP、TFTP 和重启后的磁盘标记，曾出现 `/boot/efi` 挂载超时和紧急模式。 |
+| [Ubuntu Desktop 26.04.1，八核配置](examples/ubuntu-desktop/) | VNC 可见 EDK2 和 GRUB。Linux 7.0.0-30-generic 在启动核读取 `AIDR_EL1` 时触发 panic，尚未进入图形安装器。 |
 
-~~~sh
-cd tests/vtee
-make CC=clang check-claim
-make CC=clang check
-~~~
+原生后端当前要求 4 KiB 宿主页和 39 位宿主虚拟地址配置。每个 VM 最多 8 个 vCPU、8 个内存槽，支持 40 位 IPA。中断控制器由 QEMU 提供，使用 GICv2。默认原生后端不会自动切换到参考解释器。
 
-The first test checks 48 combinations of timer claim and completion. The second runs the local suite, including event ordering, local sockets, device permissions, concurrent senders and fault recovery. **Run the remaining commands from tests/vtee.**
+## 从源码开始
 
-## Follow an event through the architecture
+在 ARM64 环境中准备 Python 3.11 或更高版本、GNU Make、Clang、LLVM 工具和 ARM64 KVM UAPI 头文件。模块构建还需要与目标机匹配且可用于外部模块的内核构建目录。仓库不附带 DDK、固件和磁盘镜像。
 
-Suppose a timer expires again while the consumer is still handling the first expiration. A single flag for both pending and active events could lose the second notification when the first completes.
+```sh
+# 仓库根目录。离线验证不打开 /dev/kvm。
+make check
 
-~~~text
-Owner selects an instance or logical endpoint
-          │
-          ├─ vt_submit()        explicit request
-          ├─ vt_tick()          advance logical time
-          └─ vt_console_push()  incoming byte
-                       │
-                       ▼
-             Private state in vtee.c
-                       │
-          ┌────────────┴─────────────┐
-          ▼                          ▼
-   vtee_reply for this call     vt_report() snapshot
-~~~
+# 指向已准备好的内核构建目录，以下为示例路径。
+export KDIR=/absolute/path/to/android14-6.1
+make check-kernel
+make modules
+```
 
-1. In [claim.c](tests/vtee/claim.c), `due()` sets the comparator and advances time until the event is pending.
-2. In [vtee.c](tests/vtee/vtee.c), `VT_CLAIM_TIMER` marks that event active.
-3. After rearming and a second expiration, `timer_active` and `timer_pending` can both be true.
-4. `VT_COMPLETE_TIMER` retires the first claim. The second event remains deliverable. The test also checks that a different instance cannot complete the claim.
+- `make check` 核对实验指令、ABI 和参考模型。提供 DDK 导出头后还会检查 4、16、64 KiB 模拟页大小。
+- `make check-kernel` 在临时目录构建 EL1 和参考后端，核对 ABI、链接符号和入口页布局。
+- `make modules` 按默认配置生成 `el1kvm/el1kvm.ko`。以上命令均不装卸模块。
 
-The caller supplies events, chooses their destination, advances the clock and serializes access. The core checks permissions, updates private state and returns a result. It has no polling thread or instruction translator. Connecting this model to a standard KVM interface and a guest execution environment remains future work.
+模块占用 `/dev/kvm`，不能和另一个同名设备同时注册。运行者需要 `CAP_SYS_ADMIN`。在已经加载匹配模块的测试机上，可用 `make -C el1kvm check-device-functional` 检查设备路径。详见 [EL1 测试入口](el1kvm/Makefile)。
 
-## Find the code for your change
+## 实验记录
 
-| Task | Read first | Focused check |
-|---|---|---|
-| Request arguments, results and permissions | [vtee.h](tests/vtee/vtee.h), `required()` and `vt_submit()` in [vtee.c](tests/vtee/vtee.c) | `make CC=clang check-profiles` |
-| Timers and wait deadlines | [clock.c](tests/vtee/clock.c), [wait.c](tests/vtee/wait.c) | `make CC=clang check-clock check-wait` |
-| Input arriving after instance teardown | [io.c](tests/vtee/io.c), [instances.c](tests/vtee/instances.c) | `make CC=clang check-io` |
-| Logical CPUs, IPIs and group resets | [smp.c](tests/vtee/smp.c), [smp-test.c](tests/vtee/smp-test.c) | `make CC=clang check-smp` |
-| Diagnosing and retiring inconsistent groups | [smp.c](tests/vtee/smp.c) / [health.c](tests/vtee/health.c), [smp.h](tests/vtee/smp.h) | `make CC=clang check-health` |
-| When an event must affect computation | Correct and deliberately late paths in [flow.c](tests/vtee/flow.c) | `make CC=clang check-flow` |
+- [时钟读取](docs/2026-12-26-counter/README.zh-CN.md)和[间接分支](docs/2026-12-26-branch/README.zh-CN.md)记录单项优化与整机启动时间之间的差异。
+- [中断与内存](docs/2026-12-26-irq/README.zh-CN.md)记录忙核通知、脏页跟踪和高地址 RAM 的实测。
+- [早期实验](experiments/)保留从用户态原型到内核执行、幽灵内存和 MMIO 的演进过程。主线代码在 [el1kvm](el1kvm/)。
 
-Each of four slots holds a group of 1–8 logical endpoints. The caller serializes pool access. Run `make -C tests/vtee CC=clang check-groups` for [cross-instance and capacity tests](tests/vtee/groups.c). These tests use no physical vCPU execution.
+## 许可与致谢
 
-## Where to contribute next
-
-[The socket adapter](tests/vtee/io.c) now tracks the instance handle and reset count per queue. Host and guest resets invalidate old input. Pause and resume preserve it. Run `make -C tests/vtee CC=clang check-io` to verify stale input rejection and independent peer delivery.
-
-Two follow-up areas deserve attention.
-
-- **Extend [device tests](loader/vtee/README.md).** Exercise concurrent callers, duplicated descriptors and slot exhaustion on the device.
-- **Extend behavioral comparisons.** Choose one gap in the [42-patch audit](docs/VTEE-HOSTED-AUDIT.zh-CN.md). Document the input, expected state, rejection conditions and a counterexample. Compare implementations only over shared semantics. Keep Linux-specific boot and scheduler details in compatibility notes.
-
-## Before submitting
-
-~~~sh
-make CC=clang check
-make prepare-release
-make CC=clang check-release
-python3 report.py --skip-qmp
-~~~
-
-The reference suite uses Python 3, Git and sha256sum. The preparation step checks the local cache and Git history first, then downloads missing files from a pinned Hosted Linux v0.3.0 commit and verifies their hashes. Reporting also uses llvm-nm and llvm-size. Skipping QMP yields a `partial` report.
-
-For the full report, supply an AArch64 QEMU binary and EFI firmware.
-
-~~~sh
-QEMU=/path/to/qemu-system-aarch64 BIOS=/path/to/code.fd python3 report.py
-~~~
-
-Read `.build/report/acceptance.md` or `.build/report/acceptance.json`. The QMP test observes pause, resume, reset and shutdown on a diskless TCG instance. Include the checks you ran, omissions and differences from the reference behavior in your PR.
-
-[Architecture and evidence (中文)](docs/VTEE-ARCHITECTURE.zh-CN.md) · [API and model history (中文)](tests/vtee/README.md) · [Historical backend guide](https://github.com/zzz-sleep0/henged-kvm/blob/8df27091b9e61faa243d6ba4725bb096ddf346a0/README.md) · [License](COPYING)
+源文件的许可标记见各文件头，GPLv2 正文见 [COPYING](COPYING)。[el1kvm/kr](el1kvm/kr/) 包含 dere3046 的 [KallRecon](https://github.com/Dere3046/KallRecon) 代码，保留原作者署名和许可标记。
